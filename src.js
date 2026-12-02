@@ -94,6 +94,7 @@ function updateChrome() {
   for (const tab of tabs) {
     const current = tab === active
     tab.pane?.setVisible?.(!document.hidden && tab.group?.current === tab && (!workspace.zoomed || workspace.zoomed === tab.group))
+    tab.holder.dataset.format = tab.ext
     tab.holder.classList.toggle('active', current)
     tab.holder.classList.toggle('also-visible', !current && tab.group?.current === tab)
     tab.holder.classList.toggle('changed', !!tab.pane?.dirty)
