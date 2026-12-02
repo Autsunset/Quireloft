@@ -671,7 +671,7 @@ impl Workbook {
             } else {
                 displayed(&v, Some(&style), self.date1904)
             };
-            data["cells"][key] = json!({"input":raw,"display":display,"formula":f.is_some(),"cached":fallback,"number":matches!(v,Value::Number(_)),
+            data["cells"][key] = json!({"input":raw,"display":display,"formula":f.is_some(),"cached":fallback,"pendingRecalculation":fallback && v == Value::Blank,"number":matches!(v,Value::Number(_)),
                 "bold":style.bold,"italic":style.italic,"underline":style.underline,"font":style.font,"size":style.size,"fill":style.fill,"color":style.color,"align":style.align,"numberId":style.number_id});
         }
         Ok(data)

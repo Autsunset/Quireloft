@@ -1,0 +1,258 @@
+use std::io::Cursor;
+use tiff::decoder::Decoder;
+use tiff::tags::{SampleFormat, Tag};
+use tiff::ColorType;
+#[cfg(target_arch = "wasm32")]
+use wasm_bindgen::prelude::*;
+
+mod fax;
+mod palette;
+type Reader = Decoder<Cursor<Vec<u8>>>;
+const MAX_PIXELS: usize = 32 * 1024 * 1024;
+const MAX_BYTES: usize = 128 * 1024 * 1024;
+type Error = Box<dyn std::error::Error>;
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub struct TiffDocument {
+    reader: Reader,
+    count: usize,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl TiffDocument {
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
+    pub fn new(data: Vec<u8>) -> Result<TiffDocument, String> {
+        let mut reader = Decoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
+        let mut count = 1;
+        while reader.more_images() {
+            if count >= 16384 {
+                return Err("Too many TIFF pages".into());
+            }
+            reader.next_image().map_err(|e| e.to_string())?;
+            count += 1;
+        }
+        Ok(Self { reader, count })
+    }
+
+    pub fn pages(&self) -> usize {
+        self.count
+    }
+
+    pub fn render(&mut self, index: usize) -> Result<Bitmap, String> {
+        if index >= self.count {
+            return Err("Invalid TIFF page".into());
+        }
+        self.reader
+            .seek_to_image(index)
+            .map_err(|e| e.to_string())?;
+        decode(&mut self.reader, index).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub struct Bitmap {
+    pub width: u32,
+    pub height: u32,
+    data: Vec<u8>,
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl Bitmap {
+    pub fn pixels(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.data)
+    }
+}
+
+fn decode(reader: &mut Reader, page: usize) -> Result<Bitmap, Error> {
+    let (width, height) = reader.dimensions()?;
+    let (w, h) = (width as usize, height as usize);
+    let pixels = w
+        .checked_mul(h)
+        .filter(|&n| n > 0 && n <= MAX_PIXELS && w <= 32767 && h <= 32767)
+        .ok_or("TIFF page exceeds the preview size limit")?;
+    let orientation = reader
+        .find_tag_unsigned::<u16>(Tag::Orientation)?
+        .unwrap_or(1);
+    let compression = reader
+        .find_tag_unsigned::<u16>(Tag::Compression)?
+        .unwrap_or(1);
+    let fill_order = reader
+        .find_tag_unsigned::<u16>(Tag::FillOrder)?
+        .unwrap_or(1);
+    let palette = if reader.get_tag_u32(Tag::PhotometricInterpretation)? == 3 {
+        Some(palette::indices(reader, page)?)
+    } else {
+        None
+    };
+    let color = reader.colortype()?;
+    let alpha = reader
+        .find_tag_unsigned_vec::<u16>(Tag::ExtraSamples)?
+        .unwrap_or_default();
+    let bits = color.bit_depth() as usize;
+    let channels = color.num_samples() as usize;
+    let mut rgba = vec![255; pixels * 4];
+    if matches!(compression, 2..=4) {
+        if color != ColorType::Gray(1) {
+            return Err("Invalid fax color format".into());
+        }
+        fax::render(reader, width, height, compression, fill_order, &mut rgba)?;
+    } else {
+        let gray_alpha = channels == 2 && matches!(alpha.first(), Some(1 | 2));
+        if !matches!(
+            color,
+            ColorType::Gray(_)
+                | ColorType::RGB(_)
+                | ColorType::RGBA(_)
+                | ColorType::GrayA(_)
+                | ColorType::CMYK(_)
+                | ColorType::CMYKA(_)
+                | ColorType::YCbCr(_)
+        ) && !gray_alpha
+        {
+            return Err(format!("Unsupported TIFF color model {color:?}").into());
+        }
+        let layout = reader.image_buffer_layout()?;
+        if layout.sample_format != SampleFormat::Uint
+            || !(matches!(bits, 8 | 16) || (channels == 1 && matches!(bits, 1 | 2 | 4)))
+        {
+            return Err("Unsupported TIFF sample format or bit depth".into());
+        }
+        let row = layout.row_stride.ok_or("Invalid TIFF row stride")?.get();
+        let planar = layout.planes > 1;
+        let plane = layout
+            .plane_stride
+            .ok_or("Invalid TIFF plane stride")?
+            .get();
+        let row_channels = if planar { 1 } else { channels };
+        if layout.complete_len > MAX_BYTES
+            || (planar && layout.planes != channels)
+            || row < (w * row_channels * bits).div_ceil(8)
+            || row.checked_mul(h).is_none_or(|n| plane < n)
+            || plane
+                .checked_mul(layout.planes)
+                .is_none_or(|n| layout.complete_len < n)
+        {
+            return Err("Unsupported TIFF pixel layout".into());
+        }
+        let mut data = vec![0; layout.complete_len];
+        reader.read_image_bytes(&mut data)?;
+        if fill_order != 1 {
+            if fill_order != 2 || bits >= 8 || compression != 1 {
+                return Err("Unsupported TIFF fill order".into());
+            }
+            data.iter_mut().for_each(|b| *b = b.reverse_bits());
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let sample = |c: usize| -> u8 {
+                    let (base, i) = if planar {
+                        (y * row + c * plane, x)
+                    } else {
+                        (y * row, x * channels + c)
+                    };
+                    match bits {
+                        16 => {
+                            let i = base + i * 2;
+                            ((u16::from_ne_bytes([data[i], data[i + 1]]) as u32 + 128) / 257) as u8
+                        }
+                        8 => data[base + i],
+                        _ => {
+                            let mask = (1u8 << bits) - 1;
+                            ((data[base + i * bits / 8] >> (8 - bits - (i * bits % 8))) & mask)
+                                * (255 / mask)
+                        }
+                    }
+                };
+                let rgba_pixel = if let Some(table) = &palette {
+                    let index = match bits {
+                        16 => {
+                            let i = y * row + x * 2;
+                            u16::from_ne_bytes([data[i], data[i + 1]]) as usize
+                        }
+                        8 => data[y * row + x] as usize,
+                        _ => {
+                            usize::from(
+                                data[y * row + (x * bits) / 8] >> (8 - bits - (x * bits % 8)),
+                            ) & ((1usize << bits) - 1)
+                        }
+                    };
+                    table[index]
+                } else {
+                    match color {
+                        ColorType::RGB(_) => [sample(0), sample(1), sample(2), 255],
+                        ColorType::RGBA(_) => [sample(0), sample(1), sample(2), sample(3)],
+                        ColorType::CMYK(_) | ColorType::CMYKA(_) => {
+                            let k = 255 - u16::from(sample(3));
+                            let rgb = |c| (((255 - u16::from(sample(c))) * k + 127) / 255) as u8;
+                            [
+                                rgb(0),
+                                rgb(1),
+                                rgb(2),
+                                if channels == 5 { sample(4) } else { 255 },
+                            ]
+                        }
+                        ColorType::YCbCr(_) => {
+                            let y = sample(0) as f32;
+                            let cb = sample(1) as f32 - 128.;
+                            let cr = sample(2) as f32 - 128.;
+                            [
+                                (y + 1.402 * cr).round() as u8,
+                                (y - 0.344136 * cb - 0.714136 * cr).round() as u8,
+                                (y + 1.772 * cb).round() as u8,
+                                255,
+                            ]
+                        }
+                        _ => [
+                            sample(0),
+                            sample(0),
+                            sample(0),
+                            if gray_alpha { sample(1) } else { 255 },
+                        ],
+                    }
+                };
+                let out = &mut rgba[(y * w + x) * 4..][..4];
+                out.copy_from_slice(&rgba_pixel);
+                if alpha.first() == Some(&1) && out[3] < 255 {
+                    let a = u16::from(out[3]);
+                    for c in &mut out[..3] {
+                        *c = (u16::from(*c) * 255 + a / 2)
+                            .checked_div(a)
+                            .unwrap_or(0)
+                            .min(255) as u8;
+                    }
+                }
+            }
+        }
+    }
+    if orientation == 1 {
+        return Ok(Bitmap {
+            width,
+            height,
+            data: rgba,
+        });
+    }
+    if !(2..=8).contains(&orientation) {
+        return Err("Invalid TIFF orientation".into());
+    }
+    let (ow, oh) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let mut data = vec![0; rgba.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = match orientation {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (h - 1 - y, x),
+                7 => (h - 1 - y, w - 1 - x),
+                _ => (y, w - 1 - x),
+            };
+            data[(dy * ow + dx) * 4..][..4].copy_from_slice(&rgba[(y * w + x) * 4..][..4]);
+        }
+    }
+    Ok(Bitmap {
+        width: ow as u32,
+        height: oh as u32,
+        data,
+    })
+}

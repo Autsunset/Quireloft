@@ -1,7 +1,7 @@
 [package]
 name = "quireloft"
 license = "GPL-3.0-or-later"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 
 [build-dependencies]
@@ -18,7 +18,7 @@ quireloft-office = { path = "../office" }
 tauri-plugin-single-instance = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Globalization"] }
 
 [profile.release]
 strip = "symbols"

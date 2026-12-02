@@ -17,6 +17,7 @@ pub enum Block {
 #[derive(Serialize)]
 pub struct Page {
     title: String,
+    automatic_title: bool,
     blocks: Vec<Block>,
     #[serde(skip_serializing_if = "Option::is_none")]
     slide: Option<Slide>,
@@ -65,6 +66,12 @@ pub struct Publication {
 
 fn title(s: &str, n: usize) -> String {
     format!("{s} {}", n + 1)
+}
+fn page_title(name: Option<String>, prefix: &str, index: usize) -> (String, bool) {
+    match name {
+        Some(name) => (name, false),
+        None => (title(prefix, index), true),
+    }
 }
 fn tag<'a>(n: Node<'a, '_>) -> &'a str {
     n.tag_name().name()
@@ -225,21 +232,22 @@ impl Publication {
     }
     fn page(
         &mut self,
-        name: String,
+        name: (String, bool),
         root: Node<'_, '_>,
         base: &str,
         links: &HashMap<String, package::Link>,
     ) {
         let blocks = self.blocks(root, base, links);
         self.pages.push(Page {
-            title: name,
+            title: name.0,
+            automatic_title: name.1,
             blocks,
             slide: None,
         });
     }
     fn slide(
         &mut self,
-        name: String,
+        name: (String, bool),
         doc: &Document<'_>,
         base: &str,
         links: &HashMap<String, package::Link>,
@@ -307,7 +315,8 @@ impl Publication {
             .find(|n| tag(*n) == "bg")
             .and_then(solid_color);
         self.pages.push(Page {
-            title: name,
+            title: name.0,
+            automatic_title: name.1,
             blocks,
             slide: positioned.then_some(Slide {
                 size,
@@ -373,7 +382,7 @@ impl Publication {
                 {
                     let xml = package::xml(z, &page)?;
                     book.page(
-                        title("第", book.pages.len()) + " 页",
+                        (title("第", book.pages.len()) + " 页", true),
                         parse(&xml)?.root_element(),
                         &page,
                         &images,
@@ -404,7 +413,7 @@ impl Publication {
                 {
                     let xml = package::xml(z, &page)?;
                     book.page(
-                        title("第", book.pages.len()) + " 页",
+                        (title("第", book.pages.len()) + " 页", true),
                         parse(&xml)?.root_element(),
                         &page,
                         &HashMap::new(),
@@ -465,8 +474,8 @@ impl Publication {
                     .descendants()
                     .filter(|n| matches!(tag(*n), "h1" | "h2" | "title"))
                     .map(content)
-                    .find(|s| !s.is_empty())
-                    .unwrap_or_else(|| title("章节", book.pages.len()));
+                    .find(|s| !s.is_empty());
+                let name = page_title(name, "章节", book.pages.len());
                 book.page(name, body, part, &HashMap::new());
             }
         } else if matches!(ext, "pages" | "numbers" | "key") {
@@ -487,6 +496,7 @@ impl Publication {
                 }
                 book.pages.push(Page {
                     title: "内嵌预览".into(),
+                    automatic_title: true,
                     blocks: vec![Block::Image(file.into())],
                     slide: None,
                 });
@@ -532,10 +542,11 @@ impl Publication {
                 let xml = package::xml(z, &target.target)?;
                 let slide = parse(&xml)?;
                 let links = package::relationships(z, &target.target)?;
-                let name = n
-                    .attribute("Name")
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| title(prefix, book.pages.len()));
+                let name = page_title(
+                    n.attribute("Name").map(str::to_owned),
+                    prefix,
+                    book.pages.len(),
+                );
                 if list == "sldId" {
                     let layout = links
                         .values()
@@ -564,9 +575,7 @@ impl Publication {
             }
             for n in pages {
                 book.page(
-                    attr(n, "name")
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| title("文档", book.pages.len())),
+                    page_title(attr(n, "name").map(str::to_owned), "文档", book.pages.len()),
                     n,
                     "content.xml",
                     &HashMap::new(),
@@ -677,6 +686,7 @@ pub fn legacy_slides(bytes: Vec<u8>) -> Result<Publication> {
         .enumerate()
         .map(|(i, lines)| Page {
             title: title("幻灯片", i),
+            automatic_title: true,
             blocks: lines.into_iter().map(Block::Text).collect(),
             slide: None,
         })

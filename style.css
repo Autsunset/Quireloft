@@ -364,3 +364,11 @@ dialog input { width: 100% }
 .cad-error { align-items:center; justify-content:center; padding:24px; text-align:center }
 .cad-error p { margin:6px 0; color:var(--muted); overflow-wrap:anywhere }
 .cad-percent { min-width:4.5em; text-align:center; font-variant-numeric:tabular-nums }
+
+.tiff-pane { height: 100%; display: flex; flex-direction: column; min-height: 0; }
+.tiff-scroll { flex: 1; min-height: 0; overflow: auto; background: var(--surface); }
+.tiff-scroll canvas { display: block; margin: 0 auto; background: white; }
+.tiff-scroll canvas[hidden] { display: none; }
+
+html[lang="en"] .brand span { display: none; }
+html[lang="en"] .brand strong { font-family: inherit; }

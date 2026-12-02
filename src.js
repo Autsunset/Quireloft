@@ -12,7 +12,7 @@ import { FileLibrary } from './lib/file-library.js'
 import { nativeItem, browserFile, droppedItems, inputSelection } from './lib/library-files.js'
 import { setupSettings, preferences } from './lib/settings.js'
 import { setupFormatMenu } from './lib/format-menu.js'
-import { ui, localizeChrome } from './lib/locale.js'
+import { ui, message as label } from './lib/locale.js'
 import { BinaryPane, imageTypes, mediaTypes } from './lib/binary-pane.js'
 
 const el = id => document.getElementById(id)
@@ -23,6 +23,7 @@ const filters = [{ name: '所有文件', extensions: ['*'] }, { name: '文本和
 const initialText = '# 在页间读写\n\n打开一份文档，或直接在这里开始写。\n\n## 阅读与编辑\n\n选择「编辑」修改这份随笔，或在「分栏」里一边写一边看排版。左侧目录可以跳到对应的标题。\n\n## 在文档间切换\n\n按 **Ctrl+O** 打开一个或多个本地文件。点击上方的标签回到之前的文档，光标、选区和滚动位置会保留。\n'
 const tabs = []
 const appTitle = document.title
+const sampleInEnglish = '# Reading and writing in Quireloft\n\nOpen a document or start writing here.\n\n## Read and edit\n\nChoose Edit to change this note. Use Split to see your source and preview side by side. Select a heading in the outline to jump to it.\n\n## Switch documents\n\nPress **Ctrl+O** to open one or more local files. Select a tab to return to its cursor and scroll position.\n'
 let active, sequence = 0, untitled = 0, chromeFrame = 0
 let emptyMessage = ''
 let quitting = false
@@ -40,6 +41,7 @@ const workspace = new Workspace(el('panes'), el('tabs'), tabs, activate, async (
 })
 const library = new FileLibrary(item => openEntries([item]))
 const settings = setupSettings(key => {
+  if (key === 'language') library.drawRecents(library.recent.entries)
   for (const tab of tabs) tab.pane?.applyPreferences?.(key)
   scheduleChrome()
 }, report)
@@ -95,9 +97,9 @@ function updateChrome() {
     tab.label.setAttribute('aria-selected', String(current))
     tab.label.tabIndex = current ? 0 : -1
     tab.caption.textContent = tab.name
-    tab.label.title = `${tab.path || tab.name}\n中键关闭标签，拖动调整顺序，拖到文档边缘分屏`
-    tab.close.setAttribute('aria-label', `关闭 ${tab.name}`)
-    tab.close.title = `关闭 ${tab.name}`
+    tab.label.title = `${tab.path || tab.name}\n${ui('中键关闭标签，拖动调整顺序，拖到文档边缘分屏')}`
+    tab.close.setAttribute('aria-label', label('关闭 {0}', tab.name))
+    tab.close.title = label('关闭 {0}', tab.name)
   }
   const { name = '', ext = '', source, pane, message, saving } = active ?? {}
   el('document-bar').hidden = el('panes').hidden = !active
@@ -106,10 +108,10 @@ function updateChrome() {
   el('file-tag').textContent = ext.toUpperCase()
   el('file-tag').hidden = !ext
   el('file-tag').dataset.format = ext
-  el('format').textContent = pane?.details ?? ''
+  el('format').textContent = ui(pane?.details ?? '')
   showFormat(active)
-  el('strategy').textContent = pane?.strategy || (source ? formatSize(source.size) : '')
-  el('location').textContent = pane?.location ?? ''
+  el('strategy').textContent = ui(pane?.strategy) || (source ? formatSize(source.size) : '')
+  el('location').textContent = pane?.surface?.sheet !== undefined ? pane.location : ui(pane?.location ?? '')
   const status = message || (pane?.dirty ? '有未保存的更改' : pane ? '就绪' : '正在打开文件…')
   el('status').textContent = ui(saving ? '正在保存…' : active?.reopening ? '正在重新读取…' : active ? status : emptyMessage)
   el('status').classList.toggle('changed', !!pane?.dirty)
@@ -126,8 +128,7 @@ function updateChrome() {
   const outline = el('outline')
   outline.hidden = !(pane?.headings && ['read', 'split'].includes(pane.mode))
   outline.setAttribute('aria-pressed', String(!!pane?.outlineOpen))
-  document.title = active ? `${pane?.dirty ? '• ' : ''}${name} · 页间` : appTitle
-  localizeChrome()
+  document.title = active ? `${pane?.dirty ? '• ' : ''}${name} · ${ui('页间')}` : ui(appTitle)
 }
 function activate(tab, restoreFocus = true) {
   if (!tab || tab.disposed) return
@@ -188,7 +189,7 @@ async function closeTab(tab) {
   tab.closing = true
   try {
     tab.pane?.flush()
-    if (tab.pane?.dirty && !await confirmDiscard(`放弃「${tab.name}」尚未保存的更改？`)) return
+    if (tab.pane?.dirty && !await confirmDiscard(label('放弃「{0}」尚未保存的更改？', tab.name))) return
     remove(tab)
   } catch (error) { report(error, tab) }
   finally { tab.closing = false }
@@ -228,7 +229,7 @@ async function reopenDocument(tab, encoding) {
     const oldPane = tab.pane
     oldPane.flush()
     const revision = oldPane.revision
-    if (oldPane.dirty && !await confirmDiscard(`重新打开「${tab.name}」将放弃未保存的更改。继续吗？`)) return
+    if (oldPane.dirty && !await confirmDiscard(label('重新打开「{0}」将放弃未保存的更改。继续吗？', tab.name))) return
     oldPane.flush()
     if (tab.disposed || tab.closing || oldPane !== tab.pane || revision !== oldPane.revision) return
     const previous = tab.source
@@ -251,6 +252,10 @@ async function reopenDocument(tab, encoding) {
 async function load(tab, forced) {
   try {
     const source = tab.source
+    if (!forced && imageTypes[tab.ext] === 'image/tiff') {
+      const { TiffPane } = await import('./lib/tiff-pane.js')
+      return !tab.disposed && await TiffPane.open(tab, scheduleChrome, pane => attach(tab, pane))
+    }
     if (cadExtensions.includes(tab.ext)) {
       const { CadPane } = await import('./lib/cad-pane.js')
       return !tab.disposed && await CadPane.open(tab,scheduleChrome,pane => attach(tab,pane))
@@ -359,7 +364,7 @@ function askName(title, value, extensions) {
     const ext = extensionOf(name)
     const wrongType = extensions ? !extensions.includes(ext) : ext === 'pdf' || officeExtensions.includes(ext) || visualExtensions.includes(ext) || cadExtensions.includes(ext)
     if (!name || /[<>:"/\\|?*\u0000-\u001f]/.test(name) || wrongType) {
-      e.preventDefault(); el('name-error').textContent = extensions ? `请输入有效文件名，扩展名可用 ${extensions.join('、')}。` : '请输入有效的文件名。'
+      e.preventDefault(); el('name-error').textContent = extensions ? label('请输入有效文件名，扩展名可用 {0}。', extensions.join(', ')) : '请输入有效的文件名。'
     }
   }
   dialog.showModal()
@@ -367,7 +372,7 @@ function askName(title, value, extensions) {
   return new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue === 'ok' ? input.value.trim() : null), { once: true }))
 }
 async function newDocument() {
-  const name = await askName('新建文本文档', `未命名-${untitled + 1}.md`)
+  const name = await askName('新建文本文档', `${ui('未命名')}-${untitled + 1}.md`)
   if (name) { untitled++; blank(name, '', 'edit', { ...settings.defaults }) }
 }
 function autoSave(tab) {
@@ -384,7 +389,7 @@ async function saveDocument(as = false, tab = active, encoding) {
     let path = tab.path, name = suggested
     const mustChoose = as || !path || ext !== tab.ext
     if (desktop && mustChoose) {
-      path = await pickDestination(ext === tab.ext && tab.path ? tab.path : suggested, ext ? [{ name: `${ext.toUpperCase()} 文件`, extensions: [ext] }] : undefined)
+      path = await pickDestination(ext === tab.ext && tab.path ? tab.path : suggested, ext ? [{ name: label('{0} 文件', ext.toUpperCase()), extensions: [ext] }] : undefined)
       if (!path) return
       name = fileName(path)
     } else if (!desktop && as) {
@@ -407,7 +412,10 @@ async function saveDocument(as = false, tab = active, encoding) {
 }
 
 el('new').onclick = newDocument
-el('sample-note').onclick = () => { blank('随笔.md', initialText, 'read').sample = true }
+el('sample-note').onclick = () => {
+  const english = document.documentElement.lang === 'en'
+  blank(english ? 'Sample note.md' : '随笔.md', english ? sampleInEnglish : initialText, 'read').sample = true
+}
 el('open').onclick = () => openDocuments().catch(report)
 el('save').onclick = () => saveDocument()
 el('save-as').onclick = () => saveDocument(true)
@@ -505,10 +513,10 @@ async function restoreSession() {
           tab.pane.recovered = true
         }
         if (entry.mode && tab.pane.options?.some(([key])=>key===entry.mode)) tab.pane.setMode(entry.mode)
-      } else tab = blank(entry.name,entry.sample ? initialText : '',entry.mode,entry.format)
+      } else tab = blank(entry.name,entry.sample ? (entry.name === 'Sample note.md' ? sampleInEnglish : initialText) : '',entry.mode,entry.format)
       tab.sample = entry.sample
       restored[index] = tab
-      const number = /^未命名-(\d+)\./.exec(entry.name)
+      const number = /^(?:未命名|Untitled)-(\d+)\./.exec(entry.name)
       if (number) untitled = Math.max(untitled,Number(number[1]))
     } catch (error) {
       if (tab && !tab.disposed) remove(tab)
@@ -526,7 +534,7 @@ async function mayClose() {
   for (const tab of tabs) tab.pane?.flush()
   const dirty = tabs.filter(t => t.pane?.dirty)
   if (dirty.length && !preferences.hotExit) {
-    if (!await confirmDiscard(`放弃 ${dirty.map(t => `「${t.name}」`).join('、')} 尚未保存的更改？`)) return false
+    if (!await confirmDiscard(label('放弃 {0} 尚未保存的更改？', dirty.map(t => `“${t.name}”`).join(', ')))) return false
   } else if (preferences.confirmClose && !await confirmDiscard('关闭页间窗口？','关闭窗口')) return false
   quitting = true; document.body.inert = true
   try { await storeSession(); return true }
@@ -535,7 +543,7 @@ async function mayClose() {
 function start(opened) {
   starting = false
   finishStartup()
-  if (!opened && !tabs.length && !library.root && preferences.startNew) blank(`未命名-${++untitled}.md`,'','edit',settings.defaults)
+  if (!opened && !tabs.length && !library.root && preferences.startNew) blank(`${ui('未命名')}-${++untitled}.md`,'','edit',settings.defaults)
   else updateChrome()
 }
 if (desktop) {

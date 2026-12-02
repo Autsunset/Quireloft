@@ -5,7 +5,9 @@ src-tauri/gen/
 office/target/
 pdf/target/
 cad/target/
+raster/target/
 
+# Local deliveries can contain private customer drawings and test reports.
 /交付/
 .env
 .env.*

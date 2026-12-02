@@ -7,6 +7,28 @@ mod session;
 mod storage;
 use tauri::Manager;
 
+#[tauri::command]
+fn system_ui_language() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
+        let mut buffer = [0u16; 85];
+        // The returned length includes the terminating NUL.
+        let count = unsafe {
+            LCIDToLocaleName(
+                u32::from(GetUserDefaultUILanguage()),
+                buffer.as_mut_ptr(),
+                buffer.len() as i32,
+                0,
+            )
+        };
+        if count > 1 {
+            return String::from_utf16(&buffer[..count as usize - 1]).ok();
+        }
+    }
+    None
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(launch::LaunchFiles::default())
@@ -33,6 +55,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            system_ui_language,
             storage::open_source,
             storage::encode_legacy,
             storage::latex_markdown,

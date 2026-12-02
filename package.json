@@ -2,7 +2,7 @@
   "name": "quireloft",
   "license": "GPL-3.0-or-later",
   "private": true,
-  "version": "0.1.7",
+  "version": "0.1.8",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -10,6 +10,7 @@
     "office:build": "node scripts/build-engine.mjs office",
     "pdf:build": "node scripts/build-engine.mjs pdf",
     "cad:build": "node scripts/build-engine.mjs cad",
+    "raster:build": "node scripts/build-engine.mjs raster",
     "test": "node --test tests/models.test.mjs tests/cad-scene.mjs",
     "test:browser": "npm run build && node tests/browser.mjs",
     "bench": "node tests/performance.mjs",

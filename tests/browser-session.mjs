@@ -16,7 +16,7 @@ export async function browserSession() {
   try {
     launched=await chromium.launchServer({executablePath,headless:true,args:['--no-sandbox']})
     const browser=await chromium.connect(launched.wsEndpoint())
-    const context=await browser.newContext({viewport:{width:1100,height:780},acceptDownloads:true})
+    const context=await browser.newContext({locale:'zh-CN',viewport:{width:1100,height:780},acceptDownloads:true})
     const page=await context.newPage()
     return {browser,context,page,url,pid:launched.process().pid,async close(){await browser.close();await launched.close();await server.close()}}
   } catch(error) {await launched?.close();await server.close();throw error}

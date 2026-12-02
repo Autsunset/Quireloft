@@ -15,8 +15,8 @@
       "nsis": {
         "installerHooks": "installer/consent.nsh",
         "installMode": "currentUser",
-        "languages": ["SimpChinese", "English"],
-        "displayLanguageSelector": true
+        "languages": ["English", "SimpChinese", "TradChinese"],
+        "displayLanguageSelector": false
       }
     }
   }
