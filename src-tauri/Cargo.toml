@@ -25,3 +25,5 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 
 [profile.release]
 strip = "symbols"
+lto = "thin"
+codegen-units = 1
