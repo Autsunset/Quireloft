@@ -5,7 +5,7 @@ import { textExtensions, extensionOf, fileName, decodeText, detectEncoding, text
 import { browserSource, nativeSource, desktop, pathKey, pickFiles, pickDestination, writeParts, confirmDiscard } from './lib/files.js'
 import { watchWindow } from './lib/window.js'
 import { needsPages } from './lib/large-file.js'
-import { element, button } from './lib/dom.js'
+import { element, button, svgIcon } from './lib/dom.js'
 import { Workspace } from './lib/workspace.js'
 import { FindBar } from './lib/find-bar.js'
 import { FileLibrary } from './lib/file-library.js'
@@ -66,6 +66,7 @@ function newTab(name, source, fileKey) {
   label.append(icon, caption)
   const close = button('', () => closeTab(tab), `关闭 ${name}`)
   close.className = 'close-tab'
+  close.append(svgIcon('M6 6l12 12M18 6 6 18', 12))
   close.setAttribute('aria-label', `关闭 ${name}`)
   holder.append(label, close)
   const tab = { id, name, ext: extensionOf(name), source, diskFile: source?.file, fileKey, path: source?.path, stamp: source?.stamp, slot, holder, label, caption, close }
@@ -425,7 +426,7 @@ el('sample-note').onclick = async () => {
   const sample = await blank(english ? 'Sample note.md' : '随笔.md', english ? sampleInEnglish : initialText, 'read')
   sample.sample = true
 }
-el('open').onclick = () => openDocuments().catch(report)
+el('open').onclick = el('empty-open').onclick = () => openDocuments().catch(report)
 el('save').onclick = () => saveDocument()
 el('save-as').onclick = () => saveDocument(true)
 el('outline').onclick = () => active?.pane?.toggleOutline()
@@ -459,12 +460,27 @@ document.addEventListener('keydown', e => {
   if (actions[key]) { e.preventDefault(); Promise.resolve(actions[key]()).catch(error => report(error)) }
 }, true)
 if (!desktop) {
-  document.addEventListener('dragover', e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault() })
+  let dragDepth = 0
+  const dropOverlay = el('drop-overlay')
+  const showDrop = yes => { if (dropOverlay) dropOverlay.hidden = !yes }
+  document.addEventListener('dragenter', e => {
+    if (!e.dataTransfer?.types.includes('Files')) return
+    dragDepth++
+    showDrop(true)
+  })
+  document.addEventListener('dragover', e => {
+    if (e.dataTransfer?.types.includes('Files')) { e.preventDefault(); showDrop(true) }
+  })
+  document.addEventListener('dragleave', () => {
+    if (dragDepth > 0 && --dragDepth === 0) showDrop(false)
+  })
   document.addEventListener('drop', e => {
-    if (!e.dataTransfer.types.includes('Files')) return
+    dragDepth = 0; showDrop(false)
+    if (!e.dataTransfer?.types.includes('Files')) return
     e.preventDefault()
     droppedItems(e.dataTransfer).then(openEntries).catch(report)
   })
+  window.addEventListener('blur', () => { dragDepth = 0; showDrop(false) })
   window.addEventListener('beforeunload', e => { if (preferences.confirmClose || tabs.some(t => t.pane?.dirty || t.saving)) { e.preventDefault(); e.returnValue = '' } })
 }
 

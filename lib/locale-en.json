@@ -426,5 +426,7 @@
   "当前不支持该 TIFF 采样类型或位深。": "Unsupported TIFF sample format or bit depth.",
   "此 TIFF 平面超过当前预览尺寸上限。": "This TIFF plane exceeds the preview size limit.",
   "OME 标注与 TIFF 像素布局不一致。": "OME metadata disagrees with the TIFF pixel layout.",
-  "ImageJ 维度与堆栈平面数量不一致。": "ImageJ dimensions disagree with the stack plane count."
+  "ImageJ 维度与堆栈平面数量不一致。": "ImageJ dimensions disagree with the stack plane count.",
+  "选择本地文件…": "Choose Local File…",
+  "松开以打开文件": "Drop to open file"
 }
