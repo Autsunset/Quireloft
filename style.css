@@ -372,3 +372,18 @@ dialog input { width: 100% }
 
 html[lang="en"] .brand span { display: none; }
 html[lang="en"] .brand strong { font-family: inherit; }
+
+.tiff-nav, .tiff-tools { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; }
+.tiff-nav label, .tiff-tools label { display: inline-flex; align-items: center; gap: 5px; }
+.tiff-nav label span, .tiff-tools label span { color: var(--muted); }
+.tiff-nav label select { max-width: 15em; }
+.tiff-tools { border-bottom: 1px solid var(--line); padding: 5px 12px; font-size: 12px; background: var(--soft); }
+.tiff-tools input { width: 7em; min-width: 0; background: var(--paper); color: var(--ink); border: 1px solid var(--border); border-radius: 4px; padding: 2px 5px; }
+.tiff-tools button { padding: 2px 7px; }
+.tiff-tools button[aria-pressed=true] { background: var(--lavender); color: var(--pressed); }
+.tiff-image { position: relative; margin-inline: auto; }
+.tiff-image canvas { position:absolute; inset:auto; left:0; top:0; width:100%; height:100%; }
+.tiff-image.selecting canvas { cursor: crosshair; touch-action: none; }
+.tiff-roi { position:absolute; pointer-events:none; border:1px solid #ffdf00; box-shadow:inset 0 0 0 1px #292815; }
+.tiff-readouts { display:flex; flex:none; align-items:baseline; gap:4px 16px; flex-wrap:wrap; padding:4px 12px; border-top:1px solid var(--line); font:12px/1.5 var(--mono); color:var(--text); }
+.tiff-readouts span:empty { display:none; }

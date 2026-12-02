@@ -1,6 +1,6 @@
 use super::{Error, Reader};
 use hayro_ccitt::{DecodeSettings, DecoderContext, EncodingMode};
-use std::borrow::Cow;
+
 use tiff::tags::Tag;
 
 struct Rows<'a> {
@@ -69,16 +69,14 @@ pub(super) fn render(
         (3, 1) => EncodingMode::Group3_2D,
         _ => EncodingMode::Group3_1D,
     };
-    let bytes = reader.inner().get_ref();
     for (i, (&offset, &count)) in offsets.iter().zip(&counts).enumerate() {
-        let range = usize::try_from(offset)?
-            ..usize::try_from(offset.checked_add(count).ok_or("Invalid strip offset")?)?;
-        let strip = bytes.get(range).ok_or("Truncated TIFF fax strip")?;
-        let strip = if fill_order == 2 {
-            Cow::Owned(strip.iter().map(|v| v.reverse_bits()).collect())
-        } else {
-            Cow::Borrowed(strip)
-        };
+        if count > super::MAX_BYTES as u64 {
+            return Err("TIFF fax strip exceeds preview limit".into());
+        }
+        let mut strip = reader.inner().range(offset, usize::try_from(count)?)?;
+        if fill_order == 2 {
+            strip.iter_mut().for_each(|b| *b = b.reverse_bits());
+        }
         let first = i * step as usize;
         let rows = step.min(height - first as u32);
         let settings = DecodeSettings {

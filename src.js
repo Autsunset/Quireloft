@@ -4,8 +4,7 @@ import { textExtensions, extensionOf, fileName, decodeText, detectEncoding, text
 import { browserSource, nativeSource, desktop, pathKey, pickFiles, pickDestination, writeParts, confirmDiscard } from './lib/files.js'
 import { watchWindow } from './lib/window.js'
 import { needsPages } from './lib/large-file.js'
-import { TextPane } from './lib/text-pane.js'
-import { element, button } from './lib/preview.js'
+import { element, button } from './lib/dom.js'
 import { Workspace } from './lib/workspace.js'
 import { FindBar } from './lib/find-bar.js'
 import { FileLibrary } from './lib/file-library.js'
@@ -86,11 +85,13 @@ function newTab(name, source, fileKey) {
 function scheduleChrome() {
   if (!chromeFrame) chromeFrame = requestAnimationFrame(() => { chromeFrame = 0; updateChrome() })
 }
+document.addEventListener('visibilitychange', updateChrome)
 function updateChrome() {
   workspace.update(active)
   library.setCurrent(active?.fileKey)
   for (const tab of tabs) {
     const current = tab === active
+    tab.pane?.setVisible?.(!document.hidden && tab.group?.current === tab && (!workspace.zoomed || workspace.zoomed === tab.group))
     tab.holder.classList.toggle('active', current)
     tab.holder.classList.toggle('also-visible', !current && tab.group?.current === tab)
     tab.holder.classList.toggle('changed', !!tab.pane?.dirty)
@@ -115,7 +116,8 @@ function updateChrome() {
   const status = message || (pane?.dirty ? '有未保存的更改' : pane ? '就绪' : '正在打开文件…')
   el('status').textContent = ui(saving ? '正在保存…' : active?.reopening ? '正在重新读取…' : active ? status : emptyMessage)
   el('status').classList.toggle('changed', !!pane?.dirty)
-  el('save').disabled = el('save-as').disabled = !pane?.canSave || !!saving || !!active?.reopening
+  el('save').disabled = !pane?.canSave || !!saving || !!active?.reopening
+  el('save-as').disabled = !(pane?.canSave || pane?.saveCopy) || !!saving || !!active?.reopening
   const modes = el('modes'), options = pane?.options ?? []
   const signature = options.map(([id, text]) => `${id}/${text}`).join(',')
   if (modes.dataset.options !== signature) {
@@ -157,7 +159,8 @@ function attach(tab, pane) {
   if (tab === active && pane.mode === 'edit') pane.view?.focus()
   updateChrome()
 }
-function blank(name, text = '', mode = 'edit', format) {
+async function blank(name, text = '', mode = 'edit', format) {
+  const { TextPane } = await import('./lib/text-pane.js')
   const tab = newTab(name)
   attach(tab, new TextPane(tab, { text, mode, format }, scheduleChrome))
   return tab
@@ -202,6 +205,7 @@ function report(error, tab = active) {
   updateChrome()
 }
 async function makeTextPane(tab, encoding, sample, paged, notify = scheduleChrome) {
+  const { TextPane } = await import('./lib/text-pane.js')
   const source = tab.source
   if (paged) return new TextPane(tab, { paged: true, format: { encoding, ending: '\n', mixed: false } }, notify)
   const bytes = source.size === sample.length ? sample : await source.read(0, source.size)
@@ -286,7 +290,7 @@ async function load(tab, forced) {
         return await binary(true)
       }
     }
-    const pane = new TextPane(tab, { paged: true, format: { encoding, ending: '\n', mixed: false } }, scheduleChrome)
+    const pane = await makeTextPane(tab, encoding, sample, true)
     attach(tab, pane)
     if (await pane.large.checked) return !tab.disposed
     if (tab.pane !== pane) return !tab.disposed
@@ -373,17 +377,18 @@ function askName(title, value, extensions) {
 }
 async function newDocument() {
   const name = await askName('新建文本文档', `${ui('未命名')}-${untitled + 1}.md`)
-  if (name) { untitled++; blank(name, '', 'edit', { ...settings.defaults }) }
+  if (name) { untitled++; await blank(name, '', 'edit', { ...settings.defaults }) }
 }
 function autoSave(tab) {
   if (desktop && !starting && !quitting && tab?.path && tab.pane?.dirty && (!tab.pane.exportExtension || tab.pane.exportExtension === tab.ext) && !tab.closing) return saveDocument(false, tab)
 }
 async function saveDocument(as = false, tab = active, encoding) {
   const pane = tab?.pane
-  if (!pane?.canSave || tab.saving || tab.reopening) return
+  if (!pane || tab.saving || tab.reopening || !(pane.canSave || (as && pane.saveCopy))) return
   pane.flush()
   tab.saving = true; updateChrome()
   try {
+    if (as && pane.saveCopy) { await pane.saveCopy(); return }
     const ext = pane.exportExtension || tab.ext
     const suggested = pane.exportExtension ? tab.name.replace(/\.[^.]+$/, `.${ext}`) : tab.name
     let path = tab.path, name = suggested
@@ -412,9 +417,10 @@ async function saveDocument(as = false, tab = active, encoding) {
 }
 
 el('new').onclick = newDocument
-el('sample-note').onclick = () => {
+el('sample-note').onclick = async () => {
   const english = document.documentElement.lang === 'en'
-  blank(english ? 'Sample note.md' : '随笔.md', english ? sampleInEnglish : initialText, 'read').sample = true
+  const sample = await blank(english ? 'Sample note.md' : '随笔.md', english ? sampleInEnglish : initialText, 'read')
+  sample.sample = true
 }
 el('open').onclick = () => openDocuments().catch(report)
 el('save').onclick = () => saveDocument()
@@ -513,7 +519,7 @@ async function restoreSession() {
           tab.pane.recovered = true
         }
         if (entry.mode && tab.pane.options?.some(([key])=>key===entry.mode)) tab.pane.setMode(entry.mode)
-      } else tab = blank(entry.name,entry.sample ? (entry.name === 'Sample note.md' ? sampleInEnglish : initialText) : '',entry.mode,entry.format)
+      } else tab = await blank(entry.name,entry.sample ? (entry.name === 'Sample note.md' ? sampleInEnglish : initialText) : '',entry.mode,entry.format)
       tab.sample = entry.sample
       restored[index] = tab
       const number = /^(?:未命名|Untitled)-(\d+)\./.exec(entry.name)
@@ -543,7 +549,7 @@ async function mayClose() {
 function start(opened) {
   starting = false
   finishStartup()
-  if (!opened && !tabs.length && !library.root && preferences.startNew) blank(`${ui('未命名')}-${++untitled}.md`,'','edit',settings.defaults)
+  if (!opened && !tabs.length && !library.root && preferences.startNew) blank(`${ui('未命名')}-${++untitled}.md`,'','edit',settings.defaults).catch(report)
   else updateChrome()
 }
 if (desktop) {

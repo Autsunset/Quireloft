@@ -114,6 +114,22 @@ fn read_span<T>(
     Ok(result)
 }
 
+pub(crate) fn raster_input(
+    webview: &Webview,
+    rid: ResourceId,
+) -> Result<quireloft_raster::TiffDocument, String> {
+    let source = webview
+        .resources_table()
+        .get::<Source>(rid)
+        .map_err(|e| e.to_string())?;
+    quireloft_raster::TiffDocument::from_ranges(source.size, move |start, bytes| {
+        let end = start
+            .checked_add(bytes.len() as u64)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        read_span(&source, start, end, |range, _| range.read_exact(bytes)).map_err(io::Error::other)
+    })
+}
+
 pub(crate) fn office_input(webview: &Webview, rid: ResourceId) -> Result<Vec<u8>, String> {
     let src = webview
         .resources_table()

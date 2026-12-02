@@ -3,8 +3,11 @@
 mod launch;
 mod library;
 mod office;
+mod raster;
 mod session;
 mod storage;
+#[cfg(windows)]
+mod webview_memory;
 use tauri::Manager;
 
 #[tauri::command]
@@ -46,6 +49,10 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
+            #[cfg(windows)]
+            if let Some(main) = app.get_webview_window("main") {
+                webview_memory::track(main);
+            }
             app.manage(library::History::new(app.path().app_local_data_dir()?));
             launch::receive(
                 app.handle(),
@@ -64,6 +71,8 @@ fn main() {
             storage::output_bytes,
             storage::output_copy,
             storage::finish_output,
+            raster::raster_open,
+            raster::raster_plane,
             office::office_open,
             office::office_blocks,
             office::office_image,

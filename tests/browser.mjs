@@ -5,6 +5,7 @@ import { resolve, join } from 'node:path'
 import { browserSession } from './browser-session.mjs'
 import { checkWorkspace } from './workspace.mjs'
 import { checkLibrary } from './library.mjs'
+import { checkScientificPreview } from './science.mjs'
 import { checkLocaleTiff } from './locale-tiff.mjs'
 import { checkSettingsCad } from './settings-cad.mjs'
 import init, { OfficeFile } from '../lib/engine/quireloft_office.js'
@@ -346,6 +347,7 @@ try {
   await checkLibrary(app,dir)
   await checkSettingsCad(app,dir)
   await checkLocaleTiff(app)
+  await checkScientificPreview(app)
 } catch (error) {
   console.error('验收中断', {title:await page.locator('#title').textContent(),status:await status.textContent(),errors,external})
   throw error

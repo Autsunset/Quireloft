@@ -1,4 +1,7 @@
-use std::io::Cursor;
+mod frame;
+mod input;
+mod stack;
+use input::Input;
 use tiff::decoder::Decoder;
 use tiff::tags::{SampleFormat, Tag};
 use tiff::ColorType;
@@ -7,7 +10,7 @@ use wasm_bindgen::prelude::*;
 
 mod fax;
 mod palette;
-type Reader = Decoder<Cursor<Vec<u8>>>;
+type Reader = Decoder<Input>;
 const MAX_PIXELS: usize = 32 * 1024 * 1024;
 const MAX_BYTES: usize = 128 * 1024 * 1024;
 type Error = Box<dyn std::error::Error>;
@@ -15,40 +18,130 @@ type Error = Box<dyn std::error::Error>;
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct TiffDocument {
     reader: Reader,
-    count: usize,
+    stack: stack::Stack,
+    contiguous: Option<(u64, u64)>,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 impl TiffDocument {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
     pub fn new(data: Vec<u8>) -> Result<TiffDocument, String> {
-        let mut reader = Decoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
-        let mut count = 1;
-        while reader.more_images() {
-            if count >= 16384 {
-                return Err("Too many TIFF pages".into());
-            }
-            reader.next_image().map_err(|e| e.to_string())?;
-            count += 1;
-        }
-        Ok(Self { reader, count })
+        let size = data.len() as u64;
+        Self::open_input(Input::new(
+            size,
+            Box::new(move |pos, out| {
+                out.copy_from_slice(&data[pos as usize..][..out.len()]);
+                Ok(())
+            }),
+        ))
     }
-
     pub fn pages(&self) -> usize {
-        self.count
+        self.stack.pages
     }
-
-    pub fn render(&mut self, index: usize) -> Result<Bitmap, String> {
-        if index >= self.count {
-            return Err("Invalid TIFF page".into());
-        }
+    pub fn info(&self) -> Result<String, String> {
+        serde_json::to_string(&self.stack).map_err(|e| e.to_string())
+    }
+    pub fn plane(
+        &mut self,
+        series: usize,
+        c: usize,
+        z: usize,
+        t: usize,
+    ) -> Result<Vec<u8>, String> {
+        let s = self.stack.series.get(series).ok_or("Invalid TIFF series")?;
+        let n = s.plane(c, z, t).map_err(|e| e.to_string())?;
+        let index = if self.contiguous.is_some() { 0 } else { n };
         self.reader
             .seek_to_image(index)
             .map_err(|e| e.to_string())?;
-        decode(&mut self.reader, index).map_err(|e| e.to_string())
+        if let Some((a, b)) = self.contiguous {
+            self.reader.inner().plane = Some((a, b, (b - a) * n as u64));
+        }
+        let result = frame::read(&mut self.reader, index, s.expected.as_ref());
+        self.reader.inner().plane = None;
+        result.map_err(|e| e.to_string())
+    }
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen(js_name=openRanges)]
+    pub fn open_ranges(len: f64, read: js_sys::Function) -> Result<TiffDocument, String> {
+        if !len.is_finite() || !(0.0..=9_007_199_254_740_991.0).contains(&len) {
+            return Err("Invalid TIFF file size".into());
+        }
+        Self::open_input(Input::new(
+            len as u64,
+            Box::new(move |pos, out| {
+                let result = read
+                    .call2(
+                        &JsValue::NULL,
+                        &JsValue::from_f64(pos as f64),
+                        &JsValue::from_f64(out.len() as f64),
+                    )
+                    .map_err(|_| std::io::Error::other("TIFF range read failed"))?;
+                let bytes = result
+                    .dyn_into::<js_sys::Uint8Array>()
+                    .map_err(|_| std::io::Error::other("Invalid file range"))?;
+                if bytes.length() as usize != out.len() {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                bytes.copy_to(out);
+                Ok(())
+            }),
+        ))
+    }
+    pub fn render(&mut self, index: usize) -> Result<Bitmap, String> {
+        let mut index = index;
+        for (series, s) in self.stack.series.iter().enumerate() {
+            let count = s.c * s.z * s.t;
+            if index < count {
+                let packet = self.plane(
+                    series,
+                    index % s.c,
+                    (index / s.c) % s.z,
+                    index / (s.c * s.z),
+                )?;
+                return Ok(frame::bitmap(packet));
+            }
+            index -= count;
+        }
+        Err("Invalid TIFF page".into())
     }
 }
 
+impl TiffDocument {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_ranges(
+        len: u64,
+        read: impl FnMut(u64, &mut [u8]) -> std::io::Result<()> + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::open_input(Input::new(len, Box::new(read)))
+    }
+    fn open_input(input: Input) -> Result<Self, String> {
+        Self::index(input).map_err(|e| e.to_string())
+    }
+    fn index(input: Input) -> Result<Self, Error> {
+        let mut reader = Decoder::new(input)?;
+        let mut count = 1;
+        while reader.more_images() {
+            if count >= stack::MAX_PLANES {
+                return Err("Too many TIFF pages".into());
+            }
+            reader.next_image()?;
+            count += 1;
+        }
+        reader.seek_to_image(0)?;
+        let (stack, images) = stack::inspect(&mut reader, count)?;
+        let contiguous = if images > count {
+            Some(frame::contiguous(&mut reader, images)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            reader,
+            stack,
+            contiguous,
+        })
+    }
+}
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub struct Bitmap {
     pub width: u32,
@@ -224,35 +317,10 @@ fn decode(reader: &mut Reader, page: usize) -> Result<Bitmap, Error> {
             }
         }
     }
-    if orientation == 1 {
-        return Ok(Bitmap {
-            width,
-            height,
-            data: rgba,
-        });
-    }
-    if !(2..=8).contains(&orientation) {
-        return Err("Invalid TIFF orientation".into());
-    }
-    let (ow, oh) = if orientation >= 5 { (h, w) } else { (w, h) };
-    let mut data = vec![0; rgba.len()];
-    for y in 0..h {
-        for x in 0..w {
-            let (dx, dy) = match orientation {
-                2 => (w - 1 - x, y),
-                3 => (w - 1 - x, h - 1 - y),
-                4 => (x, h - 1 - y),
-                5 => (y, x),
-                6 => (h - 1 - y, x),
-                7 => (h - 1 - y, w - 1 - x),
-                _ => (y, w - 1 - x),
-            };
-            data[(dy * ow + dx) * 4..][..4].copy_from_slice(&rgba[(y * w + x) * 4..][..4]);
-        }
-    }
+    let (width, height, data) = frame::orient(w, h, 4, rgba, orientation)?;
     Ok(Bitmap {
-        width: ow as u32,
-        height: oh as u32,
+        width,
+        height,
         data,
     })
 }

@@ -29,7 +29,7 @@ Ctrl+Shift+O 打开文件夹。点击目录可展开，点击文件即可打开�
 点右下角 LF 可更改换行符，Ctrl+S 写入。点编码可选择「通过编码重新打开」或「通过编码保存」，也可查看原始字节。
 安装程序和应用首次启动会匹配系统界面语言。可在「设置 → 通用 → 界面语言」选择跟随系统、简体中文、繁體中文或 English。
 DWG、DXF 图纸以只读模式打开。拖动平移，滚轮缩放，双击或点「适合图纸」回到全图。Ctrl+F 查找图纸文字。
-TIF、TIFF 图片支持多页浏览。可跳到指定页，按 Ctrl 加滚轮缩放。
+科研 TIFF 支持 C/Z/T、原始灰度和矩形 ROI。调整显示上下限或 Ctrl 加滚轮缩放；另存为保留原文件全部字节，选区可单独导出为 ImageJ ROI。
 Ctrl+F 查找，Enter 与 Shift+Enter 跳至后一处或前一处，Esc 关闭查找。
 现代 Word、Excel 可编辑格式。导入旧文件后可另存为 DOCX 或 XLSX。
 按 Ctrl+W 关闭当前文档，鼠标中键单击顶部标签可直接关闭该文档。程序使用系统 WebView2 和内置文档引擎。
@@ -42,7 +42,7 @@ Extract the entire folder and run quireloft.exe. The installer and first launch 
 
 Ctrl+O opens files. Ctrl+Shift+O opens a folder in the Files sidebar. Drag a tab to a document edge to split the workspace. Middle-click a tab to close it.
 Ctrl+F finds text. Press Enter or Shift+Enter to move between matches. Use Edit to format supported Word documents or Excel workbooks.
-Open a .tif or .tiff to view the image. Use the page controls for multi-page scans, or hold Ctrl and scroll to zoom. The two-page TIFF sample is in the sample folder.
+Open a TIFF, ImageJ or single-file OME-TIFF stack. Use C/Z/T and display contrast controls, or drag a Rectangle ROI to measure raw values. Save As copies the original bytes. Export ROI writes an ImageJ selection.
 See LICENSE.txt and THIRD-PARTY-NOTICES.txt for licensing information.
 """
 
@@ -75,6 +75,7 @@ with TemporaryDirectory(dir=delivery) as work:
         z.write(root / "src-tauri/THIRD-PARTY-NOTICES.txt", "Quireloft/THIRD-PARTY-NOTICES.txt")
         z.writestr("Quireloft/使用说明.txt", guide.replace("\n", "\r\n").encode("utf-8-sig"))
         z.writestr("Quireloft/README.txt", english_guide.replace("\n", "\r\n"))
+        z.write(root / "tests/windows-memory.ps1", "Quireloft/Measure-QuireloftMemory.ps1")
         for sample in sorted((root / "验收样本").iterdir()):
             z.write(sample, "Quireloft/验收样本/" + sample.name)
     with ZipFile(sources, "w", ZIP_DEFLATED, compresslevel=7) as z:

@@ -61,7 +61,7 @@ export async function checkLocaleTiff({ browser, url }) {
     await zoom.selectOption('width')
     const canvas = page.locator('.tiff-pane canvas:visible')
     await canvas.hover(); await page.keyboard.down('Control'); await page.mouse.wheel(0,-70); await page.keyboard.up('Control')
-    await page.waitForFunction(() => Number(document.querySelector('.tiff-pane select').value) > 0)
+    await page.waitForFunction(() => Number(document.querySelector('.tiff-pane .page-zoom').value) > 0)
     await page.getByRole('button',{name:'Next page',exact:true}).click()
     const second = await shownPage(2)
     assert.deepEqual([first,second], [3052291212,3414136148])
