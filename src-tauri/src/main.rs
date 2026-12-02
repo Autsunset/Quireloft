@@ -3,6 +3,8 @@
 mod launch;
 mod library;
 mod office;
+#[cfg(windows)]
+mod print_menu;
 mod raster;
 mod session;
 mod storage;
@@ -51,6 +53,7 @@ fn main() {
         .setup(|app| {
             #[cfg(windows)]
             if let Some(main) = app.get_webview_window("main") {
+                print_menu::install(&main);
                 webview_memory::track(main);
             }
             app.manage(library::History::new(app.path().app_local_data_dir()?));

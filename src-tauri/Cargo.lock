@@ -2735,7 +2735,7 @@ dependencies = [
 
 [[package]]
 name = "quireloft"
-version = "0.1.9"
+version = "0.1.11"
 dependencies = [
  "quireloft-office",
  "quireloft-raster",

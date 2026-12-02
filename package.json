@@ -2,7 +2,7 @@
   "name": "quireloft",
   "license": "GPL-3.0-or-later",
   "private": true,
-  "version": "0.1.9",
+  "version": "0.1.11",
   "type": "module",
   "scripts": {
     "dev": "vite",

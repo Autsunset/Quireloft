@@ -1,4 +1,5 @@
 import './style.css'
+import { setupPrint } from './lib/print.js'
 import { invoke } from '@tauri-apps/api/core'
 import { textExtensions, extensionOf, fileName, decodeText, detectEncoding, textFormat, formatSize } from './lib/text.js'
 import { browserSource, nativeSource, desktop, pathKey, pickFiles, pickDestination, writeParts, confirmDiscard } from './lib/files.js'
@@ -28,6 +29,7 @@ let emptyMessage = ''
 let quitting = false
 let starting = true, finishStartup
 const startupReady = new Promise(resolve => { finishStartup = resolve })
+const printDocument = setupPrint(() => active?.pane, report)
 const unrestoredDrafts = []
 const workspace = new Workspace(el('panes'), el('tabs'), tabs, activate, async () => {
   try {
@@ -441,7 +443,7 @@ document.addEventListener('keydown', e => {
   const key = e.key.toLowerCase()
   const pane = active?.pane
   const actions = {
-    n: newDocument, o: e.shiftKey ? () => library.choose() : openDocuments, s: () => saveDocument(e.shiftKey), w: () => closeTab(active),
+    p: printDocument, n: newDocument, o: e.shiftKey ? () => library.choose() : openDocuments, s: () => saveDocument(e.shiftKey), w: () => closeTab(active),
     f: () => pane?.findBar?.open(),
     tab: () => { if (active) activate(tabs[(tabs.indexOf(active) + (e.shiftKey ? -1 : 1) + tabs.length) % tabs.length]) },
   }

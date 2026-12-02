@@ -80,18 +80,30 @@ export async function checkSettingsCad(app, scratch) {
         return canvas.evaluate((c) => {
           const ctx = c.getContext('2d'),
             d = ctx.getImageData(0, 0, c.width, c.height).data
+          const bg = Array.from(d.subarray(0, 3))
           let ink = 0,
             hash = 0
           for (let i = 0; i < d.length; i += 4)
-            if (d[i] !== 32 || d[i + 1] !== 39 || d[i + 2] !== 43) {
+            if (d[i] !== bg[0] || d[i + 1] !== bg[1] || d[i + 2] !== bg[2]) {
               ink++
               hash = (hash + i) >>> 0
             }
-          return { ink, hash }
+          return { ink, hash, bg }
         })
       }
       const fit = await raster()
+      assert.deepEqual(fit.bg, [0, 0, 0]) // The application theme was set to dark above.
       assert.ok(fit.ink > 500, ext)
+      const background = pane.getByRole('combobox', {name: '图纸背景'})
+      async function switchBackground(choice) {
+        await background.selectOption(choice)
+        await page.evaluate(() => new Promise(requestAnimationFrame))
+        return raster()
+      }
+      const light = await switchBackground('light')
+      assert.deepEqual(light.bg, [255, 255, 255])
+      assert.ok(light.ink > 500, ext)
+      assert.deepEqual(await switchBackground('dark'), fit)
       assert.ok((await page.locator('#save').isDisabled()) && (await page.locator('#save-as').isDisabled()))
       assert.ok(await page.locator('#text-controls').isHidden())
       const box = await canvas.boundingBox(),

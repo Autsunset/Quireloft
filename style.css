@@ -357,7 +357,7 @@ dialog input { width: 100% }
   .setting-list { padding-inline:11px }
 }
 .cad-pane { display:flex; flex-direction:column; flex:1; min-height:0; min-width:0; overflow:hidden }
-.cad-stage { position:relative; flex:1; min-height:0; background:#20272b }
+.cad-stage { position:relative; flex:1; min-height:0; background:var(--paper) }
 .cad-canvas { position:absolute; inset:0; width:100%; height:100%; display:block; touch-action:none; cursor:grab }
 .cad-canvas.panning { cursor:grabbing }
 .cad-canvas:focus-visible { outline-offset:-2px }
@@ -387,3 +387,25 @@ html[lang="en"] .brand strong { font-family: inherit; }
 .tiff-roi { position:absolute; pointer-events:none; border:1px solid #ffdf00; box-shadow:inset 0 0 0 1px #292815; }
 .tiff-readouts { display:flex; flex:none; align-items:baseline; gap:4px 16px; flex-wrap:wrap; padding:4px 12px; border-top:1px solid var(--line); font:12px/1.5 var(--mono); color:var(--text); }
 .tiff-readouts span:empty { display:none; }
+
+.print-document { display:none }
+@media print {
+  @page { margin:12mm }
+  :root, body { color-scheme:light; background:white; color:black; height:auto; overflow:visible; display:block }
+  body > :not(.print-document), body > dialog::backdrop { display:none !important }
+  .print-document { display:block; --text:#202020; --ink:#151515; --paper:white; --surface:white; --soft:#f8f8f8; --muted:#4c4c4c; --line:#bbb; print-color-adjust:exact }
+  .print-document .prose, .print-document .reading-column { padding:0; margin:0; max-width:none; overflow:visible }
+  .print-document :is(button,input,textarea,select,.library-hint) { display:none }
+  .print-document pre { white-space:pre-wrap; overflow-wrap:anywhere; overflow:visible }
+  .print-document :is(canvas,img) { display:block; max-width:100%; max-height:96vh; object-fit:contain; margin:auto }
+  .print-document table { border-collapse:collapse; max-width:100%; table-layout:fixed; width:100% }
+  .print-document td { white-space:pre-wrap; overflow-wrap:anywhere; min-width:0; border:1px solid #bbb; padding:2pt 4pt }
+  .print-document tr { break-inside:avoid }
+  .print-document > :is(.print-page,.print-sheet,.word-paper,.slide-paper,.reading-column) + * { break-before:page }
+  .print-document .word-paper { zoom:1 !important; width:100% !important; min-height:0 !important; padding:0 !important; margin:0; box-shadow:none }
+  .print-document :is(.word-header,.word-footer) { position:static }
+  .print-document .word-paper { display:flex; flex-direction:column }
+  .print-document .word-footer { order:1 }
+  .print-document .slide-paper { box-shadow:none }
+  .print-document mark.find-hit { background:transparent; color:inherit }
+}

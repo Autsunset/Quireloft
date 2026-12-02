@@ -1,4 +1,5 @@
 {
+  "当前没有可打印的文档内容。": "There is no document content to print.",
   "页间": "Quireloft",
   "页间 · Quireloft": "Quireloft",
   "页间 Quireloft": "Quireloft",
@@ -232,6 +233,10 @@
   "页面缩放": "Page zoom",
   "适合宽度": "Fit width",
   "适合整页": "Fit page",
+  "图纸背景": "Drawing background",
+  "跟随主题": "Follow theme",
+  "白色": "White",
+  "黑色": "Black",
   "适合图纸": "Fit drawing",
   "缩小图纸": "Zoom out",
   "放大图纸": "Zoom in",
