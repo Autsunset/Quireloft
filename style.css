@@ -130,6 +130,7 @@ details[open] > summary.file-row::before { transform: rotate(45deg) }
 #empty-state p { margin: 9px 0 0; color: var(--muted); font-size: 14px }
 kbd { padding: 1px 4px; font: 12px var(--mono); border: 1px solid var(--line); border-radius: 4px; background: var(--soft) }
 #panes, .pane, .text-pane, .office-pane, .pdf-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1; overflow: hidden }
+.pane { position: relative }
 .workspace-group, .group-body { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden }
 .group-caption { display: none }
 .multi-pane .group-caption { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 2px 6px 2px 12px; font-size: 12px; color: var(--muted); background: var(--soft); border-bottom: 1px solid var(--line) }
@@ -207,10 +208,12 @@ kbd { padding: 1px 4px; font: 12px var(--mono); border: 1px solid var(--line); b
 .page-bar button, .cell-bar button, .grid-nav button, .word-nav button { border-color: var(--line); background: var(--paper); padding: 3px 9px }
 .page-field { width: 70px }
 .page-slider { flex: 1; min-width: 24px; max-width: 360px; accent-color: var(--accent) }
-.find-bar, .format-tools { display:flex; align-items:center; flex:none; gap:5px; flex-wrap:wrap; padding:5px 10px; border-bottom:1px solid var(--line); background:var(--soft); font-size:13px }
-.find-bar input { flex:1 1 96px; min-width:50px; max-width:320px; height:30px }
-.find-count { color:var(--muted); font-variant-numeric:tabular-nums; margin-inline:2px }
-.find-bar button, .format-tools button { min-width:29px; height:29px; padding:2px 6px }
+.find-bar { position:absolute; top:10px; right:16px; z-index:12; display:flex; align-items:center; gap:5px; flex-wrap:wrap; max-width:calc(100% - 32px); padding:6px 8px; border:1px solid var(--line); border-radius:10px; background:var(--paper); box-shadow:0 4px 16px #1b191718, 0 1px 3px #1b19170f; font-size:13px }
+.format-tools { display:flex; align-items:center; flex:none; gap:5px; flex-wrap:wrap; padding:5px 10px; border-bottom:1px solid var(--line); background:var(--soft); font-size:13px }
+.find-bar input { flex:1 1 130px; min-width:90px; max-width:260px; height:29px; border-color:var(--line); background:var(--soft) }
+.find-bar input:focus { background:var(--paper); border-color:var(--accent) }
+.find-count { color:var(--muted); font-variant-numeric:tabular-nums; margin-inline:4px; font-size:12px }
+.find-bar button, .format-tools button { min-width:28px; height:28px; padding:2px 6px }
 .format-tools select, .format-tools input { height:28px; padding:1px 5px; max-width:120px }
 .format-tools .font-size { width:54px }
 .format-tools [data-format=bold] { font-weight:750 }
