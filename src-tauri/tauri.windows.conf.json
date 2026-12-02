@@ -13,6 +13,7 @@
     "windows": {
       "webviewInstallMode": { "type": "skip" },
       "nsis": {
+        "template": "installer/installer.nsi",
         "installerHooks": "installer/consent.nsh",
         "installMode": "currentUser",
         "languages": ["English", "SimpChinese", "TradChinese"],

@@ -1,6 +1,5 @@
 !define MUI_LICENSEPAGE_CHECKBOX
-!define MUI_CUSTOMFUNCTION_GUIINIT InitWizard
-!define MUI_CUSTOMFUNCTION_UNGUIINIT un.InitWizard
+!define MUI_CUSTOMFUNCTION_GUIINIT CheckUnattendedConsent
 
 ; Use the Windows display language. Hong Kong and Macao share the Traditional
 ; Chinese translation with Taiwan. Other interface languages fall back to English.
@@ -24,15 +23,6 @@
   Pop $1
   Pop $0
 !macroend
-
-Function InitWizard
-  !insertmacro SelectSystemLanguage
-  Call CheckUnattendedConsent
-FunctionEnd
-
-Function un.InitWizard
-  !insertmacro SelectSystemLanguage
-FunctionEnd
 
 ; Passive and silent installations skip the MUI license page. Require an
 ; explicit affirmative argument before maintenance pages or payload sections.

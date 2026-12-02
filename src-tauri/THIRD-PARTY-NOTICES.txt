@@ -6,6 +6,11 @@ source highlighting are adapted from WinC, Copyright 2026 Chenyme and DEEIX AI,
 GPL-3.0-or-later. Source revision b61f939f5a8b9ba545cf23bc37b849ca41947dbf:
 https://github.com/DEEIX-AI/Winc
 
+The Windows setup template in src-tauri/installer/installer.nsi is adapted from
+Tauri, Copyright (c) 2017 - Present Tauri Apps Contributors, MIT OR Apache-2.0,
+revision tauri-cli-v2.13.0.
+https://github.com/tauri-apps/tauri/tree/tauri-cli-v2.13.0/crates/tauri-bundler/src/bundle/windows/nsis
+
 Package metadata and notices distributed with dependencies for the Windows application and Rust/WebAssembly engine.
 
 @codemirror/autocomplete 6.20.4  MIT  git+https://code.haverbeke.berlin/codemirror/autocomplete.git
