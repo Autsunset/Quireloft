@@ -1,0 +1,63 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod launch;
+mod library;
+mod office;
+mod session;
+mod storage;
+use tauri::Manager;
+
+fn main() {
+    tauri::Builder::default()
+        .manage(launch::LaunchFiles::default())
+        .plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            launch::receive(
+                app,
+                args.into_iter().skip(1).map(Into::into),
+                std::path::Path::new(&cwd),
+            );
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
+        .setup(|app| {
+            app.manage(library::History::new(app.path().app_local_data_dir()?));
+            launch::receive(
+                app.handle(),
+                std::env::args_os().skip(1),
+                &std::env::current_dir()?,
+            );
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            storage::open_source,
+            storage::encode_legacy,
+            storage::latex_markdown,
+            storage::source_range,
+            storage::begin_output,
+            storage::output_bytes,
+            storage::output_copy,
+            storage::finish_output,
+            office::office_open,
+            office::office_blocks,
+            office::office_image,
+            office::office_grid,
+            office::office_find,
+            office::output_office,
+            launch::take_launch_files,
+            library::list_directory,
+            library::inspect_paths,
+            library::recent_entries,
+            library::remember_entry,
+            library::forget_recent,
+            library::restore_recent,
+            session::new_session_draft,
+            session::save_session,
+            session::load_session,
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to launch Quireloft");
+}

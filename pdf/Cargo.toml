@@ -1,0 +1,19 @@
+[package]
+name = "quireloft-pdf"
+license = "GPL-3.0-or-later"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hayro = "0.9"
+serde_json = "1"
+wasm-bindgen = "=0.2.128"
+
+[profile.release]
+lto = true
+opt-level = "s"
+strip = true

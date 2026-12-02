@@ -1,0 +1,23 @@
+{
+  "app": {
+    "windows": [
+      { "title": "页间 · Quireloft", "width": 1100, "height": 780, "decorations": false }
+    ]
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "license": "GPL-3.0-or-later",
+    "licenseFile": "../LICENSE",
+    "resources": { "THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt", "../LICENSE": "LICENSE.txt" },
+    "windows": {
+      "webviewInstallMode": { "type": "skip" },
+      "nsis": {
+        "installerHooks": "installer/consent.nsh",
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": true
+      }
+    }
+  }
+}
