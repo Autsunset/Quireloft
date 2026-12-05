@@ -51,6 +51,8 @@ use std::sync::Arc;
 use text_document::TextDocument;
 use tiff_document::ScientificTiff;
 
+const WINDOW_TITLE: &str = "页间 · Quireloft Native";
+
 enum Document {
     Workbook(Box<SheetDocument>),
     Csv(Box<CsvDocument>),
@@ -1651,7 +1653,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let restart = Arc::clone(&app.restart);
     let restart_for_icon = Arc::clone(&app.restart_for_icon);
     cpui::run(
-        Options::new("页间 · Quireloft Native")
+        Options::new(WINDOW_TITLE)
             .size(1100, 760)
             .min_size(600, 440)
             .icon(app.app_icon.startup_bitmap()),

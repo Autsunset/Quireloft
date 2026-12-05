@@ -1,6 +1,6 @@
 [package]
 name = "quireloft-native"
-version = "0.1.19"
+version = "0.1.20"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
@@ -36,7 +36,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Storage_Xps",
     "Win32_Foundation",
+    "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

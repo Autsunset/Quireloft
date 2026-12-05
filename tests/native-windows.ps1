@@ -23,10 +23,14 @@ if ([QuireloftShellIcon]::Count($exe, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0) -ne
 }
 function Test-WindowIcon($Window) {
     $wmGetIcon = 0x007f
-    $iconSmall = [IntPtr]::Zero
-    if ([QuireloftShellIcon]::Send($Window, $wmGetIcon, $iconSmall, [IntPtr]::Zero) -eq [IntPtr]::Zero) {
-        throw 'The native window is missing its icon.'
-    }
+    $wait = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        $small = [QuireloftShellIcon]::Send($Window, $wmGetIcon, [IntPtr]::Zero, [IntPtr]::Zero)
+        $large = [QuireloftShellIcon]::Send($Window, $wmGetIcon, [IntPtr]1, [IntPtr]::Zero)
+        if ($small -ne [IntPtr]::Zero -and $small -eq $large) { return }
+        Start-Sleep -Milliseconds 50
+    } while ($wait.Elapsed.TotalSeconds -lt 5)
+    throw 'The native window and taskbar do not share the selected icon.'
 }
 
 # Select by extension since the package contains one sample of each type.
@@ -54,6 +58,10 @@ $forwarder = $null
 try {
     New-Item -ItemType Directory -Path $state | Out-Null
     $env:LOCALAPPDATA = $state
+    $preferences = Join-Path $state 'Quireloft'
+    New-Item -ItemType Directory -Path $preferences | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../native/assets/icons/craft.png') `
+        -Destination (Join-Path $preferences 'app-icon.png')
     $primary = Start-Sample $samples[1]
     $ready = $false
     $wait = [Diagnostics.Stopwatch]::StartNew()

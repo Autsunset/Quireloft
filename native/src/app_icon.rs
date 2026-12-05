@@ -12,13 +12,12 @@ const EDGE: u32 = 256;
 const MAX_IMPORT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ICON_BYTES: u64 = 512 * 1024;
 const DEFAULT: &[u8] = include_bytes!("../assets/icon.png");
-const PRESETS: [(&str, &[u8]); 6] = [
+const PRESETS: [(&str, &[u8]); 5] = [
     ("默认", DEFAULT),
     ("玻璃", include_bytes!("../assets/icons/glass.png")),
     ("手作", include_bytes!("../assets/icons/craft.png")),
     ("几何", include_bytes!("../assets/icons/geometric.png")),
     ("典藏", include_bytes!("../assets/icons/editorial.png")),
-    ("矢量", include_bytes!("../assets/icons/vector.png")),
 ];
 
 #[derive(Default)]
@@ -29,6 +28,8 @@ pub struct AppIcon {
     importing: Option<Receiver<Result<Vec<u8>, String>>>,
     changed: bool,
     status: String,
+    #[cfg(windows)]
+    taskbar_icon_set: bool,
 }
 
 impl AppIcon {
@@ -51,6 +52,10 @@ impl AppIcon {
     }
 
     pub fn toolbar(&mut self, ui: &mut Ui<'_>) {
+        #[cfg(windows)]
+        if !self.taskbar_icon_set {
+            self.taskbar_icon_set = set_taskbar_icon();
+        }
         if ui.button("应用图标").ghost().clicked() {
             if self.previews.is_empty() {
                 self.previews = PRESETS.iter().map(|(_, bytes)| bitmap(bytes)).collect();
@@ -319,6 +324,52 @@ fn sync_launcher(_png: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn set_taskbar_icon() -> bool {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumThreadWindows, GetWindowTextW, SendMessageW, ICON_BIG, ICON_SMALL, WM_GETICON,
+        WM_SETICON,
+    };
+
+    unsafe extern "system" fn find_main(window: HWND, result: LPARAM) -> i32 {
+        let mut title = [0; 64];
+        let length = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) };
+        if !title[..length.max(0) as usize]
+            .iter()
+            .copied()
+            .eq(crate::WINDOW_TITLE.encode_utf16())
+        {
+            return 1;
+        }
+        // EnumThreadWindows calls this function synchronously with the pointer below.
+        unsafe { *(result as *mut HWND) = window };
+        0
+    }
+
+    let mut window: HWND = null_mut();
+    // CPUI owns the small icon handle for the window's lifetime. Share it with
+    // the large icon slot that the Windows taskbar requests.
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(find_main),
+            (&mut window as *mut HWND) as LPARAM,
+        );
+        if window.is_null() {
+            return false;
+        }
+        let icon = SendMessageW(window, WM_GETICON, ICON_SMALL as usize, 0);
+        if icon == 0 {
+            return false;
+        }
+        SendMessageW(window, WM_SETICON, ICON_BIG as usize, icon);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,8 +377,12 @@ mod tests {
     #[test]
     fn presets_are_square_and_load_after_restart() {
         let directory = tempfile::tempdir().unwrap();
-        for (_, png) in PRESETS {
-            assert_eq!(bitmap(png).size(), (EDGE, EDGE));
+        let mut seen = Vec::new();
+        for (name, png) in PRESETS {
+            let pixels = bitmap(png);
+            assert_eq!(pixels.size(), (EDGE, EDGE));
+            assert!(!seen.contains(&pixels), "duplicate icon: {name}");
+            seen.push(pixels);
             save_preference(directory.path(), Some(png)).unwrap();
             let restored = AppIcon::load(Some(directory.path().to_owned()));
             assert_eq!(restored.startup_bitmap(), bitmap(png));
