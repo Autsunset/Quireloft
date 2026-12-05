@@ -75,7 +75,7 @@ use workspace_view::Docking;
 
 const SETTINGS: &str = "settings";
 
-const WINDOW_TITLE: &str = "页间 · Quireloft";
+const WINDOW_TITLE: &str = "Quireloft";
 
 enum Document {
     Workbook(Box<SheetDocument>),
@@ -2363,7 +2363,6 @@ impl Quireloft {
         });
         if changed {
             self.preferences.language.activate();
-            ui.set_title(locale::tr(WINDOW_TITLE));
             if let Some(store) = &self.store {
                 if let Err(error) = self.preferences.save(store.directory()) {
                     self.status = localized!(
@@ -2736,7 +2735,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let restart_for_icon = Arc::clone(&app.restart_for_icon);
     cpui::run(
         theme::apply_fonts(
-            Options::new(locale::tr(WINDOW_TITLE))
+            Options::new(WINDOW_TITLE)
                 .size(1100, 760)
                 .min_size(600, 440)
                 .decorations(false)
