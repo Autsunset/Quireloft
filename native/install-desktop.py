@@ -70,7 +70,7 @@ def main():
         entry.unlink(missing_ok=True)
         icon.unlink(missing_ok=True)
     else:
-        binary = current / "quireloft-native"
+        binary = current / "quireloft"
         if not binary.is_file() or not os.access(binary, os.X_OK):
             parser.error(f"missing executable: {binary}")
         try:

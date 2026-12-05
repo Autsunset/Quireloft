@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use tempfile::NamedTempFile;
 
-const REPOSITORY: &str = "Autsunset/Quireloft";
+pub const REPOSITORY: &str = "Autsunset/Quireloft";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_RELEASE: u64 = 512 * 1024;
 const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
@@ -86,11 +86,13 @@ fn available(
     if release.tag_name != format!("v{version}") || !version.build.is_empty() {
         return Err("GitHub 发行标签格式无效。".into());
     }
-    let name = format!("Quireloft-{version}-native-{}", delivery.suffix());
+    let name = format!("Quireloft-{version}-{}", delivery.suffix());
+    let legacy = format!("Quireloft-{version}-native-{}", delivery.suffix());
     let asset = release
         .assets
         .into_iter()
-        .find(|asset| asset.name == name)
+        .filter(|asset| asset.name == name || asset.name == legacy)
+        .max_by_key(|asset| asset.name == name)
         .ok_or("该版本缺少当前平台的更新文件。")?;
     let hex = asset
         .digest
@@ -111,8 +113,8 @@ fn available(
     Ok(Some(Available {
         version,
         url: format!(
-            "https://github.com/{REPOSITORY}/releases/download/{}/{name}",
-            release.tag_name
+            "https://github.com/{REPOSITORY}/releases/download/{}/{}",
+            release.tag_name, asset.name
         ),
         length: asset.size,
         digest,
@@ -489,6 +491,28 @@ mod tests {
             Delivery::WinInstaller
         )
         .is_err());
+    }
+
+    #[test]
+    fn prefers_the_quireloft_asset_over_the_legacy_name() {
+        let hash = Some(format!("sha256:{}", "cb".repeat(32)));
+        let mut release = release("v0.1.26", Delivery::WinInstaller, hash.clone());
+        release.assets.push(Asset {
+            name: "Quireloft-0.1.26-windows-x64-setup.exe".into(),
+            size: 5,
+            digest: hash,
+        });
+        let update = available(
+            release,
+            &Version::parse("0.1.25").unwrap(),
+            Delivery::WinInstaller,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(update.length, 5);
+        assert!(update
+            .url
+            .ends_with("/Quireloft-0.1.26-windows-x64-setup.exe"));
     }
 
     #[test]

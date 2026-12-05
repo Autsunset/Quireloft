@@ -30,7 +30,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path, help="Extracted Quireloft directory")
     package = parser.parse_args().package.resolve()
-    executable = package / "quireloft-native"
+    executable = package / "quireloft"
     samples = [package / "验收样本" / name for name in ("物资清单.xlsx", "图文笔记.pdf")]
     for path in (executable, *samples):
         if not path.is_file():
@@ -58,7 +58,7 @@ def main():
                         if pid is None or list(pid.value) != [primary.pid]:
                             continue
                         title = candidate.get_full_property(title_atom, utf8)
-                        if (title and b"Quireloft Native" in title.value
+                        if (title and b"Quireloft" in title.value
                                 and candidate.get_attributes().map_state == X.IsViewable):
                             window = candidate
                             break

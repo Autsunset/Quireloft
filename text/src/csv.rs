@@ -189,6 +189,10 @@ impl CsvPage {
         (self.rows.len() - 1) as u32
     }
 
+    pub fn field_count(&self, row: u32) -> u32 {
+        self.row(row).map_or(0, |fields| fields.len() as u32)
+    }
+
     fn row(&self, row: u32) -> Option<&[(u32, u32)]> {
         let row = row as usize;
         self.fields

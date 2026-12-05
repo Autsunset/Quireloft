@@ -1,5 +1,6 @@
+use crate::cell_editor::{self, CellEditor, Finish};
 use crate::files::{FileVersion, SaveTarget};
-use crate::grid::{Content, Grid};
+use crate::grid::{CellInput, Content, Grid};
 use crate::session::WorkbookEdits;
 use crate::text_find::Find;
 use crate::workbook::{cell_label, column_label, Position, Range, RestoredBook, Workbook};
@@ -11,6 +12,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 pub struct SheetDocument {
     book: Workbook,
     grid: Grid,
+    editor: CellEditor,
     input: String,
     original: String,
     grouped: bool,
@@ -28,6 +30,7 @@ impl SheetDocument {
         let mut document = Self {
             book,
             grid: Grid::default(),
+            editor: CellEditor::default(),
             input: String::new(),
             original: String::new(),
             grouped: false,
@@ -123,6 +126,7 @@ impl SheetDocument {
     fn switch_sheet(&mut self, ui: &mut Ui<'_>, version: &FileVersion, sheet: usize) {
         self.book.switch_sheet(sheet);
         self.grid = Grid::default();
+        self.editor.close();
         self.input.clear();
         self.original.clear();
         self.grouped = false;
@@ -143,6 +147,10 @@ impl SheetDocument {
         edits
     }
 
+    pub fn prepare_print(&self, version: FileVersion, title: String) -> crate::print::Prepare {
+        self.book.prepare_print(version, title, self.draft())
+    }
+
     pub fn restore(&mut self, edits: &WorkbookEdits) -> Result<(), String> {
         if !self.can_save() {
             return Err("工作簿预览正在恢复。".into());
@@ -154,6 +162,7 @@ impl SheetDocument {
 
     fn load_input(&mut self, point: Position) -> Result<(), String> {
         let (bounds, text, grouped) = self.book.edit_target(point)?;
+        self.editor.close();
         self.grid.active = bounds.first;
         self.grid.select(bounds);
         self.input.clone_from(&text);
@@ -164,6 +173,7 @@ impl SheetDocument {
     }
 
     fn apply_edit(&mut self) {
+        self.editor.close();
         if !self.grouped && self.input != self.original {
             self.book.edit(self.grid.active, self.input.clone());
             self.original.clone_from(&self.input);
@@ -412,6 +422,35 @@ impl SheetDocument {
     ) -> Result<(), String> {
         self.poll_reload();
         self.grid.set_zoom(zoom);
+        if let Some(finish) = self.editor.finish(ui) {
+            match finish {
+                Finish::Cancel => self.input.clone_from(&self.original),
+                Finish::Commit => self.apply_edit(),
+                Finish::Move(row, col) => {
+                    self.apply_edit();
+                    let bounds = self.book.cell_bounds(self.grid.active)?;
+                    let origin = (
+                        if row > 0 {
+                            bounds.last.0
+                        } else {
+                            bounds.first.0
+                        },
+                        if col > 0 {
+                            bounds.last.1
+                        } else {
+                            bounds.first.1
+                        },
+                    );
+                    let target = self.grid.step(
+                        origin,
+                        (row, col),
+                        self.grid.workbook_size(self.book.dimensions),
+                    );
+                    self.load_input(target)?;
+                }
+            }
+            ui.request_repaint();
+        }
         let mut sheet = self.book.sheet;
         let options = self
             .book
@@ -450,34 +489,28 @@ impl SheetDocument {
             Ok(false) => {}
             Err(error) => *status = error,
         }
-        let (editor, apply) = ui.row().w_fill().px(16).pb(8).gap(10).children(|ui| {
-            ui.text(cell_label(self.grid.active)).w(72);
-            let editor = ui
-                .textarea(&mut self.input)
-                .w_fill()
-                .multiline(2)
-                .disabled(self.grouped)
-                .aria_label("单元格内容或公式")
-                .response();
-            if editor.changed() {
-                self.find.invalidate();
-            }
-            let apply = ui.button("应用").outline().disabled(self.grouped).clicked();
-            (editor, apply)
-        });
-        if apply {
-            self.apply_edit();
-        }
         let dimensions = self.grid.workbook_size(self.book.dimensions);
         let revision = self.book.revision();
         let mut grid_error = None;
-        let (grid, clicked) = ui.key(self.book.sheet, |ui| {
-            self.grid.show(ui, tag, dimensions, revision, |point| {
-                self.book.cell_bounds(point).unwrap_or_else(|error| {
-                    grid_error.get_or_insert(error);
-                    Range::between(point, point)
-                })
+        let label = format!("单元格 {} 内容或公式", cell_label(self.grid.active));
+        let editor = if self.editor.open() {
+            Some(CellInput {
+                editor: &mut self.editor,
+                bounds: self.book.cell_bounds(self.grid.active)?,
+                value: &mut self.input,
+                label: &label,
             })
+        } else {
+            None
+        };
+        let (grid, clicked, double_click) = ui.key(self.book.sheet, |ui| {
+            self.grid
+                .show(ui, tag, dimensions, revision, editor, |point| {
+                    self.book.cell_bounds(point).unwrap_or_else(|error| {
+                        grid_error.get_or_insert(error);
+                        Range::between(point, point)
+                    })
+                })
         });
         if let Some(error) = grid_error {
             return Err(error);
@@ -486,12 +519,22 @@ impl SheetDocument {
             self.apply_edit();
             self.load_input(point)?;
         }
-        if !self.grouped
-            && (ui.key_pressed_on(&grid, Key::Enter) || ui.key_pressed_on(&grid, Key::F2))
-        {
-            ui.focus(&editor);
+        self.editor.focus_grid(ui, &grid);
+        if !self.editor.open() {
+            if let Some(replacement) = cell_editor::activation(ui, &grid, double_click) {
+                if self.grouped {
+                    *status = "该单元格属于数组公式或数据表，不能单独编辑。".into();
+                } else {
+                    if let Some(value) = replacement {
+                        self.input = value;
+                    }
+                    self.editor.start();
+                    self.grid.reveal_cell(self.grid.active, dimensions.1);
+                    ui.request_repaint();
+                }
+            }
         }
-        if grid.focused() && ui.shortcut_pressed(Shortcut::command('c')) {
+        if grid.focused() && ui.key_pressed_on(&grid, Key::Copy) {
             *status = self.copy(ui)?;
         }
         if grid.focused() && self.can_save() {
@@ -500,8 +543,9 @@ impl SheetDocument {
                 self.history(ui, version, true)?;
             } else if ui.shortcut_pressed(key('y')) || ui.shortcut_pressed(key('z').shift()) {
                 self.history(ui, version, false)?;
-            } else if ui.shortcut_pressed(key('v')) {
-                if let Some(text) = ui.clipboard_text() {
+            } else if let Some(pasted) = ui.ime_on(&grid).filter(|ime| ime.pasted()) {
+                if !pasted.text().is_empty() {
+                    let text = pasted.text().to_owned();
                     self.apply_edit();
                     let count = self.book.paste(self.grid.selection.first, &text)?;
                     let selection = self.grid.selection;

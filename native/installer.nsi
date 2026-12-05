@@ -9,6 +9,7 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+!include "WordFunc.nsh"
 !include "Sections.nsh"
 !include "nsDialogs.nsh"
 !include "x64.nsh"
@@ -163,7 +164,7 @@ LangString InstallFailed ${LANG_TRADCHINESE} "無法寫入安裝目錄 $INSTDIR�
 
 !macro AddOpenWith EXT
   WriteRegStr HKCU "${CLASSES}\${EXT}\OpenWithProgids" "${PROGID}" ""
-  WriteRegStr HKCU "${CLASSES}\Applications\quireloft-native.exe\SupportedTypes" "${EXT}" ""
+  WriteRegStr HKCU "${CLASSES}\Applications\quireloft.exe\SupportedTypes" "${EXT}" ""
 !macroend
 
 !macro RemoveOpenWith EXT
@@ -204,7 +205,7 @@ LangString InstallFailed ${LANG_TRADCHINESE} "無法寫入安裝目錄 $INSTDIR�
   ${EndIf}
 !macroend
 
-!macro RemoveInstall DIR APP KEY
+!macro RemoveInstall DIR KEY
   ${If} ${DIR} != ""
     StrCpy $1 ${DIR}
     ${If} ${FileExists} "$1\uninstall.exe"
@@ -217,7 +218,8 @@ LangString InstallFailed ${LANG_TRADCHINESE} "無法寫入安裝目錄 $INSTDIR�
         Abort
       ${EndIf}
     ${EndIf}
-    ${If} ${FileExists} "$1\${APP}"
+    ${If} ${FileExists} "$1\quireloft.exe"
+    ${OrIf} ${FileExists} "$1\quireloft-native.exe"
       MessageBox MB_ICONSTOP "$(UninstallFailed)" /SD IDOK
       SetErrorLevel 1603
       Abort
@@ -240,7 +242,7 @@ Function PreviousVersionPage
     Abort
   ${EndIf}
   ${If} $NativeDir != ""
-    ${NSD_CreateLabel} 0 8u 100% 35u "Quireloft Native $NativeVersion$\r$\n$NativeDir"
+    ${NSD_CreateLabel} 0 8u 100% 35u "Quireloft $NativeVersion$\r$\n$NativeDir"
     Pop $0
   ${EndIf}
   ${If} $LegacyDir != ""
@@ -268,14 +270,25 @@ Section "Quireloft" CORE
   Delete "$0"
 
   !insertmacro CheckClosed $NativeDir "quireloft-native.exe"
+  !insertmacro CheckClosed $NativeDir "quireloft.exe"
   !insertmacro CheckClosed $LegacyDir "quireloft.exe"
   SetOutPath "$TEMP"
-  !insertmacro RemoveInstall $NativeDir "quireloft-native.exe" "${UNINSTALL_KEY}"
-  !insertmacro RemoveInstall $LegacyDir "quireloft.exe" "${LEGACY_UNINSTALL_KEY}"
+  !insertmacro RemoveInstall $NativeDir "${UNINSTALL_KEY}"
+  !insertmacro RemoveInstall $LegacyDir "${LEGACY_UNINSTALL_KEY}"
 
   ClearErrors
   SetOutPath "$INSTDIR"
-  File "${PAYLOAD}${PATH_SEP}quireloft-native.exe"
+  File "${PAYLOAD}${PATH_SEP}quireloft.exe"
+  ; Pre-0.1.26 updater workers start the old executable path after installation.
+  ${If} ${Silent}
+    ${If} $NativeDir == $INSTDIR
+    ${AndIf} $NativeVersion != ""
+      ${VersionCompare} "$NativeVersion" "0.1.26" $0
+      ${If} $0 == 2
+        CopyFiles /SILENT "$INSTDIR\quireloft.exe" "$INSTDIR\quireloft-native.exe"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
   File "${PAYLOAD}${PATH_SEP}LICENSE.txt"
   File "${PAYLOAD}${PATH_SEP}THIRD-PARTY-NOTICES.txt"
   File "${PAYLOAD}${PATH_SEP}README.txt"
@@ -296,7 +309,7 @@ Section "Quireloft" CORE
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Quireloft"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\quireloft-native.exe"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\quireloft.exe"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
@@ -304,7 +317,7 @@ SectionEnd
 
 Section "$(StartMenuTitle)" START_MENU
   ClearErrors
-  CreateShortCut "${START_MENU_LINK}" "$INSTDIR\quireloft-native.exe"
+  CreateShortCut "${START_MENU_LINK}" "$INSTDIR\quireloft.exe"
   ${IfNot} ${Errors}
     WriteRegDWORD HKCU "${NATIVE_KEY}" "StartMenuShortcut" 1
   ${EndIf}
@@ -312,7 +325,7 @@ SectionEnd
 
 Section /o "$(DesktopTitle)" DESKTOP_SHORTCUT
   ClearErrors
-  CreateShortCut "${DESKTOP_LINK}" "$INSTDIR\quireloft-native.exe"
+  CreateShortCut "${DESKTOP_LINK}" "$INSTDIR\quireloft.exe"
   ${IfNot} ${Errors}
     WriteRegDWORD HKCU "${NATIVE_KEY}" "DesktopShortcut" 1
   ${EndIf}
@@ -321,11 +334,11 @@ SectionEnd
 Section /o "$(AssociationsTitle)" ASSOCIATIONS
   WriteRegDWORD HKCU "${NATIVE_KEY}" "FileAssociations" 1
   WriteRegStr HKCU "${CLASSES}\${PROGID}" "" "Quireloft document"
-  WriteRegStr HKCU "${CLASSES}\${PROGID}\DefaultIcon" "" '"$INSTDIR\quireloft-native.exe",0'
-  WriteRegStr HKCU "${CLASSES}\${PROGID}\shell\open\command" "" '"$INSTDIR\quireloft-native.exe" "%1"'
-  WriteRegStr HKCU "${CLASSES}\Applications\quireloft-native.exe" "FriendlyAppName" "页间 · Quireloft"
-  WriteRegStr HKCU "${CLASSES}\Applications\quireloft-native.exe\DefaultIcon" "" '"$INSTDIR\quireloft-native.exe",0'
-  WriteRegStr HKCU "${CLASSES}\Applications\quireloft-native.exe\shell\open\command" "" '"$INSTDIR\quireloft-native.exe" "%1"'
+  WriteRegStr HKCU "${CLASSES}\${PROGID}\DefaultIcon" "" '"$INSTDIR\quireloft.exe",0'
+  WriteRegStr HKCU "${CLASSES}\${PROGID}\shell\open\command" "" '"$INSTDIR\quireloft.exe" "%1"'
+  WriteRegStr HKCU "${CLASSES}\Applications\quireloft.exe" "FriendlyAppName" "页间 · Quireloft"
+  WriteRegStr HKCU "${CLASSES}\Applications\quireloft.exe\DefaultIcon" "" '"$INSTDIR\quireloft.exe",0'
+  WriteRegStr HKCU "${CLASSES}\Applications\quireloft.exe\shell\open\command" "" '"$INSTDIR\quireloft.exe" "%1"'
   !insertmacro QuireloftAssociations AddOpenWith
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
@@ -396,10 +409,11 @@ Function .onInit
 FunctionEnd
 
 Section "Uninstall"
+  !insertmacro CheckClosed $INSTDIR "quireloft.exe"
   !insertmacro CheckClosed $INSTDIR "quireloft-native.exe"
   !insertmacro QuireloftAssociations RemoveOpenWith
   DeleteRegKey HKCU "${CLASSES}\${PROGID}"
-  DeleteRegKey HKCU "${CLASSES}\Applications\quireloft-native.exe"
+  DeleteRegKey HKCU "${CLASSES}\Applications\quireloft.exe"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
   ReadRegDWORD $0 HKCU "${NATIVE_KEY}" "StartMenuShortcut"
   ${If} $0 == 1
@@ -409,6 +423,7 @@ Section "Uninstall"
   ${If} $0 == 1
     Delete "${DESKTOP_LINK}"
   ${EndIf}
+  Delete "$INSTDIR\quireloft.exe"
   Delete "$INSTDIR\quireloft-native.exe"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"

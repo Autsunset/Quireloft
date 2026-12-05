@@ -88,6 +88,68 @@ impl Default for Settings {
 
 pub type Sides = Vec<Vec<Option<usize>>>;
 
+#[derive(Clone)]
+pub struct ImagePage {
+    size: (f64, f64),
+    image: Stream,
+}
+
+impl ImagePage {
+    pub fn new(
+        (width, height): (f32, f32),
+        (pixel_width, pixel_height): (u32, u32),
+        rgb: Vec<u8>,
+    ) -> Result<Self, String> {
+        if !width.is_finite()
+            || !height.is_finite()
+            || width <= 0.
+            || height <= 0.
+            || pixel_width == 0
+            || pixel_height == 0
+            || u64::from(pixel_width) * u64::from(pixel_height) != rgb.len() as u64 / 3
+            || !rgb.len().is_multiple_of(3)
+        {
+            return Err("打印图像尺寸无效。".into());
+        }
+        let mut image = Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Image",
+                "Width" => i64::from(pixel_width), "Height" => i64::from(pixel_height),
+                "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+                "Interpolate" => true,
+            },
+            rgb,
+        );
+        image.compress().map_err(err)?;
+        Ok(Self {
+            size: (f64::from(width), f64::from(height)),
+            image,
+        })
+    }
+
+    fn add_to(self, doc: &mut Document) -> Result<SourcePage, String> {
+        let (w, h) = self.size;
+        let image = doc.add_object(self.image);
+        let content = Content {
+            operations: vec![
+                numbers("cm", [w, 0., 0., h, 0., 0.]),
+                Operation::new("Do", vec![Object::Name(b"Image".to_vec())]),
+            ],
+        }
+        .encode()
+        .map_err(err)?;
+        let form = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "FormType" => 1,
+                "BBox" => array([0., 0., w, h]),
+                "Resources" => dictionary! { "XObject" => dictionary! { "Image" => image } },
+            },
+            content,
+        ));
+        Ok(SourcePage { form, size: (w, h) })
+    }
+}
+
 impl Settings {
     pub fn grid(&self) -> (usize, usize) {
         match self.mode {
@@ -197,6 +259,72 @@ pub fn write_pdf(
     output: &mut impl Write,
 ) -> Result<(), String> {
     let sides = settings.arrange(pages)?;
+    write_sides(bytes, pages[0], &sides, settings, output)
+}
+
+/// Compose one physical side with the same source page geometry as the full print job.
+pub fn write_side(
+    bytes: &[u8],
+    first: usize,
+    side: &[Option<usize>],
+    settings: &Settings,
+    output: &mut impl Write,
+) -> Result<(), String> {
+    write_sides(
+        bytes,
+        first,
+        &one_side(first, side, settings)?,
+        settings,
+        output,
+    )
+}
+
+pub fn write_images(
+    pages: &[usize],
+    settings: &Settings,
+    output: &mut impl Write,
+    load: impl FnMut(usize) -> Result<ImagePage, String>,
+) -> Result<(), String> {
+    let sides = settings.arrange(pages)?;
+    write_image_sides(pages[0], &sides, settings, output, load)
+}
+
+pub fn write_image_side(
+    first: usize,
+    side: &[Option<usize>],
+    settings: &Settings,
+    output: &mut impl Write,
+    load: impl FnMut(usize) -> Result<ImagePage, String>,
+) -> Result<(), String> {
+    write_image_sides(
+        first,
+        &one_side(first, side, settings)?,
+        settings,
+        output,
+        load,
+    )
+}
+
+fn one_side<'a>(
+    first: usize,
+    side: &'a [Option<usize>],
+    settings: &Settings,
+) -> Result<[&'a [Option<usize>]; 1], String> {
+    settings.arrange(&[first])?;
+    let (cols, rows) = settings.grid();
+    if side.len() != cols * rows || (settings.mode == Mode::Single && side[0].is_none()) {
+        return Err("打印纸面的页码布局无效。".into());
+    }
+    Ok([side])
+}
+
+fn write_sides(
+    bytes: &[u8],
+    first: usize,
+    sides: &[impl AsRef<[Option<usize>]>],
+    settings: &Settings,
+    output: &mut impl Write,
+) -> Result<(), String> {
     let mut doc = Document::load_mem(bytes).map_err(err)?;
     if doc.is_encrypted() || doc.encryption_state.is_some() {
         return Err("请先提供未加密的 PDF 副本。".into());
@@ -205,11 +333,48 @@ pub fn write_pdf(
     if doc.version.as_str() < "1.7" {
         doc.version = "1.7".into();
     }
+    impose(doc, first, sides, settings, output, |doc, index| {
+        let id = *ids.get(index).ok_or("PDF 页码超出范围。")?;
+        page_form(doc, id)
+    })
+}
+
+fn write_image_sides(
+    first: usize,
+    sides: &[impl AsRef<[Option<usize>]>],
+    settings: &Settings,
+    output: &mut impl Write,
+    mut load: impl FnMut(usize) -> Result<ImagePage, String>,
+) -> Result<(), String> {
+    impose(
+        Document::with_version("1.7"),
+        first,
+        sides,
+        settings,
+        output,
+        |doc, index| load(index)?.add_to(doc),
+    )
+}
+
+fn impose(
+    mut doc: Document,
+    first: usize,
+    sides: &[impl AsRef<[Option<usize>]>],
+    settings: &Settings,
+    output: &mut impl Write,
+    mut form: impl FnMut(&mut Document, usize) -> Result<SourcePage, String>,
+) -> Result<(), String> {
     let mut forms = HashMap::new();
-    for &index in pages {
+    let first_for_layout = (settings.mode != Mode::Single).then_some(first);
+    for index in first_for_layout.into_iter().chain(
+        sides
+            .iter()
+            .flat_map(|side| side.as_ref())
+            .flatten()
+            .copied(),
+    ) {
         if let std::collections::hash_map::Entry::Vacant(entry) = forms.entry(index) {
-            let id = *ids.get(index).ok_or("PDF 页码超出范围。")?;
-            entry.insert(page_form(&mut doc, id)?);
+            entry.insert(form(&mut doc, index)?);
         }
     }
     let tree = doc.new_object_id();
@@ -218,13 +383,13 @@ pub fn write_pdf(
         .as_ref()
         .map(|mark| watermark_form(&mut doc, mark))
         .transpose()?;
-    let first = forms[&pages[0]];
     let mut kids = Vec::with_capacity(sides.len());
     for side in sides {
+        let side = side.as_ref();
         let model = if settings.mode == Mode::Single {
             forms[&side[0].unwrap()]
         } else {
-            first
+            forms[&first]
         };
         let (w, h) = settings.size(model.size);
         let (cols, rows) = settings.grid();
@@ -235,7 +400,7 @@ pub fn write_pdf(
         );
         let mut xobjects = Dictionary::new();
         let mut ops = Vec::new();
-        for (slot, index) in side.into_iter().enumerate() {
+        for (slot, index) in side.iter().copied().enumerate() {
             let Some(index) = index else {
                 continue;
             };
@@ -745,5 +910,42 @@ mod tests {
         let red = |pixel: &[u8]| pixel[0] > 150 && pixel[1] < 150 && pixel[2] < 150;
         assert!((0..h).all(|y| !(0..w / 2).any(|x| red(&rgba[(y * w + x) * 4..][..4]))));
         assert!((0..h).any(|y| (w / 2..w).any(|x| red(&rgba[(y * w + x) * 4..][..4]))));
+    }
+
+    #[test]
+    fn preview_uses_the_same_paper_and_content_as_the_exported_side() {
+        let settings = Settings {
+            paper: Paper::Original,
+            mode: Mode::Booklet {
+                right_binding: true,
+                faces: Faces::Both,
+            },
+            ..Settings::default()
+        };
+        let pages = [0, 1, 2];
+        let sides = settings.arrange(&pages).unwrap();
+        let load = |index| {
+            let (size, rgb) = match index {
+                0 => ((200., 300.), [185, 70, 40]),
+                1 => ((300., 150.), [49, 178, 24]),
+                _ => ((140., 450.), [30, 80, 200]),
+            };
+            ImagePage::new(size, (1, 1), rgb.to_vec())
+        };
+        let mut output = Vec::new();
+        write_images(&pages, &settings, &mut output, load).unwrap();
+        let mut all = PdfDocument::new(output);
+        assert_eq!(all.open("").unwrap(), sides.len());
+        for (index, side) in sides.iter().enumerate() {
+            let mut output = Vec::new();
+            write_image_side(pages[0], side, &settings, &mut output, load).unwrap();
+            let mut preview = PdfDocument::new(output);
+            assert_eq!(preview.open("").unwrap(), 1);
+            assert_eq!(preview.page_size(0).unwrap(), vec![300., 200.]);
+            assert_eq!(
+                preview.render_page(0, 0.5).unwrap().into_rgba(),
+                all.render_page(index, 0.5).unwrap().into_rgba(),
+            );
+        }
     }
 }

@@ -1,3 +1,4 @@
+use crate::cell_editor::CellEditor;
 use crate::workbook::{column_label, Cell, Position, Range, MAX_COLS, MAX_ROWS};
 use cpui::{Color, Font, Frame, Key, Rect, Response, Shortcut, Sizing, Ui};
 use std::borrow::Cow;
@@ -23,6 +24,13 @@ const SELECTED: Color = Color::hex(0xe0f1e7);
 pub enum Content<'a> {
     Plain(Cow<'a, str>),
     Formatted(&'a Cell),
+}
+
+pub struct CellInput<'a> {
+    pub editor: &'a mut CellEditor,
+    pub bounds: Range,
+    pub value: &'a mut String,
+    pub label: &'a str,
 }
 
 pub struct Grid {
@@ -99,9 +107,11 @@ impl Grid {
         tag: u32,
         (rows, cols): Position,
         content_revision: u64,
+        input: Option<CellInput<'_>>,
         mut bounds: impl FnMut(Position) -> Range,
-    ) -> (Response, Option<Position>) {
+    ) -> (Response, Option<Position>, bool) {
         let grid_height = self.col_header() + rows as f32 * self.row_height();
+        let editing = input.is_some();
         let reveal = self.reveal.take();
         let revision = self.paint_revision((rows, cols), content_revision);
         let (response, area) = ui.column().fill().children_with_response(|ui| {
@@ -111,6 +121,7 @@ impl Grid {
                         .custom_area(tag, Sizing::FILL, grid_height)
                         .opaque()
                         .revision(revision)
+                        .ime()
                         .keys(&[
                             Key::Up,
                             Key::Down,
@@ -135,6 +146,9 @@ impl Grid {
                             .pt(y)
                             .children(|ui| ui.canvas(1, 1).paint(|_| {}));
                         ui.scroll_into_view(&marker);
+                    }
+                    if let Some(input) = input {
+                        ui.key("cell-editor", |ui| self.cell_input(ui, grid.rect(), input));
                     }
                     grid
                 })
@@ -168,8 +182,13 @@ impl Grid {
             }
         });
         let mut activated = None;
-        if let Some(hit) = hit {
-            if self.dragging {
+        let mut double_click = false;
+        if let Some(hit) = hit.filter(|_| !editing) {
+            if response.double_clicked() && !shift_click {
+                self.select(bounds(hit));
+                activated = Some(hit);
+                double_click = true;
+            } else if self.dragging {
                 if !self.extent.contains(hit) {
                     self.extend_selection(bounds(hit));
                 }
@@ -286,7 +305,53 @@ impl Grid {
         {
             ui.request_repaint();
         }
-        (response, activated)
+        (response, activated, double_click)
+    }
+
+    fn cell_input(&self, ui: &mut Ui<'_>, grid: Rect, input: CellInput<'_>) {
+        let body = self.body();
+        let bounds = self.cell_rect(grid, input.bounds);
+        let visible = bounds.intersect(body);
+        if visible.w <= 4.0 || visible.h <= 2.0 {
+            return;
+        }
+        let theme = crate::document_zoom::text_theme(ui.theme(), self.zoom);
+        // The editor sits in the scrolling content, clipped below the column headers.
+        let rows = input.value.lines().count().clamp(1, 4) as u32;
+        ui.column()
+            .w(visible.w)
+            .offset(visible.x - grid.x, visible.y - grid.y)
+            .self_start()
+            .justify_self_start()
+            .children(|ui| {
+                ui.with_theme(theme, |ui| {
+                    input
+                        .editor
+                        .show(ui, input.value, visible.w, rows, input.label)
+                });
+            });
+    }
+
+    fn cell_rect(&self, grid: Rect, bounds: Range) -> Rect {
+        let (first, last) = (bounds.first, bounds.last);
+        Rect::new(
+            self.body().x + (f64::from(first.1) - f64::from(self.left)) as f32 * self.col_width(),
+            grid.y + self.col_header() + (first.0 - 1) as f32 * self.row_height(),
+            (last.1 - first.1 + 1) as f32 * self.col_width(),
+            (last.0 - first.0 + 1) as f32 * self.row_height(),
+        )
+    }
+
+    pub fn step(&mut self, point: Position, by: (i32, i32), dimensions: Position) -> Position {
+        let target = step_cell(
+            Range::between(point, point),
+            by.0,
+            by.1,
+            dimensions.0,
+            dimensions.1,
+        );
+        self.reveal_cell(target, dimensions.1);
+        target
     }
 
     fn paint_revision(&self, dimensions: Position, content_revision: u64) -> u64 {
@@ -400,74 +465,7 @@ impl Grid {
                     }
                     frame.rect(Rect::new(x, y + h - 1.0, w, 1.0), GRID);
                     frame.rect(Rect::new(x + w - 1.0, y, 1.0, h), GRID);
-                    if let Some(Content::Plain(value)) = content {
-                        let text_box = Rect::new(x + 7.0, y + 2.0, w - 14.0, h - 4.0);
-                        for (index, line) in value.lines().take(2).enumerate() {
-                            let (line, _) = line.split_at(line.floor_char_boundary(512));
-                            frame.text(
-                                Font::ui(14.0 * self.zoom),
-                                (text_box.x, y + (16.0 + index as f32 * 16.0) * self.zoom),
-                                line,
-                                INK,
-                                text_box,
-                            );
-                        }
-                    } else if let Some(cell) = cell {
-                        let size = cell
-                            .size
-                            .map_or(14.0, |pt| (pt as f32 * 4.0 / 3.0).clamp(1.0, 534.0))
-                            * self.zoom;
-                        let mut font = if cell.font.as_deref().is_some_and(|family| {
-                            ["Consolas", "Courier", "Courier New", "monospace"]
-                                .iter()
-                                .any(|mono| family.eq_ignore_ascii_case(mono))
-                        }) {
-                            Font::mono(size)
-                        } else {
-                            Font::ui(size)
-                        };
-                        if cell.bold {
-                            font = font.bold();
-                        }
-                        if cell.italic {
-                            font = font.italic();
-                        }
-                        let ink = color(&cell.color).unwrap_or(INK);
-                        let text_box = Rect::new(x + 7.0, y + 2.0, w - 14.0, h - 4.0);
-                        let line_height = (size * 1.18).max(4.0);
-                        for (i, line) in cell
-                            .display
-                            .lines()
-                            .take((h / line_height).ceil() as usize)
-                            .enumerate()
-                        {
-                            let align = cell.align.as_deref().unwrap_or(if cell.number {
-                                "right"
-                            } else {
-                                "left"
-                            });
-                            let right =
-                                matches!(align, "right") || align == "general" && cell.number;
-                            let width = if right || align == "center" || cell.underline {
-                                frame.measure(font, line)
-                            } else {
-                                0.0
-                            };
-                            let x = match align {
-                                "center" => text_box.x + ((text_box.w - width) / 2.0).max(0.0),
-                                _ if right => (text_box.right() - width).max(text_box.x),
-                                _ => text_box.x,
-                            };
-                            let baseline = y + size + 2.0 + i as f32 * line_height;
-                            frame.text(font, (x, baseline), line, ink, text_box);
-                            if cell.underline {
-                                frame.rect(
-                                    Rect::new(x, baseline + 1.0, width, 1.0).intersect(text_box),
-                                    ink,
-                                );
-                            }
-                        }
-                    }
+                    paint_content(frame, box_rect, content, self.zoom);
                     if bounds.contains(self.active) {
                         outline(frame, box_rect);
                     }
@@ -547,7 +545,82 @@ fn step_cell(current: Range, dr: i32, dc: i32, rows: u32, cols: u32) -> Position
     )
 }
 
-fn color(code: &Option<String>) -> Option<Color> {
+pub fn paint_content(
+    frame: &mut Frame<'_>,
+    Rect { x, y, w, h }: Rect,
+    content: Option<Content<'_>>,
+    zoom: f32,
+) {
+    if let Some(Content::Plain(value)) = content {
+        let text_box = Rect::new(x + 7.0, y + 2.0, w - 14.0, h - 4.0);
+        let lines = ((h - 2.) / (16. * zoom)) as usize;
+        for (index, line) in value.lines().take(lines.max(1)).enumerate() {
+            let (line, _) = line.split_at(line.floor_char_boundary(512));
+            frame.text(
+                Font::ui(14.0 * zoom),
+                (text_box.x, y + (16.0 + index as f32 * 16.0) * zoom),
+                line,
+                INK,
+                text_box,
+            );
+        }
+    } else if let Some(Content::Formatted(cell)) = content {
+        let size = cell
+            .size
+            .map_or(14.0, |pt| (pt as f32 * 4.0 / 3.0).clamp(1.0, 534.0))
+            * zoom;
+        let mut font = if cell.font.as_deref().is_some_and(|family| {
+            ["Consolas", "Courier", "Courier New", "monospace"]
+                .iter()
+                .any(|mono| family.eq_ignore_ascii_case(mono))
+        }) {
+            Font::mono(size)
+        } else {
+            Font::ui(size)
+        };
+        if cell.bold {
+            font = font.bold();
+        }
+        if cell.italic {
+            font = font.italic();
+        }
+        let ink = color(&cell.color).unwrap_or(INK);
+        let text_box = Rect::new(x + 7.0, y + 2.0, w - 14.0, h - 4.0);
+        let line_height = (size * 1.18).max(4.0);
+        for (i, line) in cell
+            .display
+            .lines()
+            .take((h / line_height).ceil() as usize)
+            .enumerate()
+        {
+            let align = cell
+                .align
+                .as_deref()
+                .unwrap_or(if cell.number { "right" } else { "left" });
+            let right = matches!(align, "right") || align == "general" && cell.number;
+            let width = if right || align == "center" || cell.underline {
+                frame.measure(font, line)
+            } else {
+                0.0
+            };
+            let x = match align {
+                "center" => text_box.x + ((text_box.w - width) / 2.0).max(0.0),
+                _ if right => (text_box.right() - width).max(text_box.x),
+                _ => text_box.x,
+            };
+            let baseline = y + size + 2.0 + i as f32 * line_height;
+            frame.text(font, (x, baseline), line, ink, text_box);
+            if cell.underline {
+                frame.rect(
+                    Rect::new(x, baseline + 1.0, width, 1.0).intersect(text_box),
+                    ink,
+                );
+            }
+        }
+    }
+}
+
+pub fn color(code: &Option<String>) -> Option<Color> {
     let rgb = code.as_deref()?.strip_prefix('#')?;
     u32::from_str_radix(rgb, 16).ok().map(Color::hex)
 }
@@ -613,9 +686,10 @@ mod tests {
         impl cpui::App for App {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.column().fill().children(|ui| {
-                    self.grid.show(ui, 0, (40, 20), self.revision, |point| {
-                        Range::between(point, point)
-                    });
+                    self.grid
+                        .show(ui, 0, (40, 20), self.revision, None, |point| {
+                            Range::between(point, point)
+                        });
                 });
             }
 

@@ -1,6 +1,8 @@
 use crate::files::{FileVersion, SaveTarget};
+use crate::grid::Content;
 use crate::session::WorkbookEdits;
 use crate::text_find::Matches;
+use crate::{print, print_table};
 use quireloft_office::{Format, OfficeFile};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -103,7 +105,7 @@ struct BookInfo {
     legacy: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Cell {
     pub input: String,
     pub display: String,
@@ -667,6 +669,61 @@ impl Workbook {
         }
     }
 
+    pub fn prepare_print(
+        &self,
+        version: FileVersion,
+        title: String,
+        edits: WorkbookEdits,
+    ) -> print::Prepare {
+        let (sheet, path) = (self.sheet, self.path.clone());
+        let name = self.sheets[sheet].name.clone();
+        let snapshot = self
+            .file
+            .as_deref()
+            .ok_or_else(|| "工作簿预览正在恢复。".to_owned())
+            .and_then(OfficeFile::sheet_snapshot);
+        Box::new(move || {
+            version.check(&path)?;
+            let mut file = snapshot?;
+            let layout = file.sheet_print_geometry(sheet, &edits.cells)?;
+            let range = layout
+                .occupied
+                .iter()
+                .map(|&point| Range::between(point, point))
+                .chain(layout.merges.iter().map(|&(a, b)| Range::between(a, b)))
+                .reduce(Range::union)
+                .ok_or("当前工作表没有可打印的内容。")?;
+            let mut widths = vec![72.; MAX_COLS as usize + 1];
+            for (first, last, width) in layout.widths {
+                if let Some(cols) =
+                    widths.get_mut(first.max(1) as usize..=last.min(MAX_COLS) as usize)
+                {
+                    cols.fill((width as f32 * 5.25 + 4.).clamp(14., 760.));
+                }
+            }
+            let plan = print_table::Plan::new(
+                range,
+                |row| layout.heights.get(&row).copied().unwrap_or(17.) as f32,
+                |col| widths[col as usize],
+                Some(&layout.occupied),
+            );
+            let mut source =
+                print::Source::pages(title, 1, plan.len(), print::original_size(), move |page| {
+                    let range = plan.range(page);
+                    let (view, _) = load_range(&mut file, sheet, range, &edits)?;
+                    plan.render(page, |point| {
+                        let bounds = view.bounds(point);
+                        (
+                            bounds,
+                            view.cells.get(&bounds.first).map(Content::Formatted),
+                        )
+                    })
+                });
+            source.sheet = Some(name);
+            Ok(source)
+        })
+    }
+
     pub fn save(&mut self, target: SaveTarget<'_>, version: &mut FileVersion) -> Result<()> {
         let conversion = self.conversion_extension();
         if let Some(extension) = conversion {
@@ -757,13 +814,25 @@ fn read_tile(
     origin: Position,
     edits: &WorkbookEdits,
 ) -> Result<(Tile, Position)> {
-    let data = file.sheet_view(
-        sheet,
+    let range = Range::between(
         origin,
-        (TILE_ROWS, TILE_COLS),
-        &edits.cells,
-        &edits.formats,
-    )?;
+        (
+            (origin.0 + TILE_ROWS - 1).min(MAX_ROWS),
+            (origin.1 + TILE_COLS - 1).min(MAX_COLS),
+        ),
+    );
+    load_range(file, sheet, range, edits)
+}
+
+fn load_range(
+    file: &mut OfficeFile,
+    sheet: usize,
+    range: Range,
+    edits: &WorkbookEdits,
+) -> Result<(Tile, Position)> {
+    let origin = range.first;
+    let extent = (range.last.0 - origin.0 + 1, range.last.1 - origin.1 + 1);
+    let data = file.sheet_view(sheet, origin, extent, &edits.cells, &edits.formats)?;
     let view: EngineView = serde_json::from_value(data).map_err(|error| error.to_string())?;
     let tile = Tile {
         origin,
@@ -784,6 +853,16 @@ fn read_tile(
             .collect(),
     };
     Ok((tile, (view.rows, view.cols)))
+}
+
+impl Tile {
+    fn bounds(&self, point: Position) -> Range {
+        self.merges
+            .iter()
+            .find(|merge| merge.contains(point))
+            .copied()
+            .unwrap_or_else(|| Range::between(point, point))
+    }
 }
 
 fn put<T: Clone>(

@@ -16,7 +16,7 @@ Windows 和 Linux 共用 Rust 和 CPUI 的原生桌面入口。原生版直接�
 cargo run --manifest-path native/Cargo.toml --release --locked -- "验收样本/物资清单.xlsx"
 ```
 
-在 Windows x64 和 Linux x64 上均可用 `cargo build --manifest-path native/Cargo.toml --release --locked` 构建。程序位于 `native/target/release/`，Windows 文件名是 `quireloft-native.exe`，Linux 文件名是 `quireloft-native`。Linux 的文件对话框使用 `zenity` 或 `kdialog`，打印使用 CUPS 的 `lp` 命令。
+在 Windows x64 和 Linux x64 上均可用 `cargo build --manifest-path native/Cargo.toml --release --locked` 构建。程序位于 `native/target/release/`，Windows 文件名是 `quireloft.exe`，Linux 文件名是 `quireloft`。Linux 的文件对话框使用 `zenity` 或 `kdialog`，打印使用 CUPS 的 `lp` 命令。
 
 通过「文件栏」浏览文件夹、按名称筛选或重开最近 30 个文件和文件夹。Ctrl+Shift+O 打开系统目录选择器，也可以拖入文件夹或直接输入路径。目录在后台读取，界面只渲染可见行。正常退出时保存最近记录和上次浏览的目录。
 

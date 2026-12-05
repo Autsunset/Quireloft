@@ -23,6 +23,8 @@ try {
         $process = [Diagnostics.Process]::Start($info)
         $process.WaitForExit()
         if ($process.ExitCode -ne 0) { throw "Installer exited with code $($process.ExitCode)." }
+        $newTarget = Join-Path $folder 'quireloft.exe'
+        if (Test-Path -LiteralPath $newTarget -PathType Leaf) { $target = $newTarget }
     } else {
         $backup = "$stage.previous"
         [IO.File]::Replace($stage, $target, $backup)

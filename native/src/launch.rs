@@ -1,6 +1,7 @@
 use cpui::Waker;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,11 +12,74 @@ const EXTENSION: &str = "launch";
 const MAX_FILES: usize = 4096;
 const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
+#[cfg(windows)]
+pub fn open_external(target: &OsStr) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let target: Vec<u16> = target.encode_wide().chain([0]).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            crate::windows_window::main_window(),
+            std::ptr::null(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize <= 32 {
+        return Err(io::Error::other(format!(
+            "Windows Shell · {}",
+            result as isize
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn open_external(target: &OsStr) -> io::Result<()> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut child = std::process::Command::new(opener).arg(target).spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 pub fn paths() -> io::Result<VecDeque<PathBuf>> {
-    std::env::args_os()
-        .skip(1)
+    arguments()
         .map(|path| std::path::absolute(PathBuf::from(path)))
         .collect()
+}
+
+fn arguments() -> impl Iterator<Item = std::ffi::OsString> {
+    let mut args = std::env::args_os().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "--new-window") {
+        args.next();
+    }
+    args
+}
+
+pub fn independent_window() -> bool {
+    std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--new-window")
+}
+
+pub fn open_window(path: &Path) -> io::Result<()> {
+    let mut child = std::process::Command::new(std::env::current_exe()?)
+        .arg("--new-window")
+        .arg(path)
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 pub fn forward(directory: &Path, paths: &VecDeque<PathBuf>) -> io::Result<PathBuf> {

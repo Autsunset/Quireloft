@@ -96,14 +96,14 @@ try {
         throw 'The upgrade did not retain the shortcut choices.'
     }
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($desktopShortcut)
-    if ($link.TargetPath -ne (Join-Path $destination 'quireloft-native.exe')) {
+    if ($link.TargetPath -ne (Join-Path $destination 'quireloft.exe')) {
         throw 'The desktop shortcut does not point to the installed executable.'
     }
     Invoke-Installer $Setup "/S /ACCEPTLICENSE=1 /ASSOCIATE=1 /STARTMENU=1 /DESKTOP=0 /D=$destination"
     if (!(Test-OpenWith '.pdf') -or !(Test-OpenWith '.dwg')) {
         throw 'The installer could not enable file registration again.'
     }
-    $registeredApp = 'HKCU:\Software\Classes\Applications\quireloft-native.exe'
+    $registeredApp = 'HKCU:\Software\Classes\Applications\quireloft.exe'
     if ((Get-ItemPropertyValue $registeredApp FriendlyAppName) -cne '页间 · Quireloft') {
         throw 'NSIS did not preserve the UTF-8 text in the installer script.'
     }
@@ -125,7 +125,7 @@ try {
 } finally {
     foreach ($dir in @($destination, $original)) {
         $uninstaller = Join-Path $dir 'uninstall.exe'
-        if ((Test-Path $uninstaller) -and (Test-Path (Join-Path $dir 'quireloft-native.exe'))) {
+        if ((Test-Path $uninstaller) -and ((Test-Path (Join-Path $dir 'quireloft.exe')) -or (Test-Path (Join-Path $dir 'quireloft-native.exe')))) {
             Invoke-Installer $uninstaller "/S _?=$dir"
         }
     }

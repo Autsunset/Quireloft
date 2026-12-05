@@ -1,5 +1,6 @@
 use cpui::{IconName, Ui};
 
+use crate::library_actions::{self, Actions, Event, Item};
 use crate::picker::Picker;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -25,6 +26,10 @@ pub struct LibraryState {
 }
 
 impl LibraryState {
+    pub fn forget_folder(&mut self) {
+        self.folder = None;
+    }
+
     pub fn from_legacy(directory: &Path, folder: Option<PathBuf>) -> Self {
         let mut state = fs::File::open(directory.join("recent.json"))
             .ok()
@@ -61,6 +66,7 @@ pub struct Library {
     error: String,
     opening_file: Option<PathBuf>,
     list_revision: u64,
+    actions: Actions,
     pub sidebar_requested: bool,
 }
 
@@ -92,6 +98,12 @@ enum Action {
     Open(PathBuf),
     Forget(usize),
     Clear,
+    Manage(library_actions::Command, Item, PathBuf),
+}
+
+pub struct Sidebar {
+    pub width: f32,
+    pub visible: bool,
 }
 
 impl Library {
@@ -229,11 +241,15 @@ impl Library {
         &mut self,
         ui: &mut Ui<'_>,
         active: Option<&Path>,
-        open: bool,
+        sidebar: Sidebar,
         picker: &mut Picker,
+        protected: impl Fn(&Path) -> bool,
     ) -> Option<PathBuf> {
         self.poll();
-        if !open {
+        if !sidebar.visible {
+            self.actions.cancel_dialogs(ui);
+        }
+        if sidebar.width <= 0. && !self.actions.busy() {
             return None;
         }
         if self.mode == Mode::Folder
@@ -246,17 +262,69 @@ impl Library {
             }
         }
         let theme = ui.theme();
+        let panel = SIDEBAR_WIDTH + 1.;
         let action = ui
-            .column()
-            .w(SIDEBAR_WIDTH)
+            .stack()
+            .w(sidebar.width)
             .h_fill()
-            .bg(theme.muted)
+            .overflow_hidden()
             .children(|ui| {
-                ui.column()
-                    .fill()
-                    .p(10)
-                    .gap(8)
-                    .children(|ui| self.panel(ui, active))
+                ui.row()
+                    .w(panel)
+                    .h_fill()
+                    .justify_self_start()
+                    .offset(sidebar.width - panel, 0.)
+                    .disabled(!sidebar.visible)
+                    .children(|ui| {
+                        let action = ui
+                            .column()
+                            .w(SIDEBAR_WIDTH)
+                            .h_fill()
+                            .p(10)
+                            .gap(8)
+                            .bg(theme.muted)
+                            .children(|ui| {
+                                let event = self.actions.show(ui);
+                                if let Some(event) = event {
+                                    match &event {
+                                        Event::Renamed(from, to) => {
+                                            for item in &mut self.state.recent {
+                                                if let Ok(relative) = item.path.strip_prefix(from) {
+                                                    item.path = if relative.as_os_str().is_empty() {
+                                                        to.clone()
+                                                    } else {
+                                                        to.join(relative)
+                                                    };
+                                                }
+                                            }
+                                        }
+                                        Event::Trashed(path) => {
+                                            self.state
+                                                .recent
+                                                .retain(|item| !item.path.starts_with(path));
+                                        }
+                                        _ => {}
+                                    }
+                                    if let Some(path) =
+                                        self.directory.as_ref().map(|dir| dir.path.clone())
+                                    {
+                                        if self.mode == Mode::Folder && self.pending.is_none() {
+                                            self.load(ui, path, false);
+                                        }
+                                    }
+                                    if let Event::Created(path) = event {
+                                        return Some(Action::Open(path));
+                                    }
+                                }
+                                if sidebar.width > 0. {
+                                    self.panel(ui, active, &protected)
+                                } else {
+                                    None
+                                }
+                            });
+                        ui.row().w(1).h_fill().bg(theme.border).children(|_| {});
+                        action
+                    })
             });
         if let Some(action) = action {
             match action {
@@ -275,13 +343,21 @@ impl Library {
                     self.state.recent.clear();
                     self.list_revision = self.list_revision.wrapping_add(1);
                 }
+                Action::Manage(command, item, root) => {
+                    self.actions.perform(ui, command, item, &root)
+                }
             }
             ui.request_repaint();
         }
         None
     }
 
-    fn panel(&mut self, ui: &mut Ui<'_>, active: Option<&Path>) -> Option<Action> {
+    fn panel(
+        &mut self,
+        ui: &mut Ui<'_>,
+        active: Option<&Path>,
+        protected: &impl Fn(&Path) -> bool,
+    ) -> Option<Action> {
         let mode = ui.row().w_fill().gap(6).children(|ui| {
             let changed = ui
                 .tabs(
@@ -310,12 +386,17 @@ impl Library {
             return Some(Action::Pick);
         }
         match self.mode {
-            Mode::Folder => self.folders(ui, active),
-            Mode::Recent => self.recents(ui, active),
+            Mode::Folder => self.folders(ui, active, protected),
+            Mode::Recent => self.recents(ui, active, protected),
         }
     }
 
-    fn folders(&mut self, ui: &mut Ui<'_>, active: Option<&Path>) -> Option<Action> {
+    fn folders(
+        &mut self,
+        ui: &mut Ui<'_>,
+        active: Option<&Path>,
+        protected: &impl Fn(&Path) -> bool,
+    ) -> Option<Action> {
         let directory = self.directory.as_ref();
         let mut action = ui.row().w_fill().gap(6).children(|ui| {
             let input = ui
@@ -350,7 +431,7 @@ impl Library {
             return action;
         };
         let parent = directory.path.parent();
-        let navigation = ui.row().w_fill().gap(6).children(|ui| {
+        let (navigation, commands) = ui.row().w_fill().gap(6).children_with_response(|ui| {
             let up = ui
                 .button("上一级")
                 .small()
@@ -371,6 +452,20 @@ impl Library {
         });
         if action.is_none() {
             action = navigation;
+        }
+        if let Some(command) =
+            self.actions
+                .menu(ui, &commands, false, false, &directory.path, protected)
+        {
+            let root = directory.path.clone();
+            action = Some(Action::Manage(
+                command,
+                Item {
+                    path: root.clone(),
+                    folder: true,
+                },
+                root,
+            ));
         }
         if ui
             .text_input(&mut self.filter)
@@ -413,27 +508,58 @@ impl Library {
             })
             .muted();
         }
-        let row = ui.key(self.list_revision, |ui| {
+        let ((row, menu), area) = ui.key(self.list_revision, |ui| {
             let mut selected = None;
-            ui.list(count).row_height(30).fill().show(|ui, index| {
-                let index = if unfiltered {
-                    index
-                } else {
-                    self.filtered[index]
-                };
-                let child = &directory.entries[index];
-                let current = active.is_some_and(|path| {
-                    path.parent() == Some(&directory.path) && path.file_name() == Some(&child.name)
+            let mut menu = None;
+            let (_, area) = ui.column().fill().children_with_response(|ui| {
+                ui.list(count).row_height(30).fill().show(|ui, index| {
+                    let index = if unfiltered {
+                        index
+                    } else {
+                        self.filtered[index]
+                    };
+                    let child = &directory.entries[index];
+                    let current = active.is_some_and(|path| {
+                        path.parent() == Some(&directory.path)
+                            && path.file_name() == Some(&child.name)
+                    });
+                    let response =
+                        entry_button(ui, &child.name.to_string_lossy(), child.folder, current);
+                    if response.clicked() {
+                        selected = Some(index);
+                    }
+                    let path = directory.path.join(&child.name);
+                    if let Some(command) = self
+                        .actions
+                        .menu(ui, &response, true, true, &path, protected)
+                    {
+                        menu = Some(Action::Manage(
+                            command,
+                            Item {
+                                path,
+                                folder: child.folder,
+                            },
+                            directory.path.clone(),
+                        ));
+                    }
                 });
-                let response =
-                    entry_button(ui, &child.name.to_string_lossy(), child.folder, current);
-                if response.clicked() {
-                    selected = Some(index);
-                }
             });
-            selected
+            ((selected, menu), area)
         });
-        action.or_else(|| {
+        let list_menu = self
+            .actions
+            .menu(ui, &area, false, false, &directory.path, protected)
+            .map(|command| {
+                Action::Manage(
+                    command,
+                    Item {
+                        path: directory.path.clone(),
+                        folder: true,
+                    },
+                    directory.path.clone(),
+                )
+            });
+        action.or(menu).or(list_menu).or_else(|| {
             let child = &directory.entries[row?];
             let path = directory.path.join(&child.name);
             Some(if child.folder {
@@ -444,7 +570,12 @@ impl Library {
         })
     }
 
-    fn recents(&self, ui: &mut Ui<'_>, active: Option<&Path>) -> Option<Action> {
+    fn recents(
+        &self,
+        ui: &mut Ui<'_>,
+        active: Option<&Path>,
+        protected: &impl Fn(&Path) -> bool,
+    ) -> Option<Action> {
         let recent = &self.state.recent;
         if !self.error.is_empty() {
             ui.text(&self.error).w_fill().text_sm().muted();
@@ -483,6 +614,23 @@ impl Library {
                             }
                             if response.hovered() {
                                 ui.tooltip(&response, display_path(&item.path));
+                            }
+                            let root = self
+                                .folder()
+                                .unwrap_or_else(|| item.path.parent().unwrap_or(&item.path));
+                            let relative = item.path.starts_with(root) && item.path != root;
+                            if let Some(command) = self
+                                .actions
+                                .menu(ui, &response, true, relative, &item.path, protected)
+                            {
+                                action = Some(Action::Manage(
+                                    command,
+                                    Item {
+                                        path: item.path.clone(),
+                                        folder: item.folder,
+                                    },
+                                    root.to_owned(),
+                                ));
                             }
                             let location = item.path.parent().unwrap_or(&item.path);
                             ui.row().w_fill().pl(30).children(|ui| {
@@ -592,7 +740,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn display_path(path: &Path) -> std::borrow::Cow<'_, str> {
+pub(crate) fn display_path(path: &Path) -> std::borrow::Cow<'_, str> {
     let shown = path.to_string_lossy();
     #[cfg(windows)]
     {

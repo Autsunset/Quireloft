@@ -18,7 +18,7 @@ NATIVE = ROOT / "native"
 MANIFEST = NATIVE / "Cargo.toml"
 with MANIFEST.open("rb") as manifest:
     VERSION = tomllib.load(manifest)["package"]["version"]
-RELEASE = f"Quireloft-{VERSION}-native"
+RELEASE = f"Quireloft-{VERSION}"
 SOURCE_DIRS = ("native", "cad", "office", "pdf", "raster", "text", "验收样本")
 SOURCE_FILES = (
     "LICENSE",
@@ -90,7 +90,7 @@ def notices(target):
                 continue
             if text:
                 texts.setdefault(text, set()).add(label)
-    lines = ["Quireloft native third-party components", "", *sorted(components)]
+    lines = ["Quireloft third-party components", "", *sorted(components)]
     for text, labels in sorted(texts.items(), key=lambda item: (sorted(item[1]), item[0])):
         lines.extend(["", "=" * 64, ", ".join(sorted(labels)), "", text])
     lines.extend(["", (ROOT / "pdf/assets/NOTICES.txt").read_text(encoding="utf-8")])
@@ -155,7 +155,7 @@ def platform_package(args, work, payload, binary):
     with tarfile.open(portable, "w:gz") as archive:
         archive.add(payload, arcname="Quireloft")
     with tarfile.open(portable, "r:gz") as archive:
-        if not archive.getmember("Quireloft/quireloft-native").mode & 0o111:
+        if not archive.getmember("Quireloft/quireloft").mode & 0o111:
             raise ValueError("Linux 便携包缺少可执行权限")
     app = work / f"{RELEASE}-linux-x64-app"
     shutil.copy2(binary, app)
@@ -173,7 +173,7 @@ def main():
     args = parser.parse_args()
 
     windows = args.platform == "windows"
-    name = "quireloft-native.exe" if windows else "quireloft-native"
+    name = "quireloft.exe" if windows else "quireloft"
     target = args.target or ("x86_64-pc-windows-msvc" if windows else "x86_64-unknown-linux-gnu")
     if not target.startswith("x86_64-") or ("windows" in target) != windows:
         parser.error("This package requires an x86_64 target for the selected platform")

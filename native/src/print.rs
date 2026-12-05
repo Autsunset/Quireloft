@@ -1,89 +1,296 @@
 use crate::pdf_source::PdfSource;
 use crate::preview::Pixels;
+use cpui::{App, Bitmap, Context, Offscreen, TextAntialias};
 #[cfg(target_os = "linux")]
 use quireloft_pdf::imposition::Paper;
-use quireloft_pdf::imposition::Settings;
+use quireloft_pdf::{
+    imposition::{self, ImagePage, Settings},
+    PdfDocument,
+};
+use std::collections::VecDeque;
+use std::io::Write;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
-pub enum Job {
-    Pdf {
-        source: PdfSource,
-        pages: Vec<usize>,
-        settings: Settings,
-        grayscale: bool,
-    },
-    Image {
-        title: String,
-        bitmap: Pixels,
-    },
+pub type Prepare = Box<dyn FnOnce() -> Result<Source, String> + Send>;
+
+#[derive(Clone)]
+pub struct Source {
+    pub title: String,
+    pub sheet: Option<String>,
+    pub current: usize,
+    pub last: usize,
+    pub default_settings: Settings,
+    data: Data,
 }
 
-pub fn export_pdf(
-    source: PdfSource,
-    pages: &[usize],
-    settings: &Settings,
-    path: &Path,
-) -> Result<(), String> {
-    let data = source.read()?;
-    crate::files::write_new_with(path, |output| {
-        quireloft_pdf::imposition::write_pdf(&data, pages, settings, output)
+#[derive(Clone)]
+enum Data {
+    File(PdfSource),
+    Pages(Arc<Mutex<Pages>>),
+}
+
+struct Pages {
+    render: Box<dyn FnMut(usize) -> Result<ImagePage, String> + Send>,
+    recent: VecDeque<(usize, ImagePage)>,
+}
+
+impl Pages {
+    fn page(&mut self, index: usize) -> Result<ImagePage, String> {
+        let page = match self.recent.iter().position(|(id, _)| *id == index) {
+            Some(slot) => self.recent.remove(slot).unwrap().1,
+            None => (self.render)(index)?,
+        };
+        self.recent.push_front((index, page.clone()));
+        self.recent.truncate(4);
+        Ok(page)
+    }
+}
+
+impl Source {
+    pub fn file(source: PdfSource) -> Self {
+        let title = source
+            .path
+            .file_name()
+            .unwrap_or(source.path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        Self {
+            title,
+            sheet: None,
+            current: source.current,
+            last: source.last,
+            default_settings: Settings::default(),
+            data: Data::File(source),
+        }
+    }
+
+    pub fn pages(
+        title: String,
+        current: usize,
+        last: usize,
+        settings: Settings,
+        render: impl FnMut(usize) -> Result<ImagePage, String> + Send + 'static,
+    ) -> Self {
+        Self {
+            title,
+            sheet: None,
+            current: current.clamp(1, last),
+            last,
+            default_settings: settings,
+            data: Data::Pages(Arc::new(Mutex::new(Pages {
+                render: Box::new(render),
+                recent: VecDeque::new(),
+            }))),
+        }
+    }
+
+    pub fn image(title: String, bitmap: Pixels) -> Self {
+        let size = (bitmap.width as f32 * 0.75, bitmap.height as f32 * 0.75);
+        Self::pages(title, 1, 1, Settings::default(), move |_| {
+            image_page(size, (bitmap.width, bitmap.height), &bitmap.rgba, false)
+        })
+    }
+
+    fn write(
+        &self,
+        pages: &[usize],
+        settings: &Settings,
+        output: &mut impl Write,
+    ) -> Result<(), String> {
+        match &self.data {
+            Data::File(file) => imposition::write_pdf(&file.read()?, pages, settings, output),
+            Data::Pages(data) => {
+                let mut data = data.lock().map_err(|_| "打印文档读取中断。")?;
+                imposition::write_images(pages, settings, output, |index| data.page(index))
+            }
+        }
+    }
+
+    pub fn preview(
+        &self,
+        first: usize,
+        side: &[Option<usize>],
+        settings: &Settings,
+        grayscale: bool,
+        bounds: (u32, u32),
+    ) -> Result<Bitmap, String> {
+        let mut bytes = Vec::new();
+        match &self.data {
+            Data::File(file) => {
+                imposition::write_side(&file.read()?, first, side, settings, &mut bytes)?
+            }
+            Data::Pages(data) => {
+                let mut data = data.lock().map_err(|_| "打印文档读取中断。")?;
+                imposition::write_image_side(first, side, settings, &mut bytes, |index| {
+                    data.page(index)
+                })?;
+            }
+        }
+        let pdf = open_pdf(bytes)?;
+        let (w, h) = pdf.page_dimensions()[0];
+        let scale = (bounds.0 as f32 / w).min(bounds.1 as f32 / h);
+        let bitmap = pdf.render_page(0, scale)?;
+        let (width, height) = (u32::from(bitmap.width), u32::from(bitmap.height));
+        let mut rgba = bitmap.into_rgba();
+        if grayscale {
+            for pixel in rgba.chunks_exact_mut(4) {
+                let gray = luminance(pixel[0], pixel[1], pixel[2]);
+                pixel[..3].fill(gray);
+            }
+        }
+        Bitmap::from_rgba(width, height, rgba).ok_or_else(|| "无法显示打印预览。".into())
+    }
+}
+
+pub struct Job {
+    pub source: Source,
+    pub pages: Vec<usize>,
+    pub settings: Settings,
+    pub grayscale: bool,
+}
+
+impl From<PdfSource> for Source {
+    fn from(source: PdfSource) -> Self {
+        Self::file(source)
+    }
+}
+
+pub fn original_size() -> Settings {
+    Settings {
+        paper: imposition::Paper::Original,
+        margin_mm: 0.,
+        ..Settings::default()
+    }
+}
+
+pub fn render_page(
+    app: &mut impl App,
+    points: (f32, f32),
+    layout_scale: f32,
+) -> Result<ImagePage, String> {
+    static FONTS: OnceLock<cpui::FontSet> = OnceLock::new();
+    let (w, h) = points;
+    let resolution = 3.0_f32
+        .min(8192. / w.max(h))
+        .min((4_000_000.0 / w / h).sqrt());
+    let mut target = Offscreen::with_fonts(
+        w * layout_scale,
+        h * layout_scale,
+        resolution / layout_scale,
+        FONTS.get_or_init(crate::theme::fonts),
+    )
+    .map_err(|error| error.to_string())?;
+    let mut theme = crate::theme::light();
+    theme.background = cpui::Color::hex(0xffffff);
+    theme.surface = theme.background;
+    theme.foreground = cpui::Color::hex(0x171717);
+    let mut ctx = Context::new(theme);
+    ctx.set_text_antialias(TextAntialias::Grayscale);
+    // The Word table renderer measures its rows in the preceding frame.
+    for _ in 0..4 {
+        ctx.frame(&mut target, app);
+    }
+    let snapshot = target.snapshot();
+    let rgb = snapshot
+        .pixels
+        .iter()
+        .flat_map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8])
+        .collect();
+    ImagePage::new(points, (snapshot.width, snapshot.height), rgb)
+}
+
+fn image_page(
+    points: (f32, f32),
+    size: (u32, u32),
+    rgba: &[u8],
+    grayscale: bool,
+) -> Result<ImagePage, String> {
+    let rgb = rgba
+        .chunks_exact(4)
+        .flat_map(|pixel| {
+            let alpha = u16::from(pixel[3]);
+            let white = |c: u8| ((u16::from(c) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
+            let [r, g, b] = [pixel[0], pixel[1], pixel[2]].map(white);
+            if grayscale {
+                [luminance(r, g, b); 3]
+            } else {
+                [r, g, b]
+            }
+        })
+        .collect();
+    ImagePage::new(points, size, rgb)
+}
+
+fn luminance(r: u8, g: u8, b: u8) -> u8 {
+    ((299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) + 500) / 1000) as u8
+}
+
+fn open_pdf(bytes: Vec<u8>) -> Result<PdfDocument, String> {
+    let mut pdf = PdfDocument::new(bytes);
+    if pdf.open("")? == 0 {
+        return Err("无法打开打印文档。".into());
+    }
+    Ok(pdf)
+}
+
+impl Job {
+    pub fn export(self, path: &Path) -> Result<(), String> {
+        crate::files::write_new_with(path, |output| {
+            if self.grayscale {
+                self.write_grayscale(output)
+            } else {
+                self.source.write(&self.pages, &self.settings, output)
+            }
             .map_err(std::io::Error::other)
-    })
-    .map_err(|error| error.to_string())
+        })
+        .map_err(|error| error.to_string())
+    }
+
+    fn write_grayscale(&self, output: &mut impl Write) -> Result<(), String> {
+        let mut composed = Vec::new();
+        self.source
+            .write(&self.pages, &self.settings, &mut composed)?;
+        let pdf = open_pdf(composed)?;
+        let sizes = pdf.page_dimensions();
+        let pages: Vec<_> = (0..sizes.len()).collect();
+        imposition::write_images(&pages, &original_size(), output, |index| {
+            let bitmap = pdf.render_page(index, 3.0)?;
+            let size = (u32::from(bitmap.width), u32::from(bitmap.height));
+            image_page(sizes[index], size, &bitmap.into_rgba(), true)
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub fn submit(job: Job) -> Result<bool, String> {
-    use image::ImageEncoder;
     use std::process::{Command, Stdio};
 
+    let Job {
+        source,
+        pages,
+        settings,
+        grayscale,
+    } = job;
+    let mut file = tempfile::tempfile().map_err(|error| error.to_string())?;
+    source.write(&pages, &settings, &mut file)?;
+    std::io::Seek::rewind(&mut file).map_err(|error| error.to_string())?;
     let mut command = Command::new("lp");
-    match job {
-        Job::Pdf {
-            source,
-            pages,
-            settings,
-            grayscale,
-        } => {
-            let mut file = tempfile::tempfile().map_err(|error| error.to_string())?;
-            quireloft_pdf::imposition::write_pdf(&source.read()?, &pages, &settings, &mut file)?;
-            std::io::Seek::rewind(&mut file).map_err(|error| error.to_string())?;
-            let title = source.path.file_name().unwrap_or(source.path.as_os_str());
-            command
-                .arg("-t")
-                .arg(title)
-                .arg("-o")
-                .arg("print-scaling=none")
-                .stdin(file);
-            if let Some(media) = match settings.paper {
-                Paper::A4 => Some("media=A4"),
-                Paper::Letter => Some("media=Letter"),
-                Paper::Original => None,
-            } {
-                command.arg("-o").arg(media);
-            }
-            if grayscale {
-                command.arg("-o").arg("print-color-mode=monochrome");
-            }
-        }
-        Job::Image { title, bitmap } => {
-            let mut png = tempfile::tempfile().map_err(|e| e.to_string())?;
-            image::codecs::png::PngEncoder::new(&mut png)
-                .write_image(
-                    &bitmap.rgba,
-                    bitmap.width,
-                    bitmap.height,
-                    image::ExtendedColorType::Rgba8,
-                )
-                .map_err(|e| e.to_string())?;
-            std::io::Seek::rewind(&mut png).map_err(|e| e.to_string())?;
-            command
-                .arg("-t")
-                .arg(title)
-                .arg("-o")
-                .arg("fit-to-page")
-                .stdin(png);
-        }
+    command
+        .arg("-t")
+        .arg(&source.title)
+        .arg("-o")
+        .arg("print-scaling=none")
+        .stdin(file);
+    if let Some(media) = match settings.paper {
+        Paper::A4 => Some("media=A4"),
+        Paper::Letter => Some("media=Letter"),
+        Paper::Original => None,
+    } {
+        command.arg("-o").arg(media);
+    }
+    if grayscale {
+        command.arg("-o").arg("print-color-mode=monochrome");
     }
     let output = command
         .arg("-")
@@ -98,8 +305,7 @@ pub fn submit(job: Job) -> Result<bool, String> {
 
 #[cfg(windows)]
 mod windows {
-    use super::{Job, Pixels};
-    use quireloft_pdf::{imposition, PdfDocument};
+    use super::{luminance, open_pdf, Job, Pixels};
     use std::ffi::OsStr;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
@@ -128,32 +334,26 @@ mod windows {
     }
 
     pub fn submit(job: Job) -> Result<bool, String> {
-        match job {
-            Job::Pdf {
-                source,
-                pages,
-                settings,
-                grayscale,
-            } => {
-                let mut composed = Vec::new();
-                imposition::write_pdf(&source.read()?, &pages, &settings, &mut composed)?;
-                let mut pdf = PdfDocument::new(composed);
-                let count = pdf.open("")?;
-                let title = source.path.file_name().unwrap_or(source.path.as_os_str());
-                print_pages(title, 1, count.min(u16::MAX as usize), grayscale, |page| {
-                    let bitmap = pdf.render_page(page, 3.0)?;
-                    let (width, height) = (u32::from(bitmap.width), u32::from(bitmap.height));
-                    Ok(Pixels {
-                        width,
-                        height,
-                        rgba: bitmap.into_rgba().into(),
-                    })
-                })
-            }
-            Job::Image { title, bitmap } => {
-                print_pages(OsStr::new(&title), 1, 1, false, |_| Ok(bitmap.clone()))
-            }
-        }
+        let Job {
+            source,
+            pages,
+            settings,
+            grayscale,
+        } = job;
+        let mut composed = Vec::new();
+        source.write(&pages, &settings, &mut composed)?;
+        let pdf = open_pdf(composed)?;
+        let count = pdf.page_dimensions().len();
+        let title = OsStr::new(&source.title);
+        print_pages(title, 1, count.min(u16::MAX as usize), grayscale, |page| {
+            let bitmap = pdf.render_page(page, 3.0)?;
+            let (width, height) = (u32::from(bitmap.width), u32::from(bitmap.height));
+            Ok(Pixels {
+                width,
+                height,
+                rgba: bitmap.into_rgba().into(),
+            })
+        })
     }
 
     fn print_pages(
@@ -288,8 +488,7 @@ mod windows {
             };
             let (r, g, b) = (white(pixel[0]), white(pixel[1]), white(pixel[2]));
             let bgra = if grayscale {
-                let gray =
-                    ((299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b)) / 1000) as u8;
+                let gray = luminance(r, g, b);
                 [gray, gray, gray, 0]
             } else {
                 [b, g, r, 0]

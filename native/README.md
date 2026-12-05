@@ -11,7 +11,7 @@ cargo test --manifest-path native/Cargo.toml --locked
 cargo build --manifest-path native/Cargo.toml --release --locked
 ```
 
-程序位于 `native/target/release/`。Windows 运行 `quireloft-native.exe`，Linux 运行 `quireloft-native`。可传入 `验收样本/物资清单.xlsx` 等文件路径来打开文档。保存会写回原文件，验收时使用样本副本。
+程序位于 `native/target/release/`。Windows 运行 `quireloft.exe`，Linux 运行 `quireloft`。可传入 `验收样本/物资清单.xlsx` 等文件路径来打开文档。保存会写回原文件，验收时使用样本副本。
 
 Linux 的文件选择器调用 `zenity` 或 `kdialog`，系统打印调用 CUPS 的 `lp`。
 

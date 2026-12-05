@@ -5,7 +5,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $packagePath = (Resolve-Path -LiteralPath $Package).Path
-$exe = Join-Path $packagePath 'quireloft-native.exe'
+$exe = Join-Path $packagePath 'quireloft.exe'
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing executable: $exe" }
 
 Add-Type @'
@@ -68,7 +68,7 @@ try {
     while ($wait.Elapsed.TotalSeconds -lt 30) {
         $primary.Refresh()
         if ($primary.HasExited) { throw "Application exited during launch: $($primary.ExitCode)" }
-        if ($primary.MainWindowHandle -ne [IntPtr]::Zero -and $primary.MainWindowTitle -like '*Quireloft Native*') {
+        if ($primary.MainWindowHandle -ne [IntPtr]::Zero -and $primary.MainWindowTitle -like '*Quireloft*') {
             $ready = $true
             break
         }

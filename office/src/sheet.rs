@@ -13,6 +13,15 @@ mod grid;
 use grid::{read_sheet, Cells};
 
 pub type Edits = BTreeMap<usize, BTreeMap<String, String>>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub struct SheetPrintGeometry {
+    pub occupied: Vec<Pos>,
+    pub merges: Vec<(Pos, Pos)>,
+    pub widths: Vec<(u32, u32, f64)>,
+    pub heights: HashMap<u32, f64>,
+}
+
 #[derive(Clone, Default)]
 struct Style {
     format: String,
@@ -495,6 +504,53 @@ impl Workbook {
         }
         Ok(sheet.grid.as_deref().unwrap())
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn print_geometry(
+        &mut self,
+        archive: &mut Archive,
+        sheet: usize,
+        edits: &Edits,
+    ) -> Result<SheetPrintGeometry> {
+        let grid = self.grid(archive, sheet)?;
+        let changed = edits.get(&sheet);
+        let mut occupied: Vec<_> = grid
+            .cells
+            .iter()
+            .filter_map(|&(point, ref cell)| {
+                (cell.formula.is_some() || cell.value != Value::Blank).then_some(point)
+            })
+            .collect();
+        if let Some(changed) = changed {
+            occupied.retain(|point| {
+                changed
+                    .get(&label(*point))
+                    .is_none_or(|raw| !raw.is_empty())
+            });
+            occupied.extend(changed.iter().filter_map(|(key, raw)| {
+                if raw.is_empty() {
+                    None
+                } else {
+                    address(key)
+                }
+            }));
+            occupied.sort_unstable();
+            occupied.dedup();
+        }
+        let merges = grid
+            .merges
+            .iter()
+            .filter(|(point, _)| occupied.binary_search(point).is_ok())
+            .copied()
+            .collect();
+        Ok(SheetPrintGeometry {
+            occupied,
+            merges,
+            widths: grid.widths.clone(),
+            heights: grid.heights.clone(),
+        })
+    }
+
     fn value(
         &mut self,
         archive: &mut Archive,

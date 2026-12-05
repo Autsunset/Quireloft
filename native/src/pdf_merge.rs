@@ -474,12 +474,13 @@ mod tests {
         assert_eq!((seed.current, seed.last), (2, 2));
         assert_eq!(seed.read().unwrap(), bytes);
         let output = dir.path().join("拼版.pdf");
-        crate::print::export_pdf(
-            seed.clone(),
-            &[1],
-            &quireloft_pdf::imposition::Settings::default(),
-            &output,
-        )
+        crate::print::Job {
+            source: seed.clone().into(),
+            pages: vec![1],
+            settings: quireloft_pdf::imposition::Settings::default(),
+            grayscale: false,
+        }
+        .export(&output)
         .unwrap();
         assert_eq!(PdfMerge::page_count(&output).unwrap(), 1);
         let sources = [Source::inspect(&path, Some(seed.clone())).unwrap()];

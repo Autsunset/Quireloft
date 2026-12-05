@@ -11,6 +11,9 @@ pub struct Paper {
     right: f32,
     top: f32,
     bottom: f32,
+    pub header: f32,
+    pub footer: f32,
+    pub first: bool,
 }
 
 impl Default for Paper {
@@ -22,6 +25,9 @@ impl Default for Paper {
             right: 72.,
             top: 72.,
             bottom: 72.,
+            header: 36.,
+            footer: 36.,
+            first: false,
         }
     }
 }

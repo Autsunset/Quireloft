@@ -1,9 +1,12 @@
-use crate::pdf_source::PdfSource;
-use cpui::{Color, Font, Rect, Sizing, Ui};
+use crate::print::{Job, Source};
+use cpui::{Bitmap, Side, Ui};
 use quireloft_pdf::imposition::{
     Direction, Faces, Mode, Order, Paper, Scale, Settings, Sides, Watermark,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+pub const DIALOG: &str = "print-settings";
 
 enum Choice {
     Cancel,
@@ -11,17 +14,72 @@ enum Choice {
     Export,
 }
 pub enum Action {
-    Print(bool),
-    Export(PathBuf),
+    Print(Job),
+    Export(Job, PathBuf),
 }
 
-struct Export {
-    pages: Vec<usize>,
+#[derive(Clone, PartialEq)]
+struct PreviewRequest {
+    first: usize,
+    side: Vec<Option<usize>>,
     settings: Settings,
+    grayscale: bool,
+    bounds: (u32, u32),
+}
+
+type PreviewResult = Result<Bitmap, String>;
+
+#[derive(Default)]
+struct Preview {
+    rendering: Option<(PreviewRequest, Receiver<PreviewResult>)>,
+    result: Option<(PreviewRequest, PreviewResult)>,
+}
+
+impl Preview {
+    fn image(
+        &mut self,
+        ui: &Ui<'_>,
+        source: &Source,
+        request: PreviewRequest,
+    ) -> Option<&PreviewResult> {
+        if let Some((_, worker)) = &self.rendering {
+            let result = match worker.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err("打印预览任务已中断。".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                let (rendered, _) = self.rendering.take().unwrap();
+                self.result = Some((rendered, result));
+            }
+        }
+        if self.result.as_ref().is_some_and(|(key, _)| *key == request) {
+            return self.result.as_ref().map(|(_, image)| image);
+        }
+        if self.rendering.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let wake = ui.waker();
+            let source = source.clone();
+            self.rendering = Some((request.clone(), rx));
+            std::thread::spawn(move || {
+                let result = source.preview(
+                    request.first,
+                    &request.side,
+                    &request.settings,
+                    request.grayscale,
+                    request.bounds,
+                );
+                if tx.send(result).is_ok() {
+                    wake.wake();
+                }
+            });
+        }
+        None
+    }
 }
 
 pub struct PrintSettings {
-    source: PdfSource,
+    source: Source,
     settings: Settings,
     ranges: String,
     style: u8,
@@ -40,21 +98,22 @@ pub struct PrintSettings {
     mark_opacity: u8,
     mark_diagonal: bool,
     grayscale: bool,
-    preview: usize,
+    side: usize,
+    preview: Preview,
     planned: Option<(Vec<usize>, Mode, Sides)>,
-    export: Option<Export>,
+    export: Option<Job>,
 }
 
 impl PrintSettings {
-    pub fn new(source: PdfSource) -> Self {
-        let ranges = if source.current == source.last {
-            source.current.to_string()
+    pub fn new(source: Source) -> Self {
+        let ranges = if source.last == 1 {
+            "1".into()
         } else {
-            format!("{}-{}", source.current, source.last)
+            format!("1-{}", source.last)
         };
         Self {
+            settings: source.default_settings.clone(),
             source,
-            settings: Settings::default(),
             ranges,
             style: 0,
             columns: 2,
@@ -72,78 +131,92 @@ impl PrintSettings {
             mark_opacity: 28,
             mark_diagonal: true,
             grayscale: false,
-            preview: 0,
+            side: 0,
+            preview: Preview::default(),
             planned: None,
             export: None,
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui<'_>) -> Option<(Action, PdfSource, Vec<usize>, Settings)> {
-        if let Some([path]) = ui.file_dialog_result("pdf-print-export") {
-            if let Some(export) = self.export.take() {
-                return Some((
-                    Action::Export(path.clone()),
-                    self.source.clone(),
-                    export.pages,
-                    export.settings,
-                ));
+    pub fn show(&mut self, ui: &mut Ui<'_>, busy: bool) -> Option<Action> {
+        if let Some(paths) = ui.file_dialog_result("pdf-print-export") {
+            if let (Some(export), [path]) = (self.export.take(), paths) {
+                return Some(Action::Export(export, path.clone()));
             }
         }
-        let scroll_height = (ui.window_size().1 - 165.).clamp(190., 500.);
-        let choice = ui
-            .dialog("pdf-print")
-            .title("PDF 打印设置")
-            .children(|ui| {
-                let valid = ui
-                    .scroll()
-                    .w_fill()
-                    .h(scroll_height)
-                    .gap(8)
-                    .children(|ui| self.form(ui));
-                let mut choice = None;
-                ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui.button("取消").ghost().clicked() {
-                        choice = Some(Choice::Cancel);
-                    }
-                    if ui.button("导出 PDF").outline().disabled(!valid).clicked() {
-                        choice = Some(Choice::Export);
-                    }
-                    if ui.button("打印").primary().disabled(!valid).clicked() {
-                        choice = Some(Choice::Print);
-                    }
-                });
-                choice
-            })
-            .flatten();
+        let (w, h) = ui.window_size();
+        let controls_width = (w * 0.37).clamp(272., 360.);
+        let body_height = (h - 194.).max(180.);
+        let preview_width = (w - controls_width - 88.).max(80.);
+        let description = self.source.sheet.as_ref().map_or_else(
+            || self.source.title.clone(),
+            |sheet| format!("{} · {sheet}", self.source.title),
+        );
+        let choice =
+            ui.sheet(DIALOG)
+                .side(Side::Bottom)
+                .size(h - 28.)
+                .title("打印设置")
+                .children(|ui| {
+                    ui.text(&description).text_sm().muted().w_fill().truncate();
+                    let ready =
+                        ui.row().w_fill().gap(16).children(|ui| {
+                            let valid = ui
+                                .scroll()
+                                .w(controls_width)
+                                .h(body_height)
+                                .gap(8)
+                                .pr(9)
+                                .children(|ui| self.form(ui));
+                            ui.column().w_fill().h(body_height).gap(8).children(|ui| {
+                                self.paper(ui, valid, preview_width, body_height - 40.)
+                            })
+                        });
+                    let mut choice = None;
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button("取消").ghost().clicked() {
+                            choice = Some(Choice::Cancel);
+                        }
+                        if ui
+                            .button("导出 PDF")
+                            .outline()
+                            .disabled(!ready || busy)
+                            .clicked()
+                        {
+                            choice = Some(Choice::Export);
+                        }
+                        if ui
+                            .button("打印")
+                            .primary()
+                            .disabled(!ready || busy)
+                            .clicked()
+                        {
+                            choice = Some(Choice::Print);
+                        }
+                    });
+                    choice
+                })
+                .flatten();
         match choice {
-            Some(Choice::Cancel) => ui.close_dialog("pdf-print"),
+            Some(Choice::Cancel) => ui.close_dialog(DIALOG),
             Some(Choice::Print) => {
-                let (pages, _, _) = self.planned.as_ref()?;
-                ui.close_dialog("pdf-print");
-                return Some((
-                    Action::Print(self.grayscale),
-                    self.source.clone(),
-                    pages.clone(),
-                    self.settings.clone(),
-                ));
+                let job = self.job()?;
+                ui.close_dialog(DIALOG);
+                return Some(Action::Print(job));
             }
             Some(Choice::Export) => {
-                let (pages, _, _) = self.planned.as_ref()?;
-                let stem = self
-                    .source
-                    .path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                self.export = Some(Export {
-                    pages: pages.clone(),
-                    settings: self.settings.clone(),
-                });
+                self.export = self.job();
                 ui.show_file_dialog(
                     "pdf-print-export",
                     cpui::FileDialog::save_file()
                         .title("导出打印版 PDF")
-                        .file_name(format!("{stem}-print.pdf"))
+                        .file_name(format!(
+                            "{}-print.pdf",
+                            Path::new(&self.source.title)
+                                .file_stem()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                        ))
                         .filter("PDF", &["pdf"]),
                 );
             }
@@ -152,13 +225,23 @@ impl PrintSettings {
         None
     }
 
+    fn job(&self) -> Option<Job> {
+        let (pages, _, _) = self.planned.as_ref()?;
+        Some(Job {
+            source: self.source.clone(),
+            pages: pages.clone(),
+            settings: self.settings.clone(),
+            grayscale: self.grayscale,
+        })
+    }
+
     fn form(&mut self, ui: &mut Ui<'_>) -> bool {
         ui.tabs(
             &mut self.style,
             &[(0, "页面大小"), (1, "一张多页"), (2, "小册子")],
         )
         .line();
-        ui.row().w_fill().gap(7).children(|ui| {
+        ui.row().w_fill().gap(5).children(|ui| {
             ui.text("页码").muted();
             ui.text_input(&mut self.ranges)
                 .w_fill()
@@ -180,7 +263,7 @@ impl PrintSettings {
                     (Paper::Original, "原页大小"),
                 ],
             )
-            .w(98)
+            .w(116)
             .aria_label("纸张");
             ui.select(
                 &mut self.settings.direction,
@@ -358,49 +441,78 @@ impl PrintSettings {
                 }
             };
             self.planned = Some((pages, self.settings.mode, sides));
-            self.preview = 0;
+            self.side = 0;
         }
-        let (_, _, sides) = self.planned.as_ref().unwrap();
-        ui.row().w_fill().gap(7).children(|ui| {
-            ui.text("纸面顺序").muted();
-            let mut side = self.preview + 1;
-            ui.number_input(&mut side, 1..=sides.len())
-                .w(96)
-                .aria_label("纸面编号");
-            self.preview = side - 1;
-            ui.text(format!("/ {}", sides.len())).muted();
-        });
-        let (columns, rows) = self.settings.grid();
-        let side = &sides[self.preview];
-        let height = (rows as f32 * 25.).clamp(52., 100.);
-        ui.canvas(Sizing::FILL, height)
-            .aria_label("纸面页码位置")
-            .paint(|painter| {
-                let (w, h) = painter.size();
-                let (cw, ch) = (w / columns as f32, h / rows as f32);
-                for (slot, index) in side.iter().enumerate() {
-                    let x = (slot % columns) as f32 * cw;
-                    let y = (slot / columns) as f32 * ch;
-                    painter.rect(
-                        Rect::new(x + 1., y + 1., (cw - 2.).max(0.), (ch - 2.).max(0.)),
-                        if index.is_some() {
-                            Color::hex(0xe3f1e9)
-                        } else {
-                            Color::hex(0xf0f1f2)
-                        },
-                    );
-                    let label = index.map_or_else(|| "—".into(), |page| (page + 1).to_string());
-                    let font = Font::ui(11.);
-                    let tw = painter.measure(font, &label);
-                    painter.text(
-                        font,
-                        (x + (cw - tw) / 2., y + (ch - 11.) / 2.),
-                        label,
-                        Color::hex(0x23382d),
-                    );
-                }
-            });
         true
+    }
+
+    fn paper(&mut self, ui: &mut Ui<'_>, valid: bool, width: f32, height: f32) -> bool {
+        let theme = ui.theme();
+        let planned = self.planned.as_ref().filter(|_| valid);
+        let count = planned.map_or(0, |(_, _, sides)| sides.len());
+        ui.row().w_fill().gap(7).children(|ui| {
+            ui.text("打印预览").w_fill().font_semibold();
+            if count > 0 {
+                let mut side = self.side + 1;
+                ui.number_input(&mut side, 1..=count)
+                    .w(68)
+                    .aria_label("纸面编号");
+                self.side = side - 1;
+                ui.text(format!("/ {count}")).text_sm().muted();
+            }
+        });
+        let inner = (width - 24., height - 24.);
+        let scale = ui.scale_factor().clamp(1., 3.);
+        let result = planned.and_then(|(pages, _, sides)| {
+            self.preview.image(
+                ui,
+                &self.source,
+                PreviewRequest {
+                    first: pages[0],
+                    side: sides[self.side].clone(),
+                    settings: self.settings.clone(),
+                    grayscale: self.grayscale,
+                    bounds: (
+                        (inner.0 * scale).ceil() as u32,
+                        (inner.1 * scale).ceil() as u32,
+                    ),
+                },
+            )
+        });
+        ui.column()
+            .w_fill()
+            .h(height)
+            .p(10)
+            .center()
+            .rounded(6)
+            .bg(theme.muted)
+            .children(|ui| match result {
+                Some(Ok(image)) => {
+                    let (w, h) = image.size();
+                    let zoom = (inner.0 / w as f32).min(inner.1 / h as f32);
+                    ui.column().border(1., theme.border_strong).children(|ui| {
+                        ui.image(image)
+                            .size(w as f32 * zoom, h as f32 * zoom)
+                            .alt(format!("第 {} 张纸面的打印预览", self.side + 1));
+                    });
+                    true
+                }
+                Some(Err(error)) => {
+                    ui.text(format!("无法生成打印预览 · {error}"))
+                        .w_fill()
+                        .muted();
+                    false
+                }
+                None => {
+                    ui.text(if valid {
+                        "正在生成打印预览…"
+                    } else {
+                        "请检查打印设置。"
+                    })
+                    .muted();
+                    false
+                }
+            })
     }
 }
 

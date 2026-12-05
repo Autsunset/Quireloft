@@ -10,6 +10,10 @@ pub struct FormatBadge {
 }
 
 pub fn apply_fonts(options: Options) -> Options {
+    options.fonts(fonts())
+}
+
+pub fn fonts() -> FontSet {
     let mut fonts = FontSet::default();
     fonts.cjk_language = Some("zh-cn".into());
     fonts.ui = vec![
@@ -31,7 +35,7 @@ pub fn apply_fonts(options: Options) -> Options {
         };
         fonts.add(FontStack::proportional(stack));
     }
-    options.fonts(fonts)
+    fonts
 }
 
 const WORD_FONTS: &[&[&str]] = &[

@@ -1,18 +1,21 @@
+use crate::cell_editor::{self, CellEditor, Finish};
 use crate::document_controls::mode_button;
 use crate::encoding::{normalize_lines, Encoding};
 use crate::files::FileVersion;
-use crate::grid::{Content, Grid};
+use crate::grid::{CellInput, Content, Grid};
 use crate::paged_text::{Edits, PagedDraft, PagedText};
 use crate::workbook::{column_label, Position, Range, MAX_COLS, MAX_ROWS};
-use cpui::{Frame, IconName, Key, Rect, Shortcut, Ui};
+use crate::{print, print_table};
+use cpui::{Frame, IconName, Key, Rect, Ui};
 use quireloft_text::csv::{csv_edit, csv_record_delimiter, CsvPage};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_COPY_BYTES: usize = 16 * 1024 * 1024;
 
 pub struct CsvDocument {
     file: PagedText,
     grid: Grid,
+    editor: CellEditor,
     index: Result<CsvPage, String>,
     delimiter: u8,
     auto_delimiter: bool,
@@ -45,6 +48,7 @@ impl CsvDocument {
         let mut document = Self {
             file,
             grid: Grid::default(),
+            editor: CellEditor::default(),
             index: Err(String::new()),
             delimiter,
             auto_delimiter: extension == "csv",
@@ -109,6 +113,63 @@ impl CsvDocument {
             draft.pages.insert(self.current_page(), page);
         }
         draft
+    }
+
+    pub fn prepare_print(
+        &self,
+        path: PathBuf,
+        version: FileVersion,
+        title: String,
+    ) -> print::Prepare {
+        let draft = self.draft();
+        let (current, delimiter, is_csv) =
+            (self.current_page(), self.delimiter, self.auto_delimiter);
+        Box::new(move || {
+            version.check(&path)?;
+            let mut doc = Self::open_as(
+                &path,
+                if is_csv { "csv" } else { "tsv" },
+                Some(draft.source_encoding),
+            )?;
+            doc.delimiter = delimiter;
+            doc.restore_format(&path, &draft)?;
+            let mut chunks = Vec::with_capacity(doc.file.page_count());
+            let mut ends = Vec::with_capacity(doc.file.page_count());
+            let mut pages = 0;
+            for chunk in 0..doc.file.page_count() {
+                doc.restore_page(&path, chunk)?;
+                let index = doc
+                    .index
+                    .as_ref()
+                    .map_err(|error| format!("无法排版表格的第 {} 段 · {error}", chunk + 1))?;
+                let plan = csv_print_plan(index, &doc.file.text);
+                pages += plan.len();
+                chunks.push(plan);
+                ends.push(pages);
+            }
+            version.check(&path)?;
+            let current = current.checked_sub(1).map_or(1, |before| ends[before] + 1);
+            Ok(print::Source::pages(
+                title,
+                current,
+                pages,
+                print::original_size(),
+                move |page| {
+                    let chunk = ends.partition_point(|&end| end <= page);
+                    if doc.current_page() != chunk {
+                        version.check(&path)?;
+                        doc.restore_page(&path, chunk)?;
+                        version.check(&path)?;
+                    }
+                    let page = page - chunk.checked_sub(1).map_or(0, |before| ends[before]);
+                    let index = doc.index.as_ref().map_err(String::clone)?;
+                    chunks[chunk].render(page, |point| {
+                        let value = index.value(&doc.file.text, point.0 - 1, point.1 - 1);
+                        (Range::between(point, point), Some(Content::Plain(value)))
+                    })
+                },
+            ))
+        })
     }
 
     pub fn status_controls(&mut self, ui: &mut Ui<'_>, path: &Path, version: &FileVersion) {
@@ -180,6 +241,7 @@ impl CsvDocument {
 
     fn reset_grid(&mut self) {
         self.grid = Grid::default();
+        self.editor.close();
         self.refresh();
     }
 
@@ -219,6 +281,7 @@ impl CsvDocument {
     }
 
     fn apply(&mut self) {
+        self.editor.close();
         if self.source_mode {
             if self.source != self.original_source {
                 self.file.text = self.source_text();
@@ -352,30 +415,40 @@ impl CsvDocument {
             });
             return;
         }
-        let Ok(index) = &self.index else { return };
-        let dimensions = (index.row_count(), index.columns);
-        let (editor, apply, copy) = ui.row().w_fill().px(16).pb(8).gap(8).children(|ui| {
-            let point = self.grid.active;
-            ui.text(self.label(point)).w(80);
-            let editor = ui.key(point, |ui| {
-                ui.textarea(&mut self.input)
-                    .multiline(2)
-                    .w_fill()
-                    .aria_label("单元格内容")
-                    .response()
-            });
-            let apply = ui.button("应用").outline().clicked();
-            let copy = ui.button("复制选区").outline().clicked();
-            (editor, apply, copy)
-        });
-        if apply {
-            self.apply();
+        if let Some(finish) = self.editor.finish(ui) {
+            match finish {
+                Finish::Cancel => self.input.clone_from(&self.original),
+                Finish::Commit => self.apply(),
+                Finish::Move(row, col) => {
+                    self.apply();
+                    if let Ok(index) = &self.index {
+                        let target = self.grid.step(
+                            self.grid.active,
+                            (row, col),
+                            (index.row_count(), index.columns),
+                        );
+                        self.grid.active = target;
+                        self.grid.select(Range::between(target, target));
+                        self.load_input();
+                    }
+                }
+            }
             ui.request_repaint();
         }
+        let Ok(index) = &self.index else { return };
+        let dimensions = (index.row_count(), index.columns);
         self.grid.set_zoom(zoom);
-        let (grid, target) = ui.key(self.editor_revision, |ui| {
+        let point = self.grid.active;
+        let label = format!("单元格 {} 内容", self.label(point));
+        let editor = self.editor.open().then_some(CellInput {
+            editor: &mut self.editor,
+            bounds: Range::between(point, point),
+            value: &mut self.input,
+            label: &label,
+        });
+        let (grid, target, double_click) = ui.key(self.editor_revision, |ui| {
             self.grid
-                .show(ui, tag, dimensions, self.grid_revision, |point| {
+                .show(ui, tag, dimensions, self.grid_revision, editor, |point| {
                     Range::between(point, point)
                 })
         });
@@ -385,10 +458,18 @@ impl CsvDocument {
             self.load_input();
             ui.request_repaint();
         }
-        if ui.key_pressed_on(&grid, Key::Enter) || ui.key_pressed_on(&grid, Key::F2) {
-            ui.focus(&editor);
+        self.editor.focus_grid(ui, &grid);
+        if !self.editor.open() {
+            if let Some(replacement) = cell_editor::activation(ui, &grid, double_click) {
+                if let Some(value) = replacement {
+                    self.input = value;
+                }
+                self.editor.start();
+                self.grid.reveal_cell(self.grid.active, dimensions.1);
+                ui.request_repaint();
+            }
         }
-        if copy || grid.focused() && ui.shortcut_pressed(Shortcut::command('c')) {
+        if ui.key_pressed_on(&grid, Key::Copy) {
             *status = self.copy(ui).unwrap_or_else(|error| error);
         }
         let limit = self.grid.left_limit(dimensions.1);
@@ -422,6 +503,35 @@ impl CsvDocument {
             );
         }
     }
+}
+
+fn csv_print_plan(index: &CsvPage, source: &str) -> print_table::Plan {
+    let mut widths = vec![64_f32; index.columns as usize];
+    let mut heights = vec![18_f32; index.row_count().max(1) as usize];
+    for row in 0..index.row_count() {
+        for col in 0..index.field_count(row) {
+            let value = index.value(source, row, col);
+            let mut lines = 0;
+            let width = &mut widths[col as usize];
+            for line in value.lines() {
+                lines += 1;
+                let pixels: f32 = line
+                    .chars()
+                    .take(64)
+                    .map(|ch| if ch.is_ascii() { 5.6 } else { 11. })
+                    .sum();
+                *width = width.max((pixels + 14.).min(260.));
+            }
+            let height = &mut heights[row as usize];
+            *height = height.max(12. * lines as f32 + 5.);
+        }
+    }
+    print_table::Plan::new(
+        Range::between((1, 1), (index.row_count().max(1), index.columns)),
+        |row| heights[row as usize - 1],
+        |col| widths[col as usize - 1],
+        None,
+    )
 }
 
 fn common_prefix(a: &str, b: &str) -> usize {

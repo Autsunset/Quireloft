@@ -2705,8 +2705,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "quireloft-native"
-version = "0.1.25"
+name = "quireloft"
+version = "0.1.26"
 dependencies = [
  "cpui",
  "embed-resource",

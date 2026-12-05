@@ -1,6 +1,7 @@
 use crate::document_controls::mode_button;
 use crate::files::{FileVersion, SaveTarget};
 use crate::preview::decode_thumbnail;
+use crate::print;
 use crate::session::WordChanges;
 use crate::text_find::{Find, Matches};
 use crate::word_editor::{self, Page as EditPage, Position, Selection};
@@ -243,6 +244,7 @@ struct Change {
     align: Option<String>,
 }
 
+#[derive(Clone)]
 struct PageImage {
     bitmap: Bitmap,
     dimensions: (u32, u32),
@@ -501,6 +503,32 @@ impl OfficeDocument {
 
     pub fn current_page(&self) -> usize {
         self.page
+    }
+
+    pub fn prepare_print(
+        &self,
+        path: PathBuf,
+        version: FileVersion,
+        title: String,
+    ) -> print::Prepare {
+        let (extension, page) = (self.extension.clone(), self.page);
+        let edits = self.draft();
+        Box::new(move || {
+            version.check(&path)?;
+            let file = read_file(&path, &extension)?;
+            let mut doc = Self::with_layout(file, &extension, edits, 0)?;
+            version.check(&path)?;
+            Ok(print::Source::pages(
+                title,
+                page + 1,
+                doc.pages,
+                print::original_size(),
+                move |page| {
+                    doc.load_page(page)?;
+                    OfficePaper::new(&mut doc)?.render()
+                },
+            ))
+        })
     }
 
     fn repaginate(&mut self) {
@@ -1145,6 +1173,162 @@ impl OfficeDocument {
             }
             ui.request_repaint();
         }
+    }
+}
+
+struct OfficePaper {
+    blocks: Vec<Block>,
+    images: HashMap<String, Option<PageImage>>,
+    header: Vec<Block>,
+    footer: Vec<Block>,
+    paper: Paper,
+    bounds: [f32; 6],
+    body_scale: f32,
+}
+
+impl OfficePaper {
+    const SCALE: f32 = 4. / 3.;
+
+    fn new(doc: &mut OfficeDocument) -> Result<Self, String> {
+        let mut header = Vec::new();
+        let mut footer = Vec::new();
+        let mut bounds = doc.info.paper.pixels(f32::INFINITY);
+        if doc.info.kind == "word" {
+            let paper = doc.info.paper;
+            for (variants, region) in [
+                (&doc.info.margins.header, &mut header),
+                (&doc.info.margins.footer, &mut footer),
+            ] {
+                let variant = match doc.page {
+                    0 if paper.first => variants.get("first"),
+                    page if page % 2 == 1 => {
+                        variants.get("even").or_else(|| variants.get("default"))
+                    }
+                    _ => variants.get("default"),
+                };
+                for value in variant.into_iter().flatten() {
+                    let block = WordBlock::deserialize(value).map_err(|error| error.to_string())?;
+                    region.extend(doc.word_block(block));
+                }
+            }
+            let mut images = HashMap::new();
+            if let Some(file) = &mut doc.file {
+                let mut previous = std::mem::take(&mut doc.images);
+                collect_images(&header, file, &mut previous, &mut images);
+                collect_images(&footer, file, &mut previous, &mut images);
+                doc.images = previous;
+            }
+            doc.images.extend(images);
+        } else if matches!(
+            doc.extension.as_str(),
+            "ppt"
+                | "pptx"
+                | "pptm"
+                | "pot"
+                | "potx"
+                | "potm"
+                | "pps"
+                | "ppsx"
+                | "ppsm"
+                | "odp"
+                | "otp"
+                | "fodp"
+                | "dps"
+                | "dpt"
+                | "key"
+        ) {
+            bounds.swap(0, 1);
+        }
+        Ok(Self {
+            blocks: std::mem::take(&mut doc.blocks),
+            images: doc.images.clone(),
+            header,
+            footer,
+            paper: doc.info.paper,
+            bounds,
+            body_scale: 1.,
+        })
+    }
+
+    fn render(mut self) -> Result<quireloft_pdf::imposition::ImagePage, String> {
+        let [width, height, ..] = self.bounds;
+        print::render_page(
+            &mut self,
+            (width / Self::SCALE, height / Self::SCALE),
+            Self::SCALE,
+        )
+    }
+}
+
+impl cpui::App for OfficePaper {
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        let [width, height, left, right, top, bottom] = self.bounds;
+        let body_width = width - left - right;
+        let body_height = height - top - bottom;
+        let paper = self.paper;
+        let mut geometry = EditPage::default();
+        let mut view = WordView {
+            images: &self.images,
+            zoom: self.body_scale,
+            mark: None,
+            text_index: 0,
+            selection: HashMap::new(),
+            geometry: &mut geometry,
+            highlighted: None,
+        };
+        ui.stack()
+            .w(width)
+            .h(height)
+            .overflow_hidden()
+            .children(|ui| {
+                let (_, body) = ui.key("body", |ui| {
+                    ui.column()
+                        .w(body_width)
+                        .offset(left, top)
+                        .self_start()
+                        .justify_self_start()
+                        .gap(5. * self.body_scale)
+                        .children_with_response(|ui| view.blocks(ui, &self.blocks, body_width))
+                });
+                if body.rect().h > body_height + 1. && self.body_scale > 0.05 {
+                    self.body_scale *= (body_height / body.rect().h).clamp(0.25, 0.95);
+                    ui.request_repaint();
+                }
+                view.zoom = 1.;
+                for (key, blocks, y, at_bottom) in [
+                    (
+                        "header",
+                        &self.header,
+                        paper.header.clamp(0., top / Self::SCALE),
+                        false,
+                    ),
+                    (
+                        "footer",
+                        &self.footer,
+                        -paper.footer.clamp(0., bottom / Self::SCALE),
+                        true,
+                    ),
+                ] {
+                    if blocks.is_empty() {
+                        continue;
+                    }
+                    ui.key(key, |ui| {
+                        let region = ui
+                            .column()
+                            .w(body_width)
+                            .offset(left, y * Self::SCALE)
+                            .justify_self_start();
+                        let region = if at_bottom {
+                            region.self_end()
+                        } else {
+                            region.self_start()
+                        };
+                        region
+                            .gap(4.)
+                            .children(|ui| view.blocks(ui, blocks, body_width));
+                    });
+                }
+            });
     }
 }
 

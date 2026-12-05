@@ -4,12 +4,63 @@ use raw_window_handle::{
 use std::num::NonZeroIsize;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, EnumThreadWindows, GetWindowRect, GetWindowTextW,
     SetForegroundWindow, WS_EX_TOOLWINDOW, WS_POPUP,
 };
+
+pub fn reduce_motion() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
+    };
+    let mut animate = 1_i32;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut animate as *mut i32).cast(),
+            0,
+        ) != 0
+            && animate == 0
+    }
+}
+
+pub fn style_frame(dark: bool) -> bool {
+    let window = main_window();
+    if window.is_null() {
+        return false;
+    }
+    let corners = DWMWCP_ROUND;
+    let border = if dark { 0x00484444_u32 } else { 0x00c9c6c3 };
+    let margins = MARGINS {
+        cyTopHeight: 1,
+        ..Default::default()
+    };
+    // A one-pixel frame allows DWM to draw the window shadow and outer corners.
+    unsafe {
+        DwmExtendFrameIntoClientArea(window, &margins);
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&corners as *const i32).cast(),
+            std::mem::size_of_val(&corners) as u32,
+        );
+        DwmSetWindowAttribute(
+            window,
+            DWMWA_BORDER_COLOR as u32,
+            (&border as *const u32).cast(),
+            std::mem::size_of_val(&border) as u32,
+        );
+    }
+    true
+}
 
 pub fn main_window() -> HWND {
     unsafe extern "system" fn find_main(window: HWND, result: LPARAM) -> i32 {

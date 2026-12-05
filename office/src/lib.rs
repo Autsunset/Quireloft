@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 use wasm_bindgen::prelude::*;
 
 pub use format::{CellFormats, Format, Segment, WordFormats};
+#[cfg(not(target_arch = "wasm32"))]
+pub use sheet::SheetPrintGeometry;
 pub type WordEdits = BTreeMap<usize, String>;
 pub type SheetEdits = sheet::Edits;
 
@@ -76,6 +78,18 @@ pub struct OfficeFile {
     legacy: bool,
 }
 impl OfficeFile {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sheet_print_geometry(
+        &mut self,
+        index: usize,
+        edits: &SheetEdits,
+    ) -> Result<SheetPrintGeometry> {
+        let Document::Excel(book) = &mut self.doc else {
+            return Err("需要 Excel 工作簿。".into());
+        };
+        book.print_geometry(&mut self.archive, index, edits)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn sheet_snapshot(&self) -> Result<Self> {
         let Document::Excel(book) = &self.doc else {

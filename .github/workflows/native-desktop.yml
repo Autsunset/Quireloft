@@ -133,7 +133,7 @@ jobs:
           windows=delivery/quireloft-native-windows-x64
           tag="$GITHUB_REF_NAME"
           version="${tag#v}"
-          release="Quireloft-$version-native"
+          release="Quireloft-$version"
           (cd "$linux" && sha256sum -c SHA256SUMS-linux-x64.txt)
           (cd "$windows" && sha256sum -c SHA256SUMS-windows-x64.txt)
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft | grep -qx false; then
@@ -148,4 +148,11 @@ jobs:
             "$windows/$release-windows-x64-setup.exe" "$windows/$release-windows-x64-portable.zip" \
             "$windows/$release-windows-x64-app.exe" "$windows/$release-windows-source.zip" \
             "$windows/SHA256SUMS-windows-x64.txt"
+          # Released updaters before v0.1.26 look for these names.
+          cp "$linux/$release-linux-x64-app" "$linux/$release-native-linux-x64-app"
+          cp "$windows/$release-windows-x64-app.exe" "$windows/$release-native-windows-x64-app.exe"
+          cp "$windows/$release-windows-x64-setup.exe" "$windows/$release-native-windows-x64-setup.exe"
+          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
+            "$linux/$release-native-linux-x64-app" \
+            "$windows/$release-native-windows-x64-app.exe" "$windows/$release-native-windows-x64-setup.exe"
           gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest
