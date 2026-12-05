@@ -77,7 +77,12 @@ def main():
             registration = desktop_entry(binary)
         except ValueError as error:
             parser.error(str(error))
-        atomic_write(icon, (current / "quireloft.png").read_bytes())
+        state = Path(os.environ.get("XDG_STATE_HOME", ""))
+        if not state.is_absolute():
+            state = Path.home() / ".local/state"
+        selected = state / "quireloft/app-icon.png"
+        source = selected if selected.is_file() else current / "quireloft.png"
+        atomic_write(icon, source.read_bytes())
         atomic_write(entry, registration)
     update = shutil.which("update-desktop-database")
     if update and entry.parent.is_dir():

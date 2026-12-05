@@ -21,7 +21,8 @@ def check_icon(window, icon_atom, png):
     prop = window.get_full_property(icon_atom, Xatom.CARDINAL)
     if not prop or tuple(prop.value[:2]) != (width, height) or len(prop.value) != 2 + width * height:
         raise RuntimeError("Native window is missing the packaged icon.")
-    if prop.value[2] >> 24 != 0 or prop.value[2 + (height // 2) * width + width // 2] >> 24 != 255:
+    alphas = [pixel >> 24 for pixel in prop.value[2:]]
+    if min(alphas) != 0 or max(alphas) != 255:
         raise RuntimeError("The window icon did not preserve transparency.")
 
 

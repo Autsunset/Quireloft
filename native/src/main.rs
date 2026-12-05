@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod app_icon;
 mod cad_document;
 mod csv_document;
 mod encoding;
@@ -33,7 +34,7 @@ mod word_layout;
 mod workbook;
 
 use cad_document::CadDocument;
-use cpui::{App, Bitmap, FileDialog, Frame, Options, Rect, Shortcut, Ui, Window};
+use cpui::{App, FileDialog, Frame, Options, Rect, Shortcut, Ui, Window};
 use csv_document::CsvDocument;
 use files::{FileVersion, SaveTarget};
 use library::Library;
@@ -44,6 +45,7 @@ use session::{Changes, Checkpoints, Draft, Entry, Layout, Session, Store};
 use sheet_document::SheetDocument;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use text_document::TextDocument;
@@ -556,6 +558,8 @@ struct Quireloft {
     next_note: u64,
     updater: update::Updater,
     restart: update::Restart,
+    app_icon: app_icon::AppIcon,
+    restart_for_icon: Arc<AtomicBool>,
 }
 
 impl Quireloft {
@@ -586,6 +590,13 @@ impl Quireloft {
         let mut app = Self {
             queued,
             updater: update::Updater::detect(),
+            app_icon: app_icon::AppIcon::load(
+                store
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .map(|store| store.directory().to_owned()),
+            ),
             ..Self::default()
         };
         match store {
@@ -1475,6 +1486,7 @@ impl App for Quireloft {
             ui.separator();
             ui.row().w_fill().px(16).py(8).children(|ui| {
                 ui.text(&self.status).text_sm().muted().w_fill();
+                self.app_icon.toolbar(ui);
                 update = self.updater.show(ui);
             });
         });
@@ -1494,6 +1506,21 @@ impl App for Quireloft {
                 self.status = "无法保存工作区，请处理后再更新。".into();
             }
             self.updater.restore(update);
+        }
+        if self.app_icon.show(ui) {
+            if self.store.is_some()
+                && !self.session_write_failed
+                && self.close_requested(ui.window())
+            {
+                self.restart_for_icon.store(true, Ordering::Relaxed);
+                ui.close_window();
+                return;
+            }
+            self.app_icon.report(if self.session_write_failed {
+                "无法保存工作区，请保存后再重启。"
+            } else {
+                "还有文档操作在进行，完成后可以重启。"
+            });
         }
         let index = if self.split_focus {
             self.split.unwrap_or(self.current)
@@ -1595,7 +1622,7 @@ impl App for Quireloft {
     }
 }
 
-fn main() -> Result<(), cpui::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut paths = launch::paths()
         .unwrap_or_else(|_| std::env::args_os().skip(1).map(PathBuf::from).collect());
     let mut store = Store::open();
@@ -1622,22 +1649,19 @@ fn main() -> Result<(), cpui::Error> {
     }
     let app = Quireloft::start(paths, store);
     let restart = Arc::clone(&app.restart);
-    let icon = image::load_from_memory_with_format(
-        include_bytes!("../assets/icon.png"),
-        image::ImageFormat::Png,
-    )
-    .expect("the bundled Quireloft icon is a PNG")
-    .into_rgba8();
-    let bitmap = Bitmap::from_rgba(icon.width(), icon.height(), icon.into_raw())
-        .expect("the bundled Quireloft icon has valid RGBA dimensions");
+    let restart_for_icon = Arc::clone(&app.restart_for_icon);
     cpui::run(
         Options::new("页间 · Quireloft Native")
             .size(1100, 760)
             .min_size(600, 440)
-            .icon(bitmap),
+            .icon(app.app_icon.startup_bitmap()),
         app,
     )?;
-    update::restart_after_exit(restart);
+    if restart_for_icon.load(Ordering::Relaxed) {
+        std::process::Command::new(std::env::current_exe()?).spawn()?;
+    } else {
+        update::restart_after_exit(restart);
+    }
     Ok(())
 }
 

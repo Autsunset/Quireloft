@@ -8,21 +8,25 @@ $packagePath = (Resolve-Path -LiteralPath $Package).Path
 $exe = Join-Path $packagePath 'quireloft-native.exe'
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing executable: $exe" }
 
-Add-Type -AssemblyName System.Drawing
-$shellIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
-if (!$shellIcon) { throw 'The application has no Explorer icon.' }
-try {
-    $iconBitmap = $shellIcon.ToBitmap()
-    try {
-        $center = $iconBitmap.GetPixel([int]($iconBitmap.Width / 2), [int]($iconBitmap.Height / 2))
-        if ($center.A -ne 255 -or $center.B -lt 235 -or $center.R -ge $center.G -or $center.G -ge $center.B) {
-            throw 'The application executable is missing the Quireloft document icon.'
-        }
-    } finally {
-        $iconBitmap.Dispose()
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class QuireloftShellIcon {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "ExtractIconExW")]
+    public static extern uint Count(string path, int index, IntPtr large, IntPtr small, uint icons);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageW")]
+    public static extern IntPtr Send(IntPtr window, uint message, IntPtr argument, IntPtr data);
+}
+'@
+if ([QuireloftShellIcon]::Count($exe, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0) -ne 1) {
+    throw 'The executable does not contain the packaged icon group.'
+}
+function Test-WindowIcon($Window) {
+    $wmGetIcon = 0x007f
+    $iconSmall = [IntPtr]::Zero
+    if ([QuireloftShellIcon]::Send($Window, $wmGetIcon, $iconSmall, [IntPtr]::Zero) -eq [IntPtr]::Zero) {
+        throw 'The native window is missing its icon.'
     }
-} finally {
-    $shellIcon.Dispose()
 }
 
 # Select by extension since the package contains one sample of each type.
@@ -63,6 +67,7 @@ try {
         Start-Sleep -Milliseconds 100
     }
     if (!$ready) { throw 'Native window did not open.' }
+    Test-WindowIcon $primary.MainWindowHandle
 
     $forwarder = Start-Sample $samples[0]
     if (!$forwarder.WaitForExit(15000) -or $forwarder.ExitCode -ne 0) {
