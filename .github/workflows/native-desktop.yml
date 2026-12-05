@@ -65,7 +65,6 @@ jobs:
           popd
           xvfb-run -a /usr/bin/python3 tests/native-linux.py "$RUNNER_TEMP/Quireloft"
       - name: Check the standalone Rust source archive
-        if: runner.os == 'Linux'
         shell: bash
         run: |
           archive=(native/target/delivery/*-source.zip)

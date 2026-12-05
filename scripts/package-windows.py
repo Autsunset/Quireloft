@@ -27,6 +27,7 @@ SOURCE_FILES = (
     "tests/native-windows.ps1",
     "tests/windows-memory.ps1",
 )
+SOURCE_EXCLUDED_DIRS = ("target", "__pycache__")
 NOTICE_NAME = re.compile(r"^(license|licence|copying|notice|copyright)(?:$|[. _-])", re.I)
 GLIBC_VERSION = re.compile(r"\bName: GLIBC_([0-9]+(?:\.[0-9]+)+)\b")
 
@@ -97,6 +98,7 @@ def sources_archive(output):
             [
                 "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
                 "--", *SOURCE_DIRS, *SOURCE_FILES,
+                *(f":(exclude,glob)**/{name}/**" for name in SOURCE_EXCLUDED_DIRS),
             ],
             cwd=ROOT,
         ).split(b"\0")
@@ -106,7 +108,7 @@ def sources_archive(output):
         for directory in SOURCE_DIRS:
             for folder, dirs, names in os.walk(ROOT / directory):
                 dirs[:] = [name for name in dirs if not name.startswith(".")
-                           and name not in {"target", "__pycache__"}]
+                           and name not in SOURCE_EXCLUDED_DIRS]
                 files.update(Path(folder) / name for name in names if not name.startswith("."))
     with ZipFile(output, "w", ZIP_DEFLATED, compresslevel=7) as archive:
         for file in sorted(files):
@@ -131,7 +133,7 @@ def platform_package(args, work, payload):
         flag = "/D" if os.name == "nt" else "-D"
         include = "/X" if os.name == "nt" else "-X"
         definitions = {
-            "PAYLOAD": payload, "INSTALLER": installer,
+            "PAYLOAD": payload, "PATH_SEP": os.sep, "INSTALLER": installer,
             "ICON": NATIVE / "assets/icon.ico", "VERSION": VERSION,
         }
         subprocess.run([

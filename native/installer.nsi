@@ -13,7 +13,7 @@ SetCompressor /SOLID lzma
 !define MUI_ICON "${ICON}"
 !define MUI_UNICON "${ICON}"
 !include "consent.nsh"
-!insertmacro MUI_PAGE_LICENSE "${PAYLOAD}/LICENSE.txt"
+!insertmacro MUI_PAGE_LICENSE "${PAYLOAD}${PATH_SEP}LICENSE.txt"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -86,11 +86,11 @@ FunctionEnd
 
 Section "Quireloft"
   SetOutPath "$INSTDIR"
-  File "${PAYLOAD}/quireloft-native.exe"
-  File "${PAYLOAD}/LICENSE.txt"
-  File "${PAYLOAD}/THIRD-PARTY-NOTICES.txt"
-  File "${PAYLOAD}/README.txt"
-  File "${PAYLOAD}/Measure-QuireloftMemory.ps1"
+  File "${PAYLOAD}${PATH_SEP}quireloft-native.exe"
+  File "${PAYLOAD}${PATH_SEP}LICENSE.txt"
+  File "${PAYLOAD}${PATH_SEP}THIRD-PARTY-NOTICES.txt"
+  File "${PAYLOAD}${PATH_SEP}README.txt"
+  File "${PAYLOAD}${PATH_SEP}Measure-QuireloftMemory.ps1"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortCut "$SMPROGRAMS\Quireloft Native.lnk" "$INSTDIR\quireloft-native.exe"
   WriteRegStr HKCU "Software\Quireloft\Native" "InstallDir" "$INSTDIR"
