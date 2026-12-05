@@ -6,11 +6,18 @@ edition = "2021"
 publish = false
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 hayro = "0.9"
+lopdf = { version = "0.47.0", default-features = false }
 serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ttf-parser = "0.25"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+lopdf = { version = "0.47.0", default-features = false, features = ["wasm_js"] }
 wasm-bindgen = "=0.2.128"
 
 [profile.release]

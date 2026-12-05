@@ -1,6 +1,8 @@
 mod frame;
 mod input;
 mod stack;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod science;
 use input::Input;
 use tiff::decoder::Decoder;
 use tiff::tags::{SampleFormat, Tag};
@@ -48,18 +50,17 @@ impl TiffDocument {
         z: usize,
         t: usize,
     ) -> Result<Vec<u8>, String> {
-        let s = self.stack.series.get(series).ok_or("Invalid TIFF series")?;
-        let n = s.plane(c, z, t).map_err(|e| e.to_string())?;
-        let index = if self.contiguous.is_some() { 0 } else { n };
-        self.reader
-            .seek_to_image(index)
-            .map_err(|e| e.to_string())?;
-        if let Some((a, b)) = self.contiguous {
-            self.reader.inner().plane = Some((a, b, (b - a) * n as u64));
-        }
-        let result = frame::read(&mut self.reader, index, s.expected.as_ref());
-        self.reader.inner().plane = None;
-        result.map_err(|e| e.to_string())
+        self.read_plane(series, c, z, t, false)
+    }
+    /// Appends two little-endian f64 display limits to a grayscale plane packet.
+    pub fn preview_plane(
+        &mut self,
+        series: usize,
+        c: usize,
+        z: usize,
+        t: usize,
+    ) -> Result<Vec<u8>, String> {
+        self.read_plane(series, c, z, t, true)
     }
     #[cfg(target_arch = "wasm32")]
     #[wasm_bindgen(js_name=openRanges)]
@@ -109,6 +110,17 @@ impl TiffDocument {
 
 impl TiffDocument {
     #[cfg(not(target_arch = "wasm32"))]
+    pub fn stack(&self) -> &science::Stack {
+        &self.stack
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn scientific_plane(&mut self, position: science::Position) -> Result<science::Plane, String> {
+        let science::Position { series, c, z, t } = position;
+        science::Plane::from_packet(self.preview_plane(series, c, z, t)?)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn from_ranges(
         len: u64,
         read: impl FnMut(u64, &mut [u8]) -> std::io::Result<()> + Send + 'static,
@@ -117,6 +129,32 @@ impl TiffDocument {
     }
     fn open_input(input: Input) -> Result<Self, String> {
         Self::index(input).map_err(|e| e.to_string())
+    }
+    fn read_plane(
+        &mut self,
+        series: usize,
+        c: usize,
+        z: usize,
+        t: usize,
+        with_display_range: bool,
+    ) -> Result<Vec<u8>, String> {
+        let s = self.stack.series.get(series).ok_or("Invalid TIFF series")?;
+        let n = s.plane(c, z, t).map_err(|e| e.to_string())?;
+        let index = if self.contiguous.is_some() { 0 } else { n };
+        self.reader
+            .seek_to_image(index)
+            .map_err(|e| e.to_string())?;
+        if let Some((a, b)) = self.contiguous {
+            self.reader.inner().plane = Some((a, b, (b - a) * n as u64));
+        }
+        let result = frame::read(
+            &mut self.reader,
+            index,
+            s.expected.as_ref(),
+            with_display_range,
+        );
+        self.reader.inner().plane = None;
+        result.map_err(|e| e.to_string())
     }
     fn index(input: Input) -> Result<Self, Error> {
         let mut reader = Decoder::new(input)?;

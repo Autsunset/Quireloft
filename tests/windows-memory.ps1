@@ -5,7 +5,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $all = @(Get-CimInstance Win32_Process -Property Name,ProcessId,ParentProcessId,CommandLine,CreationDate)
-$roots = @($all | Where-Object { $_.Name -eq 'quireloft.exe' -and (!$AppProcessId -or $_.ProcessId -eq $AppProcessId) })
+$roots = @($all | Where-Object { $_.Name -in @('quireloft.exe', 'quireloft-native.exe') -and (!$AppProcessId -or $_.ProcessId -eq $AppProcessId) })
 if (!$roots.Count) { throw 'Open Quireloft first, then run this script.' }
 $perf = @{}
 Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | ForEach-Object { $perf[[int]$_.IDProcess] = $_ }

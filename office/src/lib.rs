@@ -4,6 +4,8 @@ mod latex;
 mod legacy;
 mod package;
 mod publication;
+#[cfg(not(target_arch = "wasm32"))]
+pub use publication::read_iwork_preview;
 mod sheet;
 mod sheet_format;
 mod word;
@@ -15,6 +17,10 @@ use serde_json::json;
 use std::collections::BTreeMap;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
+
+pub use format::{CellFormats, Format, Segment, WordFormats};
+pub type WordEdits = BTreeMap<usize, String>;
+pub type SheetEdits = sheet::Edits;
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 pub fn encode_legacy(text: &str, encoding: &str) -> Result<Vec<u8>> {
@@ -38,6 +44,10 @@ pub fn latex_markdown(text: &str) -> String {
         .map(|i| converted.map.source_of(i as f64) as usize + 1)
         .collect();
     json!({"markdown":converted.markdown,"lines":lines}).to_string()
+}
+
+pub fn latex_preview_markdown(text: &str) -> String {
+    latex::to_markdown_with_dollar_math(text)
 }
 
 #[derive(Deserialize, Default)]
@@ -65,6 +75,44 @@ pub struct OfficeFile {
     doc: Document,
     legacy: bool,
 }
+impl OfficeFile {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sheet_snapshot(&self) -> Result<Self> {
+        let Document::Excel(book) = &self.doc else {
+            return Err("需要 Excel 工作簿。".into());
+        };
+        Ok(Self {
+            archive: self.archive.clone(),
+            doc: Document::Excel(book.clone()),
+            legacy: self.legacy,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn cached_sheet_cells(&self) -> usize {
+        match &self.doc {
+            Document::Excel(book) => book.cached_cells(),
+            _ => 0,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn limit_inactive_sheet_cells(&mut self, active: usize, budget: usize) {
+        if let Document::Excel(book) = &mut self.doc {
+            book.limit_inactive_cells(active, budget);
+        }
+    }
+
+    pub fn word_blocks(&self, start: usize, count: usize) -> Result<&[serde_json::Value]> {
+        let Document::Word(word) = &self.doc else {
+            return Err("需要 Word 文档。".into());
+        };
+        let start = start.min(word.blocks.len());
+        let end = start.saturating_add(count.min(1000)).min(word.blocks.len());
+        Ok(&word.blocks[start..end])
+    }
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
 impl OfficeFile {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen(constructor))]
@@ -136,14 +184,8 @@ impl OfficeFile {
             )
             .to_string());
         }
-        let Document::Word(w) = &self.doc else {
-            return Err("需要 Word 文档。".into());
-        };
-        let start = start.min(w.blocks.len());
-        Ok(
-            json!(&w.blocks[start..start.saturating_add(count.min(1000)).min(w.blocks.len())])
-                .to_string(),
-        )
+        self.word_blocks(start, count)
+            .and_then(|blocks| serde_json::to_string(blocks).map_err(|error| error.to_string()))
     }
     pub fn image(&mut self, id: &str) -> Result<Vec<u8>> {
         if let Document::Publication(p) = &self.doc {
@@ -167,35 +209,128 @@ impl OfficeFile {
         cols: u32,
         changes: &str,
     ) -> Result<String> {
-        let Document::Excel(book) = &mut self.doc else {
-            return Err("需要 Excel 工作簿。".into());
-        };
-        let changes: Changes = serde_json::from_str(changes).map_err(|e| e.to_string())?;
-        Ok(book
-            .viewport(
-                &mut self.archive,
-                &changes.sheets,
-                &changes.cell_formats,
-                index,
-                (row, col),
-                (rows, cols),
-            )?
-            .to_string())
+        self.viewport_data(index, row, col, rows, cols, changes)
+            .map(|view| view.to_string())
     }
-    pub fn search_sheet(&mut self, index: usize, query: &str, changes: &str) -> Result<String> {
+}
+
+impl OfficeFile {
+    pub fn viewport_data(
+        &mut self,
+        index: usize,
+        row: u32,
+        col: u32,
+        rows: u32,
+        cols: u32,
+        changes: &str,
+    ) -> Result<serde_json::Value> {
+        if !matches!(&self.doc, Document::Excel(_)) {
+            return Err("需要 Excel 工作簿。".into());
+        }
+        let changes: Changes = serde_json::from_str(changes).map_err(|e| e.to_string())?;
+        self.sheet_view(
+            index,
+            (row, col),
+            (rows, cols),
+            &changes.sheets,
+            &changes.cell_formats,
+        )
+    }
+
+    pub fn sheet_view(
+        &mut self,
+        index: usize,
+        origin: (u32, u32),
+        extent: (u32, u32),
+        edits: &SheetEdits,
+        formats: &CellFormats,
+    ) -> Result<serde_json::Value> {
         let Document::Excel(book) = &mut self.doc else {
             return Err("需要 Excel 工作簿。".into());
         };
+        book.viewport(&mut self.archive, edits, formats, index, origin, extent)
+    }
+
+    pub fn export_sheet(&mut self, edits: &SheetEdits, formats: &CellFormats) -> Result<Vec<u8>> {
+        let Document::Excel(book) = &mut self.doc else {
+            return Err("需要 Excel 工作簿。".into());
+        };
+        if edits
+            .values()
+            .flat_map(|cells| cells.values())
+            .any(|v| !package::valid_xml_text(v))
+        {
+            return Err("修改内容含有 Office XML 无法保存的控制字符。".into());
+        }
+        book.save(&mut self.archive, edits, formats)
+    }
+
+    pub fn export_word(
+        &mut self,
+        edits: &WordEdits,
+        formats: &WordFormats,
+        paragraphs: &BTreeMap<usize, String>,
+    ) -> Result<Vec<u8>> {
+        let Document::Word(word) = &mut self.doc else {
+            return Err("需要 Word 文档。".into());
+        };
+        if edits.values().any(|value| !package::valid_xml_text(value)) {
+            return Err("修改内容含有 Office XML 无法保存的控制字符。".into());
+        }
+        package::replace_parts(
+            &mut self.archive,
+            word.write(edits, formats, paragraphs)?,
+            &[],
+        )
+    }
+
+    pub fn find_sheet(
+        &mut self,
+        index: usize,
+        query: &str,
+        edits: &SheetEdits,
+        formats: &CellFormats,
+    ) -> Result<Vec<(u32, u32, Vec<usize>)>> {
+        let Document::Excel(book) = &mut self.doc else {
+            return Err("需要 Excel 工作簿。".into());
+        };
+        book.search(&mut self.archive, edits, formats, index, query)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn visit_sheet_matches(
+        &mut self,
+        index: usize,
+        query: &str,
+        edits: &SheetEdits,
+        formats: &CellFormats,
+        keep_going: impl Fn() -> bool,
+        mut hit: impl FnMut((u32, u32)) -> bool,
+    ) -> Result<()> {
+        let Document::Excel(book) = &mut self.doc else {
+            return Err("需要 Excel 工作簿。".into());
+        };
+        book.visit_matches(
+            &mut self.archive,
+            edits,
+            formats,
+            index,
+            query,
+            keep_going,
+            |pos, _| hit(pos),
+        )
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+impl OfficeFile {
+    pub fn search_sheet(&mut self, index: usize, query: &str, changes: &str) -> Result<String> {
+        if !matches!(&self.doc, Document::Excel(_)) {
+            return Err("需要 Excel 工作簿。".into());
+        }
         let changes: Changes = serde_json::from_str(changes).map_err(|e| e.to_string())?;
-        Ok(book
-            .search(
-                &mut self.archive,
-                &changes.sheets,
-                &changes.cell_formats,
-                index,
-                query,
-            )?
-            .to_string())
+        self.find_sheet(index, query, &changes.sheets, &changes.cell_formats)
+            .and_then(|hits| serde_json::to_string(&hits).map_err(|e| e.to_string()))
     }
     pub fn export(&mut self, changes: &str) -> Result<Vec<u8>> {
         if matches!(self.doc, Document::Publication(_)) {
@@ -216,7 +351,7 @@ impl OfficeFile {
             && changes.paragraphs.is_empty()
             && changes.cell_formats.values().all(BTreeMap::is_empty)
         {
-            return Ok(self.archive.clone().into_inner().into_inner());
+            return Ok(package::original_bytes(&self.archive));
         }
         match &mut self.doc {
             Document::Publication(_) => Err("此格式为只读预览。".into()),

@@ -2,6 +2,9 @@ use super::{decode, Error, Reader, MAX_BYTES, MAX_PIXELS};
 use crate::palette;
 use tiff::tags::Tag;
 
+const HEADER_SIZE: usize = 12;
+const DISPLAY_RANGE_SIZE: usize = 16;
+
 pub(crate) fn orient(
     w: usize,
     h: usize,
@@ -54,16 +57,26 @@ fn pack(
     invert: bool,
     orientation: u16,
     data: Vec<u8>,
+    with_display_range: bool,
 ) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(12 + data.len());
+    let extra = if with_display_range {
+        DISPLAY_RANGE_SIZE
+    } else {
+        0
+    };
+    let mut packet = Vec::with_capacity(HEADER_SIZE + data.len() + extra);
     packet.extend(header(width, height, kind, invert, orientation));
     packet.extend_from_slice(&data);
+    if with_display_range {
+        append_display_range(&mut packet);
+    }
     packet
 }
 pub fn read(
     reader: &mut Reader,
     ifd: usize,
     expected: Option<&(u32, u32, String, u16)>,
+    with_display_range: bool,
 ) -> Result<Vec<u8>, Error> {
     let (w, h) = reader.dimensions()?;
     let pixels = u64::from(w) * u64::from(h);
@@ -100,7 +113,15 @@ pub fn read(
     }
     if samples != 1 || photo > 1 || bits < 8 {
         let b = decode(reader, ifd)?;
-        return Ok(pack(b.width, b.height, 0, false, orientation, b.data));
+        return Ok(pack(
+            b.width,
+            b.height,
+            0,
+            false,
+            orientation,
+            b.data,
+            false,
+        ));
     }
     let kind = match (sample, bits) {
         (1, 8) => 1,
@@ -134,9 +155,19 @@ pub fn read(
     }
     // The common native/wasm path decodes directly into the transferable packet.
     if orientation == 1 && kind != 5 && cfg!(target_endian = "little") {
-        let mut packet = vec![0; 12 + layout.complete_len];
-        packet[..12].copy_from_slice(&header(w, h, kind, photo == 0, orientation));
-        reader.read_image_bytes(&mut packet[12..])?;
+        let len = HEADER_SIZE + layout.complete_len;
+        let extra = if with_display_range {
+            DISPLAY_RANGE_SIZE
+        } else {
+            0
+        };
+        let mut packet = Vec::with_capacity(len + extra);
+        packet.extend(header(w, h, kind, photo == 0, orientation));
+        packet.resize(len, 0);
+        reader.read_image_bytes(&mut packet[HEADER_SIZE..])?;
+        if with_display_range {
+            append_display_range(&mut packet);
+        }
         return Ok(packet);
     }
     let mut bytes = vec![0; layout.complete_len];
@@ -156,7 +187,60 @@ pub fn read(
             b.reverse();
         }
     }
-    Ok(pack(w, h, kind, photo == 0, orientation, bytes))
+    Ok(pack(
+        w,
+        h,
+        kind,
+        photo == 0,
+        orientation,
+        bytes,
+        with_display_range,
+    ))
+}
+
+pub(crate) fn sample_stride(kind: u8) -> usize {
+    match kind {
+        1 | 6 => 1,
+        2 | 3 => 2,
+        _ => 4,
+    }
+}
+
+pub(crate) fn sample(kind: u8, b: &[u8]) -> f64 {
+    match kind {
+        1 => f64::from(b[0]),
+        2 => f64::from(u16::from_le_bytes(b.try_into().unwrap())),
+        3 => f64::from(i16::from_le_bytes(b.try_into().unwrap())),
+        4 | 5 => f64::from(f32::from_le_bytes(b.try_into().unwrap())),
+        6 => f64::from(b[0] as i8),
+        7 => f64::from(u32::from_le_bytes(b.try_into().unwrap())),
+        _ => f64::from(i32::from_le_bytes(b.try_into().unwrap())),
+    }
+}
+
+pub(crate) fn samples(kind: u8, pixels: &[u8]) -> impl Iterator<Item = f64> + '_ {
+    pixels.chunks_exact(sample_stride(kind)).map(move |b| sample(kind, b))
+}
+
+fn sample_range(kind: u8, pixels: &[u8]) -> (f64, f64) {
+    samples(kind, pixels)
+        .filter(|v| v.is_finite())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), v| {
+            (low.min(v), high.max(v))
+        })
+}
+
+fn append_display_range(packet: &mut Vec<u8>) {
+    let (low, high) = sample_range(packet[8], &packet[HEADER_SIZE..]);
+    let (low, high) = if low == f64::INFINITY {
+        (0., 1.)
+    } else if low == high {
+        (low, low + 1.0_f64.max(low.abs() * 1e-7))
+    } else {
+        (low, high)
+    };
+    packet.extend(low.to_le_bytes());
+    packet.extend(high.to_le_bytes());
 }
 // Compatibility display for callers of render(). Quantitative callers use plane().
 pub fn bitmap(packet: Vec<u8>) -> super::Bitmap {
@@ -164,7 +248,7 @@ pub fn bitmap(packet: Vec<u8>) -> super::Bitmap {
     let height = u32::from_le_bytes(packet[4..8].try_into().unwrap());
     let kind = packet[8];
     let invert = packet[9] != 0;
-    let pixels = &packet[12..];
+    let pixels = &packet[HEADER_SIZE..];
     if kind == 0 {
         return super::Bitmap {
             width,
@@ -172,35 +256,13 @@ pub fn bitmap(packet: Vec<u8>) -> super::Bitmap {
             data: pixels.to_vec(),
         };
     }
-    let stride = match kind {
-        1 | 6 => 1,
-        2 | 3 => 2,
-        _ => 4,
-    };
-    let sample = |b: &[u8]| -> f64 {
-        match kind {
-            1 => f64::from(b[0]),
-            2 => f64::from(u16::from_le_bytes(b.try_into().unwrap())),
-            3 => f64::from(i16::from_le_bytes(b.try_into().unwrap())),
-            4 | 5 => f64::from(f32::from_le_bytes(b.try_into().unwrap())),
-            6 => f64::from(b[0] as i8),
-            7 => f64::from(u32::from_le_bytes(b.try_into().unwrap())),
-            _ => f64::from(i32::from_le_bytes(b.try_into().unwrap())),
-        }
-    };
     let (lo, hi) = match kind {
         1 => (0., 255.),
         2 => (0., 65535.),
-        _ => pixels
-            .chunks_exact(stride)
-            .map(sample)
-            .filter(|x| x.is_finite())
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-                (lo.min(v), hi.max(v))
-            }),
+        _ => sample_range(kind, pixels),
     };
     let mut data = Vec::with_capacity(width as usize * height as usize * 4);
-    for v in pixels.chunks_exact(stride).map(sample) {
+    for v in samples(kind, pixels) {
         let mut gray = 0;
         if v.is_finite() {
             if hi > lo {

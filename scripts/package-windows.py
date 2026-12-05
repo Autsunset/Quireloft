@@ -1,92 +1,231 @@
-"""Package a built Windows release and its matching Quireloft sources."""
+"""Package the native Windows installer or the Linux portable release."""
+
+import argparse
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
+import tarfile
+import tomllib
 from pathlib import Path
-from shutil import copyfile
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
-root = Path(__file__).resolve().parents[1]
-config = json.loads((root / "src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
-product, version = config["productName"], config["version"]
-release_name = f"{product}-{version}"
-bundled_setup = f"bundle/nsis/{product}_{version}_x64-setup.exe"
-target = root / "src-tauri/target"
-release = target / "x86_64-pc-windows-gnu/release"
-if not (release / bundled_setup).is_file():
-    release = target / "release"
-delivery = root / "交付"
-delivery.mkdir(exist_ok=True)
-
-guide = f"""页间 {version} · Windows x64
-
-解压整个文件夹，运行 quireloft.exe。
-点「打开文件」或按 Ctrl+O 选择文件。点「文件栏」查看「文件夹」和「最近打开」。
-Ctrl+Shift+O 打开文件夹。点击目录可展开，点击文件即可打开。
-拖动标签到文档边缘分屏。鼠标移入窗格标题栏，可用六点手柄移动窗格、放大还原，或收起窗格。
-点右下角 LF 可更改换行符，Ctrl+S 写入。点编码可选择「通过编码重新打开」或「通过编码保存」，也可查看原始字节。
-安装程序和应用首次启动会匹配系统界面语言。可在「设置 → 通用 → 界面语言」选择跟随系统、简体中文、繁體中文或 English。
-DWG、DXF 图纸以只读模式打开。拖动平移，滚轮缩放，双击或点「适合图纸」回到全图。Ctrl+F 查找图纸文字。
-科研 TIFF 支持 C/Z/T、原始灰度和矩形 ROI。调整显示上下限或 Ctrl 加滚轮缩放；另存为保留原文件全部字节，选区可单独导出为 ImageJ ROI。
-Ctrl+F 查找，Enter 与 Shift+Enter 跳至后一处或前一处，Esc 关闭查找。
-现代 Word、Excel 可编辑格式。导入旧文件后可另存为 DOCX 或 XLSX。
-按 Ctrl+W 关闭当前文档，鼠标中键单击顶部标签可直接关闭该文档。程序使用系统 WebView2 和内置文档引擎。
-软件许可证见 LICENSE.txt。此版本的页间源码与构建脚本随同版本的源码包提供。
-"""
-
-english_guide = f"""Quireloft {version} for Windows x64
-
-Extract the entire folder and run quireloft.exe. The installer and first launch use the system display language. Switch languages in Settings > General > Interface language.
-
-Ctrl+O opens files. Ctrl+Shift+O opens a folder in the Files sidebar. Drag a tab to a document edge to split the workspace. Middle-click a tab to close it.
-Ctrl+F finds text. Press Enter or Shift+Enter to move between matches. Use Edit to format supported Word documents or Excel workbooks.
-Open a TIFF, ImageJ or single-file OME-TIFF stack. Use C/Z/T and display contrast controls, or drag a Rectangle ROI to measure raw values. Save As copies the original bytes. Export ROI writes an ImageJ selection.
-See LICENSE.txt and THIRD-PARTY-NOTICES.txt for licensing information.
-"""
+ROOT = Path(__file__).resolve().parents[1]
+NATIVE = ROOT / "native"
+MANIFEST = NATIVE / "Cargo.toml"
+with MANIFEST.open("rb") as manifest:
+    VERSION = tomllib.load(manifest)["package"]["version"]
+RELEASE = f"Quireloft-{VERSION}-native"
+SOURCE_DIRS = ("native", "cad", "office", "pdf", "raster", "text", "验收样本")
+SOURCE_FILES = (
+    "LICENSE",
+    "scripts/package-windows.py",
+    "tests/native-linux.py",
+    "tests/native-windows.ps1",
+    "tests/windows-memory.ps1",
+)
+NOTICE_NAME = re.compile(r"^(license|licence|copying|notice|copyright)(?:$|[. _-])", re.I)
+GLIBC_VERSION = re.compile(r"\bName: GLIBC_([0-9]+(?:\.[0-9]+)+)\b")
 
 
-def source_files():
-    if (root / ".git").exists():
-        tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
-        for path in tracked.split(b"\0"):
-            if path:
-                yield root / os.fsdecode(path)
+def linux_glibc(binary):
+    result = subprocess.check_output(
+        ["readelf", "--wide", "--version-info", str(binary)],
+        encoding="utf-8",
+        env=dict(os.environ, LC_ALL="C"),
+    )
+    _, _, dependencies = result.partition("Version needs section")
+    return max(
+        (tuple(map(int, version.split("."))) for version in GLIBC_VERSION.findall(dependencies)),
+        default=None,
+    )
+
+
+def version_string(version):
+    return ".".join(map(str, version))
+
+
+def notices(target):
+    metadata = json.loads(subprocess.check_output([
+        "cargo", "metadata", "--manifest-path", str(MANIFEST), "--locked",
+        "--format-version", "1", "--filter-platform", target,
+    ]))
+    packages = {package["id"]: package for package in metadata["packages"]}
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    pending = [metadata["resolve"]["root"]]
+    seen = set()
+    components = []
+    texts = {}
+    while pending:
+        package_id = pending.pop()
+        if package_id in seen:
+            continue
+        seen.add(package_id)
+        package = packages[package_id]
+        pending.extend(dep["pkg"] for dep in nodes[package_id]["deps"]
+                       if any(kind["kind"] != "dev" for kind in dep["dep_kinds"]))
+        if not package["source"]:
+            continue
+        label = f'{package["name"]} {package["version"]}'
+        components.append(f'{label}  {package["license"] or ""}  {package["repository"] or ""}')
+        directory = Path(package["manifest_path"]).parent
+        candidates = [p for p in directory.iterdir() if p.is_file() and NOTICE_NAME.match(p.name)]
+        if package["name"] == "latex-rust":
+            candidates.append(directory / "fonts/stix-two-math/OFL.txt")
+        if package.get("license_file"):
+            candidates.append(directory / package["license_file"])
+        for file in candidates:
+            try:
+                text = file.read_text(encoding="utf-8-sig").strip()
+            except UnicodeError:
+                continue
+            if text:
+                texts.setdefault(text, set()).add(label)
+    lines = ["Quireloft native third-party components", "", *sorted(components)]
+    for text, labels in sorted(texts.items(), key=lambda item: (sorted(item[1]), item[0])):
+        lines.extend(["", "=" * 64, ", ".join(sorted(labels)), "", text])
+    lines.extend(["", (ROOT / "pdf/assets/NOTICES.txt").read_text(encoding="utf-8")])
+    return "\n".join(lines)
+
+
+def sources_archive(output):
+    if (ROOT / ".git").exists():
+        paths = subprocess.check_output(
+            [
+                "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                "--", *SOURCE_DIRS, *SOURCE_FILES,
+            ],
+            cwd=ROOT,
+        ).split(b"\0")
+        files = {ROOT / os.fsdecode(path) for path in paths if path}
     else:
-        for folder, dirs, files in os.walk(root):
-            dirs[:] = sorted(d for d in dirs if d not in {"target", "dist", "node_modules", "gen", "交付", ".git", "__pycache__"})
-            for name in sorted(files):
-                if name != ".env" and not name.startswith(".env."):
-                    yield Path(folder) / name
+        files = {ROOT / name for name in SOURCE_FILES}
+        for directory in SOURCE_DIRS:
+            for folder, dirs, names in os.walk(ROOT / directory):
+                dirs[:] = [name for name in dirs if not name.startswith(".")
+                           and name not in {"target", "__pycache__"}]
+                files.update(Path(folder) / name for name in names if not name.startswith("."))
+    with ZipFile(output, "w", ZIP_DEFLATED, compresslevel=7) as archive:
+        for file in sorted(files):
+            if file.is_file() and not file.is_symlink():
+                archive.write(file, Path(RELEASE) / file.relative_to(ROOT))
+    with ZipFile(output) as archive:
+        if archive.testzip() or f"{RELEASE}/native/Cargo.toml" not in archive.namelist():
+            raise ValueError("原生源码包校验失败")
 
 
-with TemporaryDirectory(dir=delivery) as work:
-    work = Path(work)
-    setup = work / f"{release_name}-windows-x64-setup.exe"
-    portable = work / f"{release_name}-windows-x64-portable.zip"
-    sources = work / f"{release_name}-source.zip"
-    copyfile(release / bundled_setup, setup)
-    with ZipFile(portable, "w", ZIP_DEFLATED, compresslevel=7) as z:
-        for name in ("quireloft.exe", "WebView2Loader.dll"):
-            z.write(release / name, "Quireloft/" + name)
-        z.write(root / "LICENSE", "Quireloft/LICENSE.txt")
-        z.write(root / "支持格式.md", "Quireloft/支持格式.md")
-        z.write(root / "src-tauri/THIRD-PARTY-NOTICES.txt", "Quireloft/THIRD-PARTY-NOTICES.txt")
-        z.writestr("Quireloft/使用说明.txt", guide.replace("\n", "\r\n").encode("utf-8-sig"))
-        z.writestr("Quireloft/README.txt", english_guide.replace("\n", "\r\n"))
-        z.write(root / "tests/windows-memory.ps1", "Quireloft/Measure-QuireloftMemory.ps1")
-        for sample in sorted((root / "验收样本").iterdir()):
-            z.write(sample, "Quireloft/验收样本/" + sample.name)
-    with ZipFile(sources, "w", ZIP_DEFLATED, compresslevel=7) as z:
-        for file in source_files():
-            z.write(file, f"Quireloft-{version}/" + file.relative_to(root).as_posix())
-    for archive in (portable, sources):
-        with ZipFile(archive) as z:
-            if bad := z.testzip():
-                raise ValueError(f"损坏的归档条目 {bad}")
-    sums = work / "SHA256SUMS.txt"
-    outputs = (setup, portable, sources)
-    sums.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in outputs), encoding="utf-8")
-    for file in (*outputs, sums):
-        os.replace(file, delivery / file.name)
+def platform_package(args, work, payload):
+    if args.platform == "windows":
+        portable = work / f"{RELEASE}-windows-x64-portable.zip"
+        with ZipFile(portable, "w", ZIP_DEFLATED, compresslevel=7) as archive:
+            for file in sorted(payload.rglob("*")):
+                if file.is_file():
+                    archive.write(file, Path("Quireloft") / file.relative_to(payload))
+        with ZipFile(portable) as archive:
+            if archive.testzip():
+                raise ValueError("Windows 便携包校验失败")
+        installer = work / f"{RELEASE}-windows-x64-setup.exe"
+        flag = "/D" if os.name == "nt" else "-D"
+        include = "/X" if os.name == "nt" else "-X"
+        definitions = {
+            "PAYLOAD": payload, "INSTALLER": installer,
+            "ICON": NATIVE / "assets/icon.ico", "VERSION": VERSION,
+        }
+        subprocess.run([
+            args.makensis, f'{include}!addincludedir "{NATIVE}"',
+            *(f"{flag}{key}={value}" for key, value in definitions.items()),
+            str(NATIVE / "installer.nsi"),
+        ], check=True)
+        return [portable, installer]
+    portable = work / f"{RELEASE}-linux-x64-portable.tar.gz"
+    with tarfile.open(portable, "w:gz") as archive:
+        archive.add(payload, arcname="Quireloft")
+    with tarfile.open(portable, "r:gz") as archive:
+        if not archive.getmember("Quireloft/quireloft-native").mode & 0o111:
+            raise ValueError("Linux 便携包缺少可执行权限")
+    return [portable]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--platform", choices=["windows", "linux"], default="windows")
+    parser.add_argument("--target", help="Cargo target triple for a cross-build")
+    parser.add_argument("--binary", type=Path, help="Use a specific already-built binary")
+    parser.add_argument("--output", type=Path, default=ROOT / "交付" / "原生")
+    parser.add_argument("--makensis", default=os.environ.get("MAKENSIS", "makensis"))
+    parser.add_argument("--max-glibc", help="Reject a Linux binary that needs a newer glibc")
+    args = parser.parse_args()
+
+    windows = args.platform == "windows"
+    name = "quireloft-native.exe" if windows else "quireloft-native"
+    target = args.target or ("x86_64-pc-windows-msvc" if windows else "x86_64-unknown-linux-gnu")
+    if not target.startswith("x86_64-") or ("windows" in target) != windows:
+        parser.error("This package requires an x86_64 target for the selected platform")
+    binary = args.binary or ROOT / "native/target" / (args.target or "") / "release" / name
+    if not binary.is_file():
+        parser.error(f"Build the native desktop release first: {binary}")
+    with binary.open("rb") as handle:
+        signature = handle.read(4)
+    if (windows and signature[:2] != b"MZ") or (not windows and signature != b"\x7fELF"):
+        parser.error(f"The executable does not match {args.platform}: {binary}")
+    if args.max_glibc and (windows or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", args.max_glibc)):
+        parser.error("--max-glibc requires a Linux package and a dotted version, e.g. 2.39")
+    glibc = None
+    if not windows:
+        try:
+            glibc = linux_glibc(binary)
+        except FileNotFoundError:
+            if args.max_glibc:
+                parser.error("--max-glibc requires readelf (binutils)")
+        except subprocess.CalledProcessError:
+            parser.error(f"Could not inspect ELF version requirements: {binary}")
+        if args.max_glibc:
+            maximum = tuple(map(int, args.max_glibc.split(".")))
+            if glibc and glibc > maximum:
+                parser.error(f"The binary needs glibc {version_string(glibc)} (maximum {args.max_glibc})")
+
+    args.output = args.output.resolve()
+    args.output.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=args.output) as directory:
+        work = Path(directory)
+        payload = work / "Quireloft"
+        payload.mkdir()
+        shutil.copy2(binary, payload / name)
+        shutil.copy2(ROOT / "LICENSE", payload / "LICENSE.txt")
+        if windows:
+            shutil.copy2(ROOT / "tests/windows-memory.ps1", payload / "Measure-QuireloftMemory.ps1")
+        else:
+            shutil.copy2(ROOT / "native/install-desktop.py", payload / "install-desktop.py")
+            shutil.copy2(NATIVE / "assets/icon.png", payload / "quireloft.png")
+        shutil.copytree(ROOT / "验收样本", payload / "验收样本")
+        (payload / "README.txt").write_text(
+            f"页间 {VERSION} 原生桌面版\n\n运行 {name}。按 Ctrl+O 打开文件，按 Ctrl+S 保存。\n"
+            "可从验收样本中打开文档，保存会写回原件。\n"
+            + (f"此 Linux 构建需要 glibc {version_string(glibc)} 或更新版本。\n" if glibc else "")
+            + ("" if windows else "Linux 文件对话框使用 zenity 或 kdialog，也可以拖入文件。\n"
+               "在保留解压目录的情况下运行 python3 install-desktop.py 注册桌面入口。\n"
+               "运行 python3 install-desktop.py --uninstall 移除桌面入口。\n")
+            + "\n许可证和第三方声明随本包附带。\n",
+            encoding="utf-8-sig",
+        )
+        (payload / "THIRD-PARTY-NOTICES.txt").write_text(notices(target), encoding="utf-8")
+        outputs = platform_package(args, work, payload)
+        sources = work / f"{RELEASE}-source.zip"
+        sources_archive(sources)
+        outputs.append(sources)
+        sums = work / f"SHA256SUMS-{args.platform}-x64.txt"
+        with sums.open("w", encoding="utf-8") as handle:
+            for path in outputs:
+                with path.open("rb") as data:
+                    handle.write(f"{hashlib.file_digest(data, 'sha256').hexdigest()}  {path.name}\n")
+        for file in [*outputs, sums]:
+            target_path = args.output / file.name
+            os.replace(file, target_path)
+            print(target_path)
+
+
+if __name__ == "__main__":
+    main()

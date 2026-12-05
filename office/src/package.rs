@@ -1,39 +1,90 @@
 use roxmltree::{Document, Node};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
 use std::{
     collections::HashMap,
-    io::{Cursor, Read, Write},
+    io::{Cursor, Read, Seek, Write},
 };
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 pub type Result<T> = std::result::Result<T, String>;
-pub type Archive = ZipArchive<Cursor<Vec<u8>>>;
+#[cfg(target_arch = "wasm32")]
+type ArchiveData = Vec<u8>;
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub struct ArchiveData(Arc<Vec<u8>>);
+#[cfg(not(target_arch = "wasm32"))]
+impl AsRef<[u8]> for ArchiveData {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+pub type Archive = ZipArchive<Cursor<ArchiveData>>;
 pub const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 pub const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 pub const X: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 
 pub fn archive(bytes: Vec<u8>) -> Result<Archive> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let bytes = ArchiveData(Arc::new(bytes));
     ZipArchive::new(Cursor::new(bytes))
         .map_err(|_| "无法读取 Office 包。文件可能已加密或损坏。".into())
 }
-pub fn bytes(archive: &mut Archive, part: &str) -> Result<Vec<u8>> {
+
+pub fn original_bytes(archive: &Archive) -> Vec<u8> {
+    let bytes = archive.clone().into_inner().into_inner();
+    #[cfg(target_arch = "wasm32")]
+    return bytes;
+    #[cfg(not(target_arch = "wasm32"))]
+    bytes.as_ref().to_vec()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod archive_tests {
+    use super::*;
+
+    #[test]
+    fn archive_snapshots_share_bytes_and_keep_independent_readers() {
+        let source = new_package([("first", "甲".into()), ("second", "乙".into())]).unwrap();
+        let mut original = archive(source).unwrap();
+        let mut snapshot = original.clone();
+        assert_eq!(bytes(&mut original, "first").unwrap(), "甲".as_bytes());
+        assert_eq!(bytes(&mut snapshot, "second").unwrap(), "乙".as_bytes());
+        let left = original.into_inner().into_inner();
+        let right = snapshot.into_inner().into_inner();
+        assert!(Arc::ptr_eq(&left.0, &right.0));
+    }
+}
+const MAX_PART_BYTES: u64 = 128 * 1024 * 1024;
+
+pub fn part_reader<'a, R: Read + Seek>(
+    archive: &'a mut ZipArchive<R>,
+    part: &str,
+) -> Result<std::io::Take<zip::read::ZipFile<'a, R>>> {
     let entry = archive
         .by_name(part)
         .map_err(|_| format!("文件缺少部件 {part}"))?;
-    if entry.size() > 128 * 1024 * 1024 {
+    if entry.size() > MAX_PART_BYTES {
         return Err(format!("部件 {part} 超过当前读取上限。"));
     }
+    Ok(entry.take(MAX_PART_BYTES + 1))
+}
+
+pub fn bytes(archive: &mut ZipArchive<impl Read + Seek>, part: &str) -> Result<Vec<u8>> {
     let mut output = Vec::new();
-    entry
-        .take(128 * 1024 * 1024 + 1)
+    part_reader(archive, part)?
         .read_to_end(&mut output)
         .map_err(|e| e.to_string())?;
-    if output.len() > 128 * 1024 * 1024 {
+    if output.len() as u64 > MAX_PART_BYTES {
         return Err("解压后的部件过大。".into());
     }
     Ok(output)
 }
 pub fn xml(archive: &mut Archive, part: &str) -> Result<String> {
-    let data = bytes(archive, part)?;
+    decode_xml(bytes(archive, part)?, part)
+}
+
+pub fn decode_xml(data: Vec<u8>, part: &str) -> Result<String> {
     let little = data.starts_with(&[0xff, 0xfe]) || data.starts_with(b"<\0");
     let big = data.starts_with(&[0xfe, 0xff]) || data.starts_with(b"\0<");
     if !little && !big {
@@ -86,7 +137,11 @@ pub fn escape(value: &str) -> String {
 }
 
 pub fn valid_xml_text(value: &str) -> bool {
-    value.chars().all(|ch| matches!(ch, '\t'|'\n'|'\r'|'\u{20}'..='\u{d7ff}'|'\u{e000}'..='\u{fffd}'|'\u{10000}'..='\u{10ffff}'))
+    !value
+        .bytes()
+        .any(|b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r'))
+        && !value.contains('\u{fffe}')
+        && !value.contains('\u{ffff}')
 }
 pub fn child<'a, 'i>(node: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
     node.children()
