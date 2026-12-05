@@ -11,14 +11,16 @@ use cpui::{IconName, Ui};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 pub const MAX_EDIT_BYTES: u64 = 2 * 1024 * 1024;
 
 pub struct TextDocument {
-    pub text: String,
+    text: String,
     original: String,
+    text_dirty: bool,
     source_encoding: Encoding,
     original_format: TextFormat,
     format: TextFormat,
@@ -170,6 +172,7 @@ impl TextDocument {
         }
         if document.markdown.is_none() && document.svg.is_none() {
             document.code = SourceCode::for_path(path);
+            document.focus_editor = document.code.is_some();
         }
         Ok(document)
     }
@@ -193,6 +196,7 @@ impl TextDocument {
         Self {
             original: text.clone(),
             text,
+            text_dirty: false,
             source_encoding: format.encoding,
             original_format: format,
             format,
@@ -223,12 +227,15 @@ impl TextDocument {
     }
 
     pub fn dirty(&self) -> bool {
-        self.read_error.is_none()
-            && (self.text != self.original || self.format != self.original_format)
+        self.read_error.is_none() && (self.text_dirty || self.format != self.original_format)
     }
 
     pub fn editable(&self) -> bool {
         self.read_error.is_none() && self.reload.is_none()
+    }
+
+    pub fn focus_code(&mut self) {
+        self.focus_editor |= self.code.is_some();
     }
 
     pub fn release_hidden_preview(&mut self) -> bool {
@@ -237,7 +244,7 @@ impl TextDocument {
             .markdown
             .as_mut()
             .is_some_and(|view| view.release_previews());
-        let code = self.code.as_mut().is_some_and(SourceCode::invalidate);
+        let code = self.code.as_mut().is_some_and(SourceCode::release_hidden);
         svg || math || code
     }
 
@@ -258,13 +265,23 @@ impl TextDocument {
     }
 
     pub fn restore(&mut self, draft: &TextDraft) -> Result<(), String> {
+        self.restore_text(&draft.text)?;
+        self.format = draft.format;
+        Ok(())
+    }
+
+    pub fn restore_text(&mut self, text: &str) -> Result<(), String> {
         if !self.editable() {
             return Err(tr("原件无法按草稿的编码读取。").into());
         }
-        self.text.clone_from(&draft.text);
-        self.format = draft.format;
+        text.clone_into(&mut self.text);
+        self.text_dirty = self.text != self.original;
+        self.find.invalidate();
         if let Some(code) = &mut self.code {
             code.invalidate();
+        }
+        if let Some(json) = &mut self.json {
+            json.invalidate();
         }
         Ok(())
     }
@@ -283,6 +300,7 @@ impl TextDocument {
 
     pub fn saved(&mut self, saved: TextSave) {
         self.original = saved.text;
+        self.text_dirty = self.text != self.original;
         self.source_encoding = saved.format.encoding;
         self.original_format = saved.format;
         self.original_endings = saved.mixed;
@@ -301,6 +319,7 @@ impl TextDocument {
             Ok(loaded) => {
                 self.text = loaded.text;
                 self.original.clone_from(&self.text);
+                self.text_dirty = false;
                 self.source_encoding = loaded.format.encoding;
                 self.original_format = loaded.format;
                 self.format = loaded.format;
@@ -363,16 +382,36 @@ impl TextDocument {
             }
         }
         self.find.summary(ui, &self.text, 1, 0, false);
-        if let Some(json) = self.json.as_mut().filter(|view| view.visible) {
-            ui.with_theme(crate::document_zoom::text_theme(ui.theme(), zoom), |ui| {
-                json.show(ui, &self.text)
+        if let Some(code) = &mut self.code {
+            let reveal = reveal.map(|at| at..at + self.find.query().len());
+            let generation = self.generation;
+            let focus = &mut self.focus_editor;
+            let changed = ui.key(generation, |ui| {
+                let edit = |ui: &mut Ui<'_>, text: &mut String, from_node: Option<Range<usize>>| {
+                    code.show(
+                        ui,
+                        text,
+                        generation,
+                        0,
+                        1,
+                        zoom,
+                        from_node.or(reveal),
+                        focus,
+                    )
+                };
+                if let Some(json) = self.json.as_mut().filter(|view| view.visible) {
+                    json.show(ui, &mut self.text, edit)
+                } else {
+                    edit(ui, &mut self.text, None)
+                }
             });
-            return;
-        }
-        if let Some(code) = self.code.as_mut().filter(|code| code.reading) {
-            ui.key(self.generation, |ui| {
-                code.show(ui, &self.text, self.generation, 0, 1, zoom, reveal);
-            });
+            if changed {
+                self.text_dirty = self.text != self.original;
+                self.find.invalidate();
+                if let Some(json) = &mut self.json {
+                    json.invalidate();
+                }
+            }
             return;
         }
         let mut changed = false;
@@ -427,13 +466,8 @@ impl TextDocument {
             }
         }
         if changed {
+            self.text_dirty = self.text != self.original;
             self.find.invalidate();
-            if let Some(code) = &mut self.code {
-                code.invalidate();
-            }
-            if let Some(json) = &mut self.json {
-                json.invalidate();
-            }
             if let Some(svg) = self.svg.as_mut().filter(|view| view.mode == Mode::Source) {
                 svg.invalidate();
             }
@@ -500,42 +534,11 @@ impl TextDocument {
             return;
         }
         if let Some(json) = &mut self.json {
-            let reading = self.code.as_ref().is_some_and(|code| code.reading);
-            if mode_button(
-                ui,
-                tr("编辑源码"),
-                IconName::Code,
-                !json.visible && !reading,
-            ) {
-                json.visible = false;
-                if let Some(code) = &mut self.code {
-                    code.reading = false;
-                }
-                self.focus_editor = true;
-            }
-            if let Some(code) = &mut self.code {
-                if mode_button(
-                    ui,
-                    tr("带语法高亮的阅读模式"),
-                    IconName::Eye,
-                    !json.visible && reading,
-                ) {
-                    code.reading = true;
-                    json.visible = false;
-                    ui.request_repaint();
-                }
-            }
             if mode_button(ui, tr("JSON 结构"), IconName::ListTree, json.visible) {
-                json.visible = true;
-            }
-            return;
-        }
-        if let Some(code) = &mut self.code {
-            if code.controls(ui) {
-                self.focus_editor = !code.reading;
+                json.visible = !json.visible;
+                self.focus_editor = !json.visible;
                 ui.request_repaint();
             }
-            return;
         }
         if let Some(markdown) = &mut self.markdown {
             if markdown.mode != Mode::Source {
@@ -630,8 +633,10 @@ pub(crate) fn edit(ui: &mut Ui<'_>, text: &mut String, focus: &mut bool, zoom: f
         ui.with_theme(theme, |ui| {
             let size = ui.theme().font_size;
             let font = ui.font_system().metrics(cpui::Font::ui(size));
-            let line = (font.ascent + font.descent).ceil().max(size);
-            let rows = ((height - 34.0) / line).floor().max(1.0) as u32;
+            let line = (font.ascent + font.descent).ceil();
+            let advance = (size * 1.5).max(line).round();
+            let input_base = ui.theme().control_height.max(line + 4.0);
+            let rows = 1 + ((height - 24.0 - input_base) / advance).floor().max(0.0) as u32;
             let input = ui
                 .textarea(text)
                 .multiline(rows)
@@ -663,9 +668,9 @@ mod tests {
         fs::write(&path, "原文\n").unwrap();
         let mut version = FileVersion::read(&path).unwrap();
         let mut document = TextDocument::open(&path, None).unwrap();
-        document.text = "本次写入\n".into();
+        document.restore_text("本次写入\n").unwrap();
         let job = document.save_job();
-        document.text.push_str("保存时继续编辑\n");
+        document.restore_text("本次写入\n保存时继续编辑\n").unwrap();
         let saved = job
             .write(SaveTarget::in_place(&path), &mut version)
             .unwrap();

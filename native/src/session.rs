@@ -565,7 +565,11 @@ mod tests {
         assert_eq!(fs::read(imported).unwrap(), b"full workbook snapshot");
         assert_eq!(session.layout.active.as_ref(), Some(imported));
         let library = serde_json::to_value(session.library.unwrap()).unwrap();
-        assert_eq!(library["folder"], serde_json::json!(root.path()));
+        assert_eq!(
+            library["folders"][0]["path"],
+            serde_json::json!(root.path())
+        );
+        assert_eq!(library["folders"][0]["expanded"], true);
         assert_eq!(library["recent"][0]["path"], serde_json::json!(clean));
         assert!(notices.iter().any(|notice| notice.contains("越界.txt")));
         assert_eq!(fs::read(&original).unwrap(), b"original workbook");

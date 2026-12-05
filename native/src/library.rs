@@ -1,10 +1,11 @@
 use crate::locale::{localized, tr};
 use cpui::{Font, IconName, Response, Side, Ui};
 
-use crate::library_actions::{self, Actions, Command, Event, Item};
+use crate::library_actions::{Actions, Command, Event, Item, MenuTarget};
 use crate::picker::Picker;
 use crate::theme::{file_icon, icon_action};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
@@ -22,13 +23,26 @@ struct Recent {
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 pub struct LibraryState {
+    folders: Vec<Folder>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    expanded: BTreeSet<PathBuf>,
+    #[serde(skip_serializing)]
     folder: Option<PathBuf>,
     recent: Vec<Recent>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+struct Folder {
+    path: PathBuf,
+    expanded: bool,
+}
+
 impl LibraryState {
-    pub fn forget_folder(&mut self) {
+    pub fn forget_folders(&mut self) {
+        self.folders.clear();
+        self.expanded.clear();
         self.folder = None;
     }
 
@@ -37,22 +51,29 @@ impl LibraryState {
             .ok()
             .and_then(|file| Self::read_legacy(file.take(1024 * 1024)).ok())
             .unwrap_or_default();
-        state.folder = folder.filter(|path| path.is_absolute());
+        state.folders.extend(
+            folder
+                .filter(|path| path.is_absolute() && path.to_str().is_some())
+                .map(|path| Folder {
+                    path,
+                    expanded: true,
+                }),
+        );
         state
     }
 
     fn read_legacy(source: impl Read) -> serde_json::Result<Self> {
         Ok(Self {
-            folder: None,
             recent: serde_json::from_reader(source)?,
+            ..Self::default()
         })
     }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Mode {
-    Folder,
     #[default]
+    Folder,
     Recent,
 }
 
@@ -60,13 +81,13 @@ enum Mode {
 pub struct Library {
     state: LibraryState,
     mode: Mode,
-    path_input: String,
-    directory: Option<Directory>,
-    pending: Option<Scan>,
+    listings: HashMap<PathBuf, Listing>,
+    adding: VecDeque<(PathBuf, Scan)>,
+    rows: Vec<FolderRow>,
+    rows_changed: bool,
     filter: String,
     filter_visible: bool,
     breadcrumb: Option<BreadcrumbDirectory>,
-    filtered: Vec<usize>,
     error: String,
     opening_file: Option<PathBuf>,
     list_revision: u64,
@@ -87,7 +108,16 @@ struct Child {
 struct Scan {
     cancel: Arc<AtomicBool>,
     result: mpsc::Receiver<Result<Directory, String>>,
-    remember: bool,
+}
+
+impl Scan {
+    fn poll(&self) -> Option<Result<Directory, String>> {
+        match self.result.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(tr("文件夹读取中断。").into())),
+        }
+    }
 }
 
 impl Drop for Scan {
@@ -97,12 +127,115 @@ impl Drop for Scan {
 }
 
 enum Action {
-    Pick,
-    Browse(PathBuf, bool),
+    PickFile,
+    PickFolder,
+    AddFolder(PathBuf),
+    ToggleRoot(usize),
+    ToggleFolder(PathBuf),
     Open(PathBuf),
     Forget(usize),
     Clear,
-    Manage(library_actions::Command, Item, PathBuf),
+    Manage(Command, Item, PathBuf),
+}
+
+#[derive(Default)]
+struct Listing {
+    directory: Option<Arc<Directory>>,
+    pending: Option<Scan>,
+    error: Option<String>,
+}
+
+enum FolderRow {
+    Root(usize),
+    Entry {
+        root: usize,
+        directory: Arc<Directory>,
+        child: usize,
+        depth: usize,
+        branch: Arc<Path>,
+    },
+    Notice {
+        text: String,
+        depth: usize,
+    },
+}
+
+struct FolderTree<'a> {
+    root: usize,
+    query: &'a str,
+    ancestors: Vec<PathBuf>,
+    rows: &'a mut Vec<FolderRow>,
+    missing: &'a mut Vec<PathBuf>,
+}
+
+impl FolderTree<'_> {
+    fn append(&mut self, library: &Library, path: &Path) {
+        let depth = self.ancestors.len() + 1;
+        let Some(listing) = library.listings.get(path) else {
+            self.missing.push(path.to_owned());
+            self.notice(tr("正在读取文件夹…"), depth);
+            return;
+        };
+        if let Some(error) = &listing.error {
+            self.notice(error, depth);
+        }
+        let Some(directory) = &listing.directory else {
+            if listing.pending.is_some() {
+                self.notice(tr("正在读取文件夹…"), depth);
+            }
+            return;
+        };
+        if self
+            .ancestors
+            .iter()
+            .any(|parent| same_path(parent, &directory.path))
+        {
+            self.notice(tr("此链接指向上级文件夹"), depth);
+            return;
+        }
+        if directory.entries.is_empty() {
+            self.notice(tr("空文件夹"), depth);
+            return;
+        }
+        self.ancestors.push(directory.path.clone());
+        let branch: Arc<Path> = Arc::from(path);
+        let start = self.rows.len();
+        for (index, child) in directory.entries.iter().enumerate() {
+            let subfolder = (child.folder && !library.state.expanded.is_empty())
+                .then(|| path.join(&child.name))
+                .filter(|path| library.state.expanded.contains(path));
+            if self.query.is_empty()
+                || subfolder.is_some()
+                || child
+                    .name
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains(self.query)
+            {
+                self.rows.push(FolderRow::Entry {
+                    root: self.root,
+                    directory: Arc::clone(directory),
+                    child: index,
+                    depth,
+                    branch: Arc::clone(&branch),
+                });
+                if let Some(subfolder) = subfolder {
+                    self.append(library, &subfolder);
+                }
+            }
+        }
+        self.ancestors.pop();
+        if self.rows.len() == start {
+            self.notice(tr("没有匹配的项目"), depth);
+        }
+    }
+
+    fn notice(&mut self, text: &str, depth: usize) {
+        self.rows.push(FolderRow::Notice {
+            text: text.to_owned(),
+            depth,
+        });
+    }
 }
 
 pub struct Sidebar {
@@ -124,7 +257,7 @@ struct BreadcrumbDirectory {
 
 impl BreadcrumbDirectory {
     fn new(ui: &Ui<'_>, folder: PathBuf) -> Self {
-        let scan = start_scan(ui, folder.clone(), false);
+        let scan = start_scan(ui, folder.clone());
         Self {
             folder,
             scan: Some(scan),
@@ -134,20 +267,11 @@ impl BreadcrumbDirectory {
     }
 
     fn show(&mut self, ui: &mut Ui<'_>, active: Option<&Path>) -> Option<BreadcrumbAction> {
-        if let Some(scan) = &self.scan {
-            match scan.result.try_recv() {
-                Ok(result) => {
-                    self.scan = None;
-                    match result {
-                        Ok(directory) => self.entries = Some(directory),
-                        Err(error) => self.error = error,
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.scan = None;
-                    self.error = tr("文件夹读取中断。").into();
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
+        if let Some(result) = self.scan.as_ref().and_then(Scan::poll) {
+            self.scan = None;
+            match result {
+                Ok(directory) => self.entries = Some(directory),
+                Err(error) => self.error = error,
             }
         }
         let parent = self.folder.parent();
@@ -290,15 +414,33 @@ impl Library {
             }
         }
         state.recent = recent;
-        if let Some(path) = &state.folder {
-            self.path_input = display_path(path).to_string();
-            self.mode = Mode::Folder;
-        }
+        state.folders.extend(state.folder.take().map(|path| Folder {
+            path,
+            expanded: true,
+        }));
+        let mut paths = HashSet::new();
+        state.folders.retain(|folder| {
+            folder.path.is_absolute()
+                && folder.path.to_str().is_some()
+                && paths.insert(path_key(&folder.path))
+        });
+        state.expanded.retain(|path| {
+            state
+                .folders
+                .iter()
+                .any(|folder| path.starts_with(&folder.path))
+        });
         self.state = state;
+        self.rows_changed = true;
     }
 
     pub fn snapshot(&self) -> LibraryState {
-        self.state.clone()
+        let mut state = self.state.clone();
+        state
+            .folders
+            .retain(|folder| folder.path.to_str().is_some());
+        state.expanded.retain(|path| path.to_str().is_some());
+        state
     }
 
     pub fn remember_file(&mut self, path: &Path) {
@@ -325,7 +467,27 @@ impl Library {
 
     pub fn browse_folder(&mut self, ui: &mut Ui<'_>, path: PathBuf) {
         self.sidebar_requested = true;
-        self.load(ui, path, true);
+        self.mode = Mode::Folder;
+        self.error.clear();
+        if let Some(folder) = self
+            .state
+            .folders
+            .iter_mut()
+            .find(|folder| same_path(&folder.path, &path))
+        {
+            folder.expanded = true;
+            let path = folder.path.clone();
+            self.remember(&path, true);
+            self.rows_changed = true;
+        } else if !self
+            .adding
+            .iter()
+            .any(|(pending, _)| same_path(pending, &path))
+        {
+            let scan = start_scan(ui, path.clone());
+            self.adding.push_back((path, scan));
+        }
+        ui.request_repaint();
     }
 
     pub fn open_failed(&mut self, _ui: &mut Ui<'_>, path: &Path, error: &str) {
@@ -343,48 +505,64 @@ impl Library {
     }
 
     pub fn folder(&self) -> Option<&Path> {
-        self.directory
-            .as_ref()
-            .map(|dir| dir.path.as_path())
-            .or(self.state.folder.as_deref())
+        self.state
+            .folders
+            .last()
+            .map(|folder| folder.path.as_path())
     }
 
-    fn load(&mut self, ui: &mut Ui<'_>, path: PathBuf, remember: bool) {
-        self.mode = Mode::Folder;
-        self.path_input = display_path(&path).to_string();
-        self.error.clear();
-        self.pending = Some(start_scan(ui, path, remember));
-        ui.request_repaint();
+    fn load(&mut self, ui: &Ui<'_>, path: PathBuf) {
+        let listing = self.listings.entry(path.clone()).or_default();
+        listing.pending = Some(start_scan(ui, path));
+        listing.error = None;
+        self.rows_changed = true;
     }
 
     fn poll(&mut self) {
-        let Some(pending) = &self.pending else {
-            return;
-        };
-        let result = match pending.result.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err(tr("文件夹读取中断。").into()),
-        };
-        let remember = pending.remember;
-        self.pending = None;
-        match result {
-            Ok(directory) => {
-                self.path_input = display_path(&directory.path).to_string();
-                self.state.folder = directory
-                    .path
-                    .to_str()
-                    .is_some()
-                    .then(|| directory.path.clone());
-                if remember {
-                    self.remember(&directory.path, true);
+        while let Some(result) = self.adding.front().and_then(|(_, scan)| scan.poll()) {
+            self.adding.pop_front();
+            match result {
+                Ok(directory) => {
+                    let path = directory.path.clone();
+                    if let Some(folder) = self
+                        .state
+                        .folders
+                        .iter_mut()
+                        .find(|folder| same_path(&folder.path, &path))
+                    {
+                        folder.expanded = true;
+                        folder.path.clone_from(&path);
+                    } else {
+                        self.state.folders.push(Folder {
+                            path: path.clone(),
+                            expanded: true,
+                        });
+                    }
+                    self.remember(&path, true);
+                    self.listings.insert(
+                        path,
+                        Listing {
+                            directory: Some(Arc::new(directory)),
+                            ..Listing::default()
+                        },
+                    );
+                    self.rows_changed = true;
                 }
-                self.directory = Some(directory);
-                self.filter.clear();
-                self.filtered.clear();
-                self.list_revision = self.list_revision.wrapping_add(1);
+                Err(error) => self.error = error,
             }
-            Err(error) => self.error = error,
+        }
+        for listing in self.listings.values_mut() {
+            if let Some(result) = listing.pending.as_ref().and_then(Scan::poll) {
+                listing.pending = None;
+                match result {
+                    Ok(directory) => listing.directory = Some(Arc::new(directory)),
+                    Err(error) => {
+                        listing.directory = None;
+                        listing.error = Some(error);
+                    }
+                }
+                self.rows_changed = true;
+            }
         }
     }
 
@@ -402,15 +580,6 @@ impl Library {
         }
         if sidebar.width <= 0. && !self.actions.busy() {
             return None;
-        }
-        if self.mode == Mode::Folder
-            && self.directory.is_none()
-            && self.pending.is_none()
-            && self.error.is_empty()
-        {
-            if let Some(path) = self.state.folder.clone() {
-                self.load(ui, path, false);
-            }
         }
         let theme = ui.theme();
         let panel = SIDEBAR_WIDTH + 1.;
@@ -437,32 +606,7 @@ impl Library {
                             .children(|ui| {
                                 let event = self.actions.show(ui);
                                 if let Some(event) = event {
-                                    match &event {
-                                        Event::Renamed(from, to) => {
-                                            for item in &mut self.state.recent {
-                                                if let Ok(relative) = item.path.strip_prefix(from) {
-                                                    item.path = if relative.as_os_str().is_empty() {
-                                                        to.clone()
-                                                    } else {
-                                                        to.join(relative)
-                                                    };
-                                                }
-                                            }
-                                        }
-                                        Event::Trashed(path) => {
-                                            self.state
-                                                .recent
-                                                .retain(|item| !item.path.starts_with(path));
-                                        }
-                                        _ => {}
-                                    }
-                                    if let Some(path) =
-                                        self.directory.as_ref().map(|dir| dir.path.clone())
-                                    {
-                                        if self.mode == Mode::Folder && self.pending.is_none() {
-                                            self.load(ui, path, false);
-                                        }
-                                    }
+                                    self.file_changed(ui, &event);
                                     if let Event::Created(path) = event {
                                         return Some(Action::Open(path));
                                     }
@@ -479,8 +623,20 @@ impl Library {
             });
         if let Some(action) = action {
             match action {
-                Action::Pick => picker.folder(ui, self.folder()),
-                Action::Browse(path, remember) => self.load(ui, path, remember),
+                Action::PickFile => picker.files(ui),
+                Action::PickFolder => picker.folder(ui, self.folder()),
+                Action::AddFolder(path) => self.browse_folder(ui, path),
+                Action::ToggleRoot(index) => {
+                    let root = &mut self.state.folders[index];
+                    root.expanded = !root.expanded;
+                    self.rows_changed = true;
+                }
+                Action::ToggleFolder(path) => {
+                    if !self.state.expanded.remove(&path) {
+                        self.state.expanded.insert(path);
+                    }
+                    self.rows_changed = true;
+                }
                 Action::Open(path) => {
                     self.error.clear();
                     self.opening_file = Some(path.clone());
@@ -493,6 +649,24 @@ impl Library {
                 Action::Clear => {
                     self.state.recent.clear();
                     self.list_revision = self.list_revision.wrapping_add(1);
+                }
+                Action::Manage(Command::RefreshFolder, item, _) => {
+                    for path in self
+                        .listings
+                        .keys()
+                        .filter(|path| path.starts_with(&item.path))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                    {
+                        self.load(ui, path);
+                    }
+                    if !self.listings.contains_key(&item.path) {
+                        self.load(ui, item.path);
+                    }
+                }
+                Action::Manage(Command::RemoveFolder, item, _) => {
+                    self.state.folders.retain(|folder| folder.path != item.path);
+                    self.prune_listings();
                 }
                 Action::Manage(command, item, root) => {
                     self.actions.perform(ui, command, item, &root)
@@ -510,7 +684,7 @@ impl Library {
         protected: &impl Fn(&Path) -> bool,
     ) -> Option<Action> {
         let theme = ui.theme();
-        let (mode, pick, filter) = ui.row().w_fill().gap(3).children(|ui| {
+        let (mode, open, add, filter) = ui.row().w_fill().gap(3).children(|ui| {
             let mut mode = self.mode;
             for (value, icon, label) in [
                 (Mode::Folder, IconName::Folders, tr("文件夹")),
@@ -531,31 +705,34 @@ impl Library {
             }
             ui.spacer();
             let filter = self.mode == Mode::Folder
-                && self.directory.is_some()
-                && icon_action(ui, IconName::Search, tr("筛选此文件夹"), true).clicked();
-            let pick = icon_action(
+                && !self.state.folders.is_empty()
+                && icon_action(ui, IconName::Search, tr("筛选文件栏"), true).clicked();
+            let open = icon_action(ui, IconName::FileOpen, tr("打开文件 (Ctrl+O)"), true).clicked();
+            let add = icon_action(
                 ui,
-                IconName::FolderOpen,
-                tr("打开文件夹 (Ctrl+Shift+O)"),
+                IconName::FolderPlus,
+                tr("添加文件夹 (Ctrl+Shift+O)"),
                 true,
             )
             .clicked();
-            (mode, pick, filter)
+            (mode, open, add, filter)
         });
         if mode != self.mode {
             self.mode = mode;
             self.error.clear();
             ui.request_repaint();
         }
-        if pick {
-            return Some(Action::Pick);
+        if open {
+            return Some(Action::PickFile);
+        }
+        if add {
+            return Some(Action::PickFolder);
         }
         if filter {
             self.filter_visible = !self.filter_visible;
             if !self.filter_visible {
                 self.filter.clear();
-                self.filtered.clear();
-                self.list_revision = self.list_revision.wrapping_add(1);
+                self.rows_changed = true;
             }
             ui.request_repaint();
         }
@@ -571,191 +748,232 @@ impl Library {
         active: Option<&Path>,
         protected: &impl Fn(&Path) -> bool,
     ) -> Option<Action> {
-        let directory = self.directory.as_ref();
-        let mut action = ui.row().w_fill().gap(6).children(|ui| {
-            let input = ui
-                .text_input(&mut self.path_input)
-                .w_fill()
-                .small()
-                .placeholder(tr("文件夹路径"))
-                .aria_label(tr("文件夹路径"))
-                .response();
-            if input.submitted() && !self.path_input.is_empty() {
-                let path = PathBuf::from(&self.path_input);
-                let path = match directory {
-                    Some(dir) if path.is_relative() => dir.path.join(path),
-                    _ => path,
-                };
-                Some(Action::Browse(path, true))
-            } else {
-                None
-            }
-        });
-        if self.pending.is_some() {
-            ui.text(tr("正在读取文件夹…")).muted();
-            return action;
+        if !self.adding.is_empty() {
+            ui.text(tr("正在读取文件夹…")).text_sm().muted();
         }
         if !self.error.is_empty() {
             ui.text(&self.error).w_fill().text_sm().muted();
         }
-        let Some(directory) = directory else {
-            if self.error.is_empty() {
-                ui.text(tr("选择文件夹，或输入路径。")).muted();
+        if self.state.folders.is_empty() {
+            if self.adding.is_empty() && self.error.is_empty() {
+                ui.text(tr("暂无文件夹")).text_sm().muted();
             }
-            return action;
-        };
-        let parent = directory.path.parent();
-        let (navigation, commands) = ui.row().w_fill().gap(3).children_with_response(|ui| {
-            let up = icon_action(ui, IconName::ArrowUp, tr("上一级"), parent.is_some()).clicked();
-            let refresh = icon_action(ui, IconName::Refresh, tr("刷新"), true).clicked();
-            ui.spacer();
-            let idle = !self.actions.busy();
-            let new_file = icon_action(ui, IconName::FilePlus, tr("新建文件"), idle).clicked();
-            let new_folder =
-                icon_action(ui, IconName::FolderPlus, tr("新建文件夹"), idle).clicked();
-            if up {
-                parent.map(|path| Action::Browse(path.to_owned(), false))
-            } else if refresh {
-                Some(Action::Browse(directory.path.clone(), false))
-            } else if new_file || new_folder {
-                let root = directory.path.clone();
-                let command = if new_file {
-                    Command::NewFile
-                } else {
-                    Command::NewFolder
-                };
-                Some(Action::Manage(
-                    command,
-                    Item {
-                        path: root.clone(),
-                        folder: true,
-                    },
-                    root,
-                ))
-            } else {
-                None
-            }
-        });
-        if action.is_none() {
-            action = navigation;
-        }
-        if let Some(command) =
-            self.actions
-                .menu(ui, &commands, false, false, &directory.path, protected)
-        {
-            let root = directory.path.clone();
-            action = Some(Action::Manage(
-                command,
-                Item {
-                    path: root.clone(),
-                    folder: true,
-                },
-                root,
-            ));
+            return None;
         }
         if self.filter_visible
             && ui
                 .text_input(&mut self.filter)
                 .small()
                 .autofocus()
-                .placeholder(tr("筛选此文件夹"))
+                .placeholder(tr("筛选文件栏"))
                 .clearable()
                 .changed()
         {
-            self.filtered.clear();
-            if !self.filter.is_empty() {
-                let query = self.filter.to_lowercase();
-                self.filtered
-                    .extend(
-                        directory
-                            .entries
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(index, child)| {
-                                child
-                                    .name
-                                    .to_string_lossy()
-                                    .to_lowercase()
-                                    .contains(&query)
-                                    .then_some(index)
-                            }),
-                    );
-            }
-            self.list_revision = self.list_revision.wrapping_add(1);
+            self.rows_changed = true;
         }
-        let unfiltered = self.filter.is_empty();
-        let count = if unfiltered {
-            directory.entries.len()
-        } else {
-            self.filtered.len()
-        };
-        if count == 0 {
-            ui.text(if unfiltered {
-                tr("空文件夹")
-            } else {
-                tr("没有匹配的项目")
-            })
-            .muted();
+        if self.rows_changed {
+            self.rebuild_rows(ui);
         }
-        let ((row, menu), area) = ui.key(self.list_revision, |ui| {
-            let mut selected = None;
-            let mut menu = None;
-            let (_, area) = ui.column().fill().children_with_response(|ui| {
-                ui.list(count).row_height(30).fill().show(|ui, index| {
-                    let index = if unfiltered {
-                        index
-                    } else {
-                        self.filtered[index]
+        let mut action = None;
+        ui.key("folder-groups", |ui| {
+            ui.list(self.rows.len())
+                .row_height(29)
+                .fill()
+                .show(|ui, row| {
+                    let action_in_row = match &self.rows[row] {
+                        FolderRow::Root(root) => {
+                            let folder = &self.state.folders[*root];
+                            ui.key(&folder.path, |ui| {
+                                let response = folder_header(ui, folder);
+                                self.actions
+                                    .menu(ui, &response, MenuTarget::Root, &folder.path, protected)
+                                    .map(|command| {
+                                        manage(command, folder.path.clone(), true, &folder.path)
+                                    })
+                                    .or_else(|| {
+                                        response.clicked().then_some(Action::ToggleRoot(*root))
+                                    })
+                            })
+                        }
+                        FolderRow::Entry {
+                            root,
+                            directory,
+                            child,
+                            depth,
+                            branch,
+                        } => {
+                            let child = &directory.entries[*child];
+                            let path = branch.join(&child.name);
+                            let disk_path = if branch.as_ref() == directory.path {
+                                std::borrow::Cow::Borrowed(path.as_path())
+                            } else {
+                                std::borrow::Cow::Owned(directory.path.join(&child.name))
+                            };
+                            let current = active.is_some_and(|active| {
+                                active.file_name() == Some(&child.name)
+                                    && active.parent().is_some_and(|parent| {
+                                        same_path(parent, branch)
+                                            || same_path(parent, &directory.path)
+                                    })
+                            });
+                            let expanded =
+                                child.folder.then(|| self.state.expanded.contains(&path));
+                            ui.key(&path, |ui| {
+                                let response = file_row(
+                                    ui,
+                                    &path,
+                                    child.folder,
+                                    current,
+                                    indent(*depth),
+                                    expanded,
+                                );
+                                let root = &self.state.folders[*root].path;
+                                self.actions
+                                    .menu(
+                                        ui,
+                                        &response,
+                                        MenuTarget::entry(Some(root), &disk_path),
+                                        &disk_path,
+                                        protected,
+                                    )
+                                    .map(|command| {
+                                        manage(command, disk_path.to_path_buf(), child.folder, root)
+                                    })
+                                    .or_else(|| {
+                                        response.clicked().then(|| {
+                                            if child.folder {
+                                                Action::ToggleFolder(path.clone())
+                                            } else {
+                                                Action::Open(disk_path.to_path_buf())
+                                            }
+                                        })
+                                    })
+                            })
+                        }
+                        FolderRow::Notice { text, depth } => {
+                            ui.row()
+                                .w_fill()
+                                .h(26)
+                                .pl(indent(*depth) + 8.0)
+                                .children(|ui| {
+                                    let notice = ui
+                                        .text(text)
+                                        .w_fill()
+                                        .truncate()
+                                        .text_sm()
+                                        .muted()
+                                        .response();
+                                    if notice.hovered() {
+                                        ui.tooltip(&notice, text);
+                                    }
+                                });
+                            None
+                        }
                     };
-                    let child = &directory.entries[index];
-                    let current = active.is_some_and(|path| {
-                        path.parent() == Some(&directory.path)
-                            && path.file_name() == Some(&child.name)
-                    });
-                    let path = directory.path.join(&child.name);
-                    let response = entry_button(ui, &path, child.folder, current);
-                    if response.clicked() {
-                        selected = Some(index);
-                    }
-                    if let Some(command) = self
-                        .actions
-                        .menu(ui, &response, true, true, &path, protected)
-                    {
-                        menu = Some(Action::Manage(
-                            command,
-                            Item {
-                                path,
-                                folder: child.folder,
-                            },
-                            directory.path.clone(),
-                        ));
-                    }
+                    action = action_in_row.or(action.take());
                 });
-            });
-            ((selected, menu), area)
         });
-        let list_menu = self
-            .actions
-            .menu(ui, &area, false, false, &directory.path, protected)
-            .map(|command| {
-                Action::Manage(
-                    command,
-                    Item {
-                        path: directory.path.clone(),
-                        folder: true,
-                    },
-                    directory.path.clone(),
-                )
-            });
-        action.or(menu).or(list_menu).or_else(|| {
-            let child = &directory.entries[row?];
-            let path = directory.path.join(&child.name);
-            Some(if child.folder {
-                Action::Browse(path, false)
-            } else {
-                Action::Open(path)
+        action
+    }
+
+    fn rebuild_rows(&mut self, ui: &Ui<'_>) {
+        let mut rows = std::mem::take(&mut self.rows);
+        rows.clear();
+        let query = self.filter.trim().to_lowercase();
+        let mut missing = Vec::new();
+        for (index, folder) in self.state.folders.iter().enumerate() {
+            rows.push(FolderRow::Root(index));
+            if folder.expanded {
+                let mut tree = FolderTree {
+                    root: index,
+                    query: &query,
+                    ancestors: Vec::new(),
+                    rows: &mut rows,
+                    missing: &mut missing,
+                };
+                tree.append(self, &folder.path);
+            }
+        }
+        for path in missing {
+            if !self.listings.contains_key(&path) {
+                self.load(ui, path);
+            }
+        }
+        self.rows = rows;
+        self.rows_changed = false;
+    }
+
+    fn prune_listings(&mut self) {
+        let keep = |path: &Path| {
+            self.state
+                .folders
+                .iter()
+                .any(|folder| path.starts_with(&folder.path))
+        };
+        self.listings.retain(|path, _| keep(path));
+        self.state.expanded.retain(|path| keep(path));
+        self.rows_changed = true;
+    }
+
+    fn file_changed(&mut self, ui: &mut Ui<'_>, event: &Event) {
+        let affected = match event {
+            Event::Renamed(from, to) => {
+                for path in self
+                    .state
+                    .folders
+                    .iter_mut()
+                    .map(|folder| &mut folder.path)
+                    .chain(self.state.recent.iter_mut().map(|item| &mut item.path))
+                {
+                    if let Ok(relative) = path.strip_prefix(from) {
+                        *path = if relative.as_os_str().is_empty() {
+                            to.clone()
+                        } else {
+                            to.join(relative)
+                        };
+                    }
+                }
+                self.listings.retain(|path, _| !path.starts_with(from));
+                self.state.expanded.retain(|path| !path.starts_with(from));
+                vec![from.parent(), to.parent()]
+            }
+            Event::Trashed(path) => {
+                self.state
+                    .folders
+                    .retain(|folder| !folder.path.starts_with(path));
+                self.state
+                    .recent
+                    .retain(|item| !item.path.starts_with(path));
+                self.listings
+                    .retain(|listing, _| !listing.starts_with(path));
+                self.state
+                    .expanded
+                    .retain(|folder| !folder.starts_with(path));
+                vec![path.parent()]
+            }
+            Event::Created(path) => vec![path.parent()],
+            Event::Refresh(path) => vec![Some(path.as_path())],
+        };
+        let reload: Vec<_> = self
+            .listings
+            .iter()
+            .filter(|(path, listing)| {
+                affected.iter().flatten().any(|parent| {
+                    same_path(path, parent)
+                        || listing
+                            .directory
+                            .as_ref()
+                            .is_some_and(|dir| same_path(&dir.path, parent))
+                })
             })
-        })
+            .map(|(path, _)| path.clone())
+            .collect();
+        for path in reload {
+            self.load(ui, path);
+        }
+        self.list_revision = self.list_revision.wrapping_add(1);
+        self.rows_changed = true;
+        ui.request_repaint();
     }
 
     fn recents(
@@ -797,7 +1015,7 @@ impl Library {
                             let response = entry_button(ui, &item.path, item.folder, current);
                             if response.clicked() {
                                 action = Some(if item.folder {
-                                    Action::Browse(item.path.clone(), true)
+                                    Action::AddFolder(item.path.clone())
                                 } else {
                                     Action::Open(item.path.clone())
                                 });
@@ -806,20 +1024,29 @@ impl Library {
                                 ui.tooltip(&response, display_path(&item.path));
                             }
                             let root = self
-                                .folder()
-                                .unwrap_or_else(|| item.path.parent().unwrap_or(&item.path));
-                            let relative = item.path.starts_with(root) && item.path != root;
-                            if let Some(command) = self
-                                .actions
-                                .menu(ui, &response, true, relative, &item.path, protected)
-                            {
+                                .state
+                                .folders
+                                .iter()
+                                .filter(|folder| item.path.starts_with(&folder.path))
+                                .max_by_key(|folder| folder.path.as_os_str().len())
+                                .map(|folder| folder.path.as_path());
+                            if let Some(command) = self.actions.menu(
+                                ui,
+                                &response,
+                                MenuTarget::entry(root, &item.path),
+                                &item.path,
+                                protected,
+                            ) {
                                 action = Some(Action::Manage(
                                     command,
                                     Item {
                                         path: item.path.clone(),
                                         folder: item.folder,
                                     },
-                                    root.to_owned(),
+                                    root.unwrap_or_else(|| {
+                                        item.path.parent().unwrap_or(&item.path)
+                                    })
+                                    .to_owned(),
                                 ));
                             }
                             let location = item.path.parent().unwrap_or(&item.path);
@@ -881,6 +1108,17 @@ fn crumb(ui: &mut Ui<'_>, path: &Path, max: f32) -> Response {
 }
 
 fn entry_button(ui: &mut Ui<'_>, path: &Path, folder: bool, current: bool) -> Response {
+    file_row(ui, path, folder, current, 0., None)
+}
+
+fn file_row(
+    ui: &mut Ui<'_>,
+    path: &Path,
+    folder: bool,
+    current: bool,
+    indent: f32,
+    expanded: Option<bool>,
+) -> Response {
     let name = path_name(path);
     let theme = ui.theme();
     let mut row = ui.stack().w_fill().h(26).rounded(5);
@@ -895,16 +1133,80 @@ fn entry_button(ui: &mut Ui<'_>, path: &Path, folder: bool, current: bool) -> Re
             .ghost()
             .aria_label(&*name)
             .response();
-        ui.row().w_fill().h(26).px(8).gap(7).children(|ui| {
-            file_icon(ui, path, folder);
-            let label = ui.text(&*name).w_fill().text_sm().truncate();
-            if current {
-                label.font_semibold();
-                ui.icon(IconName::Check).size(13).text_color(theme.accent);
-            }
-        });
+        ui.row()
+            .w_fill()
+            .h(26)
+            .pl(8.0 + indent)
+            .pr(8)
+            .gap(7)
+            .children(|ui| {
+                file_icon(ui, path, folder);
+                let label = ui.text(&*name).w_fill().text_sm().truncate();
+                if current {
+                    label.font_semibold();
+                } else {
+                    label.response();
+                }
+                if let Some(expanded) = expanded {
+                    chevron(ui, expanded);
+                } else if current {
+                    ui.icon(IconName::Check).size(13).text_color(theme.accent);
+                }
+            });
         button
     })
+}
+
+fn folder_header(ui: &mut Ui<'_>, folder: &Folder) -> Response {
+    let theme = ui.theme();
+    let name = path_name(&folder.path);
+    let response = ui
+        .stack()
+        .w_fill()
+        .h(26)
+        .rounded(5)
+        .bg(theme.secondary)
+        .children(|ui| {
+            let hit = ui
+                .button("")
+                .small()
+                .ghost()
+                .w_fill()
+                .aria_label(&*name)
+                .response();
+            ui.row().w_fill().h(26).px(8).gap(7).children(|ui| {
+                file_icon(ui, &folder.path, true);
+                ui.text(&*name)
+                    .w_fill()
+                    .text_sm()
+                    .font_semibold()
+                    .truncate();
+                chevron(ui, folder.expanded);
+            });
+            hit
+        });
+    if response.hovered() {
+        ui.tooltip(&response, display_path(&folder.path));
+    }
+    response
+}
+
+fn chevron(ui: &mut Ui<'_>, expanded: bool) {
+    let color = ui.theme().muted_foreground;
+    let icon = if expanded {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    ui.icon(icon).size(12).text_color(color);
+}
+
+fn indent(depth: usize) -> f32 {
+    depth.min(10) as f32 * 12.
+}
+
+fn manage(command: Command, path: PathBuf, folder: bool, root: &Path) -> Action {
+    Action::Manage(command, Item { path, folder }, root.to_owned())
 }
 
 fn path_name(path: &Path) -> std::borrow::Cow<'_, str> {
@@ -912,7 +1214,7 @@ fn path_name(path: &Path) -> std::borrow::Cow<'_, str> {
         .map_or_else(|| display_path(path), |name| name.to_string_lossy())
 }
 
-fn start_scan(ui: &Ui<'_>, path: PathBuf, remember: bool) -> Scan {
+fn start_scan(ui: &Ui<'_>, path: PathBuf) -> Scan {
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = cancel.clone();
     let (tx, result) = mpsc::channel();
@@ -931,11 +1233,7 @@ fn start_scan(ui: &Ui<'_>, path: PathBuf, remember: bool) -> Scan {
             wake.wake();
         }
     });
-    Scan {
-        cancel,
-        result,
-        remember,
-    }
+    Scan { cancel, result }
 }
 
 fn scan(path: &Path, cancel: &AtomicBool) -> io::Result<Directory> {
@@ -976,15 +1274,14 @@ fn scan(path: &Path, cancel: &AtomicBool) -> io::Result<Directory> {
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || cfg!(windows) && path_key(a) == path_key(b)
+}
+
+fn path_key(path: &Path) -> PathBuf {
     #[cfg(windows)]
-    {
-        let key = |path: &Path| display_path(path).replace('/', "\\").to_lowercase();
-        key(a) == key(b)
-    }
+    return PathBuf::from(display_path(path).replace('/', "\\").to_lowercase());
     #[cfg(not(windows))]
-    {
-        a == b
-    }
+    path.to_owned()
 }
 
 pub(crate) fn display_path(path: &Path) -> std::borrow::Cow<'_, str> {

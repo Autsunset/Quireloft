@@ -25,6 +25,22 @@ pub enum Command {
     Name,
     Rename,
     Trash,
+    RefreshFolder,
+    RemoveFolder,
+}
+
+#[derive(Clone, Copy)]
+pub enum MenuTarget {
+    Root,
+    Entry { relative: bool },
+}
+
+impl MenuTarget {
+    pub fn entry(relative_to: Option<&Path>, path: &Path) -> Self {
+        Self::Entry {
+            relative: relative_to.is_some_and(|root| path.starts_with(root) && path != root),
+        }
+    }
 }
 
 pub struct Item {
@@ -33,7 +49,7 @@ pub struct Item {
 }
 
 pub enum Event {
-    Refresh,
+    Refresh(PathBuf),
     Created(PathBuf),
     Renamed(PathBuf, PathBuf),
     Trashed(PathBuf),
@@ -64,18 +80,18 @@ impl Actions {
         &self,
         ui: &mut Ui<'_>,
         trigger: &Response,
-        item: bool,
-        relative: bool,
+        target: MenuTarget,
         path: &Path,
         protected: &impl Fn(&Path) -> bool,
     ) -> Option<Command> {
-        let protected_item = item && protected(path);
-        let paste = self
-            .clipboard
-            .as_ref()
-            .is_some_and(|clip| !clip.cut || !protected(&clip.path));
+        let item = matches!(target, MenuTarget::Entry { .. });
         let mut picked = None;
         ui.context_menu(trigger).children(|ui| {
+            let protected_item = item && protected(path);
+            let paste = self
+                .clipboard
+                .as_ref()
+                .is_some_and(|clip| !clip.cut || !protected(&clip.path));
             let mut group = |ui: &mut Ui<'_>, options: &[(Command, &str, bool)]| {
                 for &(command, label, enabled) in options {
                     if ui.menu_item(label).disabled(!enabled).clicked() {
@@ -116,7 +132,7 @@ impl Actions {
             ui.menu_separator();
             group(ui, &[(Command::Path, tr("复制路径"), true)]);
             if item {
-                if relative {
+                if matches!(target, MenuTarget::Entry { relative: true }) {
                     group(ui, &[(Command::Relative, tr("复制相对路径"), true)]);
                 }
                 group(ui, &[(Command::Name, tr("复制文件名"), true)]);
@@ -128,14 +144,27 @@ impl Actions {
                         (Command::Trash, tr("移到回收站…"), idle && !protected_item),
                     ],
                 );
+            } else {
+                ui.menu_separator();
+                group(
+                    ui,
+                    &[
+                        (Command::RefreshFolder, tr("刷新"), true),
+                        (Command::RemoveFolder, tr("从文件栏移除文件夹"), true),
+                    ],
+                );
             }
         });
-        if item && !protected_item && self.working.is_none() {
-            if ui.key_pressed_on(trigger, Key::F2) {
-                picked = Some(Command::Rename);
-            }
-            if ui.key_pressed_on(trigger, Key::Delete) {
-                picked = Some(Command::Trash);
+        if item && self.working.is_none() {
+            let keyboard = if ui.key_pressed_on(trigger, Key::F2) {
+                Some(Command::Rename)
+            } else if ui.key_pressed_on(trigger, Key::Delete) {
+                Some(Command::Trash)
+            } else {
+                None
+            };
+            if keyboard.is_some() && !protected(path) {
+                picked = keyboard;
             }
         }
         picked
@@ -186,7 +215,7 @@ impl Actions {
                             Ok(Event::Renamed(path, target))
                         } else {
                             copy_new(&path, &target)?;
-                            Ok(Event::Refresh)
+                            Ok(Event::Refresh(directory))
                         }
                     });
                 }
@@ -208,6 +237,7 @@ impl Actions {
             Command::NewWindow => crate::launch::open_window(&path),
             Command::DefaultApp => crate::launch::open_external(path.as_os_str()),
             Command::Reveal => reveal(&path),
+            Command::RefreshFolder | Command::RemoveFolder => unreachable!("sidebar commands"),
         };
         if let Err(error) = result {
             self.error = error.to_string();
@@ -288,7 +318,7 @@ impl Actions {
                     }
                     Named::Folder(folder) => {
                         fs::create_dir(folder.join(name))?;
-                        Ok(Event::Refresh)
+                        Ok(Event::Refresh(folder))
                     }
                     Named::Rename(old) => {
                         let new = old.with_file_name(name);

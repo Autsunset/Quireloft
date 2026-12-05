@@ -51,6 +51,20 @@ pub fn open_external(target: &OsStr) -> io::Result<()> {
     Ok(())
 }
 
+pub fn opens_in_browser(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ["html", "htm", "xhtml", "shtml"]
+            .iter()
+            .any(|name| ext.eq_ignore_ascii_case(name))
+    })
+}
+
+pub fn open_in_browser(path: &Path) -> io::Result<()> {
+    let url = url::Url::from_file_path(path)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Invalid local file path"))?;
+    webbrowser::open(url.as_str())
+}
+
 pub fn paths() -> io::Result<VecDeque<PathBuf>> {
     arguments()
         .map(|path| std::path::absolute(PathBuf::from(path)))

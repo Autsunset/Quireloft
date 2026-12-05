@@ -118,6 +118,7 @@ impl PagedText {
             code: (!csv).then(|| SourceCode::for_path(path)).flatten(),
             focus_editor: false,
         };
+        document.focus_code();
         if let Err(error) = document.load_page(path, 0) {
             if csv {
                 return Err(error);
@@ -406,17 +407,12 @@ impl PagedText {
         self.status_controls_with_pending(ui, path, version, saving, false);
     }
 
-    pub fn view_controls(&mut self, ui: &mut Ui<'_>) {
-        if let Some(code) = &mut self.code {
-            if code.controls(ui) {
-                self.focus_editor = !code.reading;
-                ui.request_repaint();
-            }
-        }
+    pub fn release_hidden_preview(&mut self) -> bool {
+        self.code.as_mut().is_some_and(SourceCode::release_hidden)
     }
 
-    pub fn release_hidden_preview(&mut self) -> bool {
-        self.code.as_mut().is_some_and(SourceCode::invalidate)
+    pub fn focus_code(&mut self) {
+        self.focus_editor |= self.code.is_some();
     }
 
     pub fn status_controls_with_pending(
@@ -543,24 +539,25 @@ impl PagedText {
             true,
         );
         ui.key((self.generation, self.index), |ui| {
-            if let Some(code) = self.code.as_mut().filter(|code| code.reading) {
+            let changed = if let Some(code) = &mut self.code {
                 let reveal = hit
                     .filter(|hit| hit.page == self.index)
-                    .map(|hit| hit.offset);
+                    .map(|hit| hit.offset..hit.offset + self.find.query().len());
                 code.show(
                     ui,
-                    &self.text,
+                    &mut self.text,
                     self.generation,
                     self.index,
                     self.pages[self.index].line,
                     zoom,
                     reveal,
-                );
-            } else if crate::text_document::edit(ui, &mut self.text, &mut self.focus_editor, zoom) {
+                    &mut self.focus_editor,
+                )
+            } else {
+                crate::text_document::edit(ui, &mut self.text, &mut self.focus_editor, zoom)
+            };
+            if changed {
                 self.find.invalidate();
-                if let Some(code) = &mut self.code {
-                    code.invalidate();
-                }
             }
         });
     }
@@ -578,9 +575,6 @@ impl PagedText {
         self.reload = None;
         Some(result.map(|mut document| {
             document.generation = self.generation.wrapping_add(1);
-            if let (Some(next), Some(previous)) = (&mut document.code, &self.code) {
-                next.reading = previous.reading;
-            }
             *self = *document;
         }))
     }

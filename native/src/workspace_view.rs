@@ -1,14 +1,34 @@
 use cpui::{Color, CursorIcon, Easing, Key, Place, Rect, Response, Ui};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::time::Duration;
 
 use crate::workspace::{Side, Workspace};
 
 pub const TAB_WIDTH: f32 = 174.;
 pub const TAB_GAP: f32 = 4.;
+pub const TAB_PADDING: f32 = 6.;
 const TAB_STEP: f32 = TAB_WIDTH + TAB_GAP;
 const SLIDE_TIME: f32 = 0.15;
 const TAB_FADE: f32 = 24.0;
+
+pub fn tab_span(count: usize) -> f32 {
+    (count as f32 * TAB_STEP - TAB_GAP).max(0.)
+}
+
+pub fn visible_tabs(count: usize, offset: f32, width: f32) -> Range<usize> {
+    // The extra slots cover a tab sliding into view and let the scrollbar move
+    // through a few slots before CPUI supplies the next layout.
+    let start = (offset / TAB_STEP) as usize;
+    let end = ((offset + width) / TAB_STEP).ceil() as usize;
+    start.saturating_sub(3).min(count)..end.saturating_add(3).min(count)
+}
+
+pub fn reveal_tab(slot: usize, offset: f32, width: f32) -> f32 {
+    let left = slot as f32 * TAB_STEP;
+    let right = left + TAB_WIDTH + 2. * TAB_PADDING;
+    offset.max(right - width).min(left)
+}
 
 pub fn tab_fade(ui: &mut Ui<'_>, color: Color, overflow: f32, right: bool) {
     let strength = (overflow / TAB_FADE).clamp(0.0, 1.0);
@@ -41,8 +61,9 @@ pub struct Docking {
     drag: Option<Drag>,
     slides: HashMap<usize, Slide>,
     next_scroll: Duration,
-    pub strip: Rect,
-    pub tabs: Vec<(usize, Rect)>,
+    strip: Rect,
+    first_tab: f32,
+    tab_count: usize,
     pub panes: Vec<(usize, Rect)>,
 }
 
@@ -123,6 +144,14 @@ impl Docking {
         }
     }
 
+    pub fn layout_tabs(&mut self, strip: Rect, offset: f32, count: usize, now: Duration) {
+        self.strip = strip;
+        self.first_tab = strip.x + TAB_PADDING - offset;
+        self.tab_count = count;
+        self.slides
+            .retain(|_, slide| now.saturating_sub(slide.start).as_secs_f32() < SLIDE_TIME);
+    }
+
     pub fn dragged_in_strip(&self, ui: &Ui<'_>) -> Option<usize> {
         let drag = self.drag.as_ref()?;
         let (x, y) = ui.pointer()?;
@@ -157,10 +186,7 @@ impl Docking {
 
     fn tab_left(&self, drag: &Drag, x: f32) -> f32 {
         let start = self.strip.x;
-        let end = self
-            .tabs
-            .last()
-            .map_or(self.strip.right(), |(_, rect)| rect.right());
+        let end = self.first_tab + tab_span(self.tab_count);
         (x - drag.grab_x).clamp(start, (end.min(self.strip.right()) - TAB_WIDTH).max(start))
     }
 
@@ -171,14 +197,14 @@ impl Docking {
         }
         let (x, _) = ui.pointer().unwrap();
         let offset = ui.scroll_offset(scroll);
-        let right = self.tabs.last().map_or(0., |(_, rect)| rect.right());
+        let right = self.first_tab + tab_span(self.tab_count) + TAB_PADDING;
         let edge = 28.;
         let delta = if x < self.strip.x + edge {
             -12. * (self.strip.x + edge - x) / edge
         } else {
             12. * ((x + edge - self.strip.right()) / edge).max(0.)
         };
-        if (delta < 0. && offset > 0.) || (delta > 0. && right + 8. > self.strip.right() + 0.5) {
+        if (delta < 0. && offset > 0.) || (delta > 0. && right > self.strip.right() + 0.5) {
             let step = Duration::from_millis(16);
             self.next_scroll = now + step;
             ui.set_scroll_offset(scroll, offset + delta);
@@ -198,32 +224,43 @@ impl Docking {
         };
         let reduce_motion = reduce_motion || ui.theme().motion <= 0.;
         if ui.input().cancel || ui.input().keys.contains(&Key::Escape) {
-            self.preview_order(&mut drag, None, ui.elapsed(), reduce_motion);
+            self.preview_order(
+                &workspace.tabs,
+                &mut drag,
+                None,
+                ui.elapsed(),
+                reduce_motion,
+            );
             ui.request_repaint();
             return None;
         }
         drag.moved = moving;
         let point = ui.pointer().filter(|_| moving);
         let before = drag.slot;
-        self.preview_order(&mut drag, point, ui.elapsed(), reduce_motion);
+        self.preview_order(
+            &workspace.tabs,
+            &mut drag,
+            point,
+            ui.elapsed(),
+            reduce_motion,
+        );
         if drag.slot != before {
             ui.request_repaint();
         }
         let destination = point.and_then(|(x, y)| self.pane_destination(workspace, &drag, x, y));
         if ui.input().released {
-            if let Some(slot) = drag.slot {
-                let before = self
+            if let (Some(slot), Some(origin)) = (drag.slot, drag.origin_slot) {
+                let before = workspace
                     .tabs
-                    .iter()
-                    .filter(|&&(index, _)| index != drag.tab)
-                    .nth(slot)
-                    .map(|&(index, _)| index);
+                    .get(slot + usize::from(slot >= origin))
+                    .copied();
                 if !reduce_motion {
                     let (x, _) = point.unwrap();
                     self.slides.insert(
                         drag.tab,
                         Slide {
-                            from: self.tab_left(&drag, x) - self.tabs[slot].1.x,
+                            from: self.tab_left(&drag, x)
+                                - (self.first_tab + slot as f32 * TAB_STEP),
                             start: ui.elapsed(),
                         },
                     );
@@ -257,6 +294,7 @@ impl Docking {
 
     fn preview_order(
         &mut self,
+        tabs: &[usize],
         drag: &mut Drag,
         pointer: Option<(f32, f32)>,
         now: Duration,
@@ -265,7 +303,10 @@ impl Docking {
         if drag.whole_pane || !drag.moved {
             return;
         }
-        let Some(origin) = self.tabs.iter().position(|&(index, _)| index == drag.tab) else {
+        let Some(origin) = drag
+            .origin_slot
+            .or_else(|| tabs.iter().position(|&index| index == drag.tab))
+        else {
             return;
         };
         drag.origin_slot = Some(origin);
@@ -274,20 +315,20 @@ impl Docking {
             .filter(|&(x, y)| self.strip.contains(x, y))
             .map(|(x, _)| {
                 let left = self.tab_left(drag, x);
-                let first = self.tabs[0].1.x;
-                ((left - first) / TAB_STEP)
+                ((left - self.first_tab) / TAB_STEP)
                     .round()
-                    .clamp(0., (self.tabs.len() - 1) as f32) as usize
+                    .clamp(0., (tabs.len() - 1) as f32) as usize
             });
         let new = target.unwrap_or(origin);
-        if old != new {
-            for (slot, &(index, _)) in self.tabs.iter().enumerate() {
+        if old != new && !reduce_motion {
+            for slot in old.min(new)..=old.max(new) {
+                let index = tabs[slot];
                 if index == drag.tab {
                     continue;
                 }
                 let movement =
                     (vacate(slot, origin, old) - vacate(slot, origin, new)) as f32 * TAB_STEP;
-                if movement != 0. && !reduce_motion {
+                if movement != 0. {
                     let carried = self
                         .slides
                         .get(&index)

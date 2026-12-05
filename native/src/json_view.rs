@@ -1,5 +1,5 @@
 use crate::locale::{localized, tr};
-use cpui::{Color, Ui};
+use cpui::Ui;
 use serde::{de::IgnoredAny, Deserialize};
 use std::ops::Range;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -10,15 +10,15 @@ type ParseResult = Result<Tree, Problem>;
 pub struct JsonView {
     pub visible: bool,
     split: f32,
-    parsed: Option<ParseResult>,
-    task: Option<Receiver<ParseResult>>,
+    revision: u64,
+    parsed: Option<(u64, ParseResult)>,
+    task: Option<(u64, Receiver<ParseResult>)>,
     selected: Option<usize>,
 }
 
 struct Tree {
     nodes: Vec<Node>,
     visible: Vec<usize>,
-    lines: Vec<usize>,
 }
 
 struct Node {
@@ -67,47 +67,63 @@ pub fn supported(path: &std::path::Path) -> bool {
 
 impl JsonView {
     pub fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.parsed = None;
-        self.task = None;
         self.selected = None;
     }
 
-    pub fn show(&mut self, ui: &mut Ui<'_>, source: &str) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        source: &mut String,
+        edit: impl FnOnce(&mut Ui<'_>, &mut String, Option<Range<usize>>) -> bool,
+    ) -> bool {
         if source.len() as u64 > crate::text_document::MAX_EDIT_BYTES {
             ui.text(tr("结构视图支持最多 2 MiB 的 JSON。")).muted();
-            return;
+            return edit(ui, source, None);
         }
-        if let Some(task) = &self.task {
+        if let Some((revision, task)) = &self.task {
+            let revision = *revision;
             match task.try_recv() {
                 Ok(result) => {
-                    self.parsed = Some(result);
+                    self.parsed = Some((revision, result));
                     self.task = None;
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
-                    self.parsed = Some(Err(Problem {
-                        message: tr("结构解析中断。").into(),
-                        line: 0,
-                        column: 0,
-                    }));
+                    self.parsed = Some((
+                        revision,
+                        Err(Problem {
+                            message: tr("结构解析中断。").into(),
+                            line: 0,
+                            column: 0,
+                        }),
+                    ));
                     self.task = None;
                 }
             }
+        }
+        if self
+            .parsed
+            .as_ref()
+            .is_some_and(|(revision, _)| *revision != self.revision)
+        {
+            self.parsed = None;
         }
         if self.parsed.is_none() && self.task.is_none() {
             let text = source.to_owned();
             let (send, receive) = mpsc::channel();
             let wake = ui.waker();
-            self.task = Some(receive);
+            self.task = Some((self.revision, receive));
             std::thread::spawn(move || {
                 if send.send(parse(&text)).is_ok() {
                     wake.wake();
                 }
             });
         }
-        let Some(parsed) = self.parsed.as_mut() else {
+        let Some((_, parsed)) = self.parsed.as_mut() else {
             ui.text(tr("正在解析 JSON…")).muted();
-            return;
+            return edit(ui, source, None);
         };
         let tree = match parsed {
             Ok(tree) => tree,
@@ -130,7 +146,7 @@ impl JsonView {
                         ui.text(&line[start..end]).mono().truncate();
                     }
                 });
-                return;
+                return edit(ui, source, None);
             }
         };
         if self.split <= 0.0 {
@@ -194,48 +210,10 @@ impl JsonView {
                     });
             });
         });
-        split.second(|ui| {
-            ui.column().fill().p(12).gap(6).children(|ui| {
-                let range = selected.map(|id| tree.nodes[id].value.clone());
-                let location = range
-                    .as_ref()
-                    .map(|range| tree.line_column(source, range.start));
-                if let Some((line, column)) = location {
-                    ui.text(localized!(
-                        "源码 · 第 {} 行，第 {} 列",
-                        "Source · Line {}, column {}",
-                        "源碼 · 第 {} 行，第 {} 列",
-                        line + 1,
-                        column + 1
-                    ))
-                    .muted();
-                } else {
-                    ui.text(tr("源码 · 选中节点以定位")).muted();
-                }
-                let accent = ui.theme().accent;
-                let list = ui
-                    .list(tree.lines.len())
-                    .row_height(24)
-                    .fill()
-                    .show(|ui, row| {
-                        let start = tree.lines[row];
-                        let end = tree.lines.get(row + 1).map_or(source.len(), |end| end - 1);
-                        let line = &source[start..end];
-                        ui.row().w_fill().gap(6).children(|ui| {
-                            ui.text(format!("{:>5}", row + 1)).mono().muted();
-                            let hit = range.as_ref().and_then(|range| {
-                                let from = range.start.max(start);
-                                let to = range.end.min(end);
-                                (from < to).then(|| from - start..to - start)
-                            });
-                            source_line(ui, line, hit, accent);
-                        });
-                    });
-                if let Some((line, _)) = location.filter(|_| reveal) {
-                    ui.scroll_to_row(&list, line);
-                }
-            });
-        });
+        let range = selected
+            .filter(|_| reveal)
+            .map(|id| tree.nodes[id].value.clone());
+        let changed = split.second(|ui| edit(ui, source, range));
         self.selected = selected;
         if let Some(id) = toggle {
             tree.nodes[id].expanded = !tree.nodes[id].expanded;
@@ -244,32 +222,12 @@ impl JsonView {
         if reveal || toggle.is_some() {
             ui.request_repaint();
         }
+        changed
     }
 }
 
 fn excerpt(text: &str) -> &str {
     &text[..text.floor_char_boundary(96)]
-}
-
-fn source_line(ui: &mut Ui<'_>, text: &str, highlighted: Option<Range<usize>>, accent: Color) {
-    let around = highlighted
-        .as_ref()
-        .map_or(0, |range| range.start.saturating_sub(32));
-    let start = text.floor_char_boundary(around);
-    let end = text.floor_char_boundary((start + 512).min(text.len()));
-    ui.rich_text::<()>(|line| {
-        if let Some(hit) = highlighted {
-            let from = hit.start.clamp(start, end);
-            let to = hit.end.clamp(from, end);
-            line.text(&text[start..from]).mono();
-            line.text(&text[from..to]).mono().bg(accent.alpha(0.25));
-            line.text(&text[to..end]).mono();
-        } else {
-            line.text(&text[start..end]).mono();
-        }
-    })
-    .w_fill()
-    .truncate();
 }
 
 impl Tree {
@@ -280,14 +238,6 @@ impl Tree {
             self.visible.push(index);
             index = if node.expanded { index + 1 } else { node.next };
         }
-    }
-
-    fn line_column(&self, text: &str, at: usize) -> (usize, usize) {
-        let line = self
-            .lines
-            .partition_point(|&start| start <= at)
-            .saturating_sub(1);
-        (line, text[self.lines[line]..at].chars().count())
     }
 }
 
@@ -316,12 +266,9 @@ fn parse(text: &str) -> ParseResult {
         line: 0,
         column: 0,
     })?;
-    let mut lines = vec![0];
-    lines.extend(text.match_indices('\n').map(|(i, _)| i + 1));
     let mut tree = Tree {
         nodes: scanner.nodes,
         visible: Vec::new(),
-        lines,
     };
     tree.refresh();
     Ok(tree)
@@ -429,7 +376,6 @@ mod tests {
         assert_eq!(tree.visible, [0, 1, 2, 3, 4]);
         assert_eq!(&input[tree.nodes[2].value.clone()], "9007199254740993123");
         assert_eq!(&input[tree.nodes[3].value.clone()], r#""quoted\" text""#);
-        assert_eq!(tree.line_column(input, tree.nodes[2].value.start), (1, 8));
     }
 
     #[test]

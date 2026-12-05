@@ -4,6 +4,7 @@ use crate::locale::{localized, tr};
 mod app_icon;
 mod cad_document;
 mod cell_editor;
+mod code_editor;
 mod csv_document;
 mod document_controls;
 mod document_zoom;
@@ -474,13 +475,7 @@ impl OpenDocument {
                 })
             }
             (Document::Office(office), Changes::FormattedWord(edits)) => office.restore(edits),
-            (Document::Text(text), Changes::Text(value)) => {
-                if !text.editable() {
-                    return Err(tr("原件无法按当前编码读取。").into());
-                }
-                text.text.clone_from(value);
-                Ok(())
-            }
+            (Document::Text(text), Changes::Text(value)) => text.restore_text(value),
             (Document::Text(text), Changes::FormattedText(draft)) => text.restore(draft),
             (Document::PagedText(text), Changes::PagedText(edits)) => {
                 text.restore(&self.path, edits)
@@ -603,6 +598,8 @@ struct Quireloft {
     docking: Docking,
     picker: picker::Picker,
     reveal_tab: bool,
+    tab_scroll: Option<cpui::Response>,
+    tab_viewport: Rect,
     settings_page: SettingsPage,
     preferences: Preferences,
     settings_query: String,
@@ -620,6 +617,7 @@ struct Quireloft {
     checkpoints: Checkpoints,
     launch_inbox: Option<launch::Inbox>,
     library: Library,
+    opening_browser: Option<Receiver<std::io::Result<()>>>,
     printing: Option<Receiver<Result<Option<&'static str>, String>>>,
     preparing_print: Option<Receiver<Result<print::Source, String>>>,
     print_settings: Option<print_settings::PrintSettings>,
@@ -753,7 +751,7 @@ impl Quireloft {
                     self.recovery = session.recovery;
                     self.recovery
                         .extend(session.tabs.into_iter().filter(Entry::has_draft));
-                    library.forget_folder();
+                    library.forget_folders();
                 }
                 self.library.restore(library);
                 self.restore_errors = notices;
@@ -1059,6 +1057,13 @@ impl Quireloft {
     }
 
     fn select_tab(&mut self, index: usize) {
+        if self.panes.active != Some(index) {
+            match &mut self.documents[index].content {
+                Document::Text(text) => text.focus_code(),
+                Document::PagedText(text) => text.focus_code(),
+                _ => {}
+            }
+        }
         self.panes.select(index);
         self.reveal_tab = true;
         self.status.clear();
@@ -1075,9 +1080,9 @@ impl Quireloft {
             .and_then(|index| self.documents.get(index))
             .is_some_and(|doc| doc.saving.is_none() && doc.can_save());
         let recovery = !self.recovery.is_empty();
-        let actions_width = if recovery { 220.0 } else { 190.0 };
+        let actions_width = if recovery { 138.0 } else { 109.0 };
         let inset = if ui.window_maximized() { 0. } else { 6. };
-        let (new_note, open, folder, save, save_as, close) = ui
+        let (new_note, save, save_as, close) = ui
             .row()
             .w_fill()
             .h(42)
@@ -1086,7 +1091,7 @@ impl Quireloft {
             .bg(theme.muted)
             .drag_window()
             .children(|ui| {
-                let (new_note, open, folder, save, save_as) = ui
+                let (save, save_as) = ui
                     .row()
                     .w(sidebar_width.max(actions_width))
                     .h_fill()
@@ -1105,23 +1110,6 @@ impl Quireloft {
                             ui.request_repaint();
                         }
                         ui.row().w(1).h(16).bg(theme.border).children(|_| {});
-                        let new_note = icon_action(
-                            ui,
-                            IconName::FilePlus,
-                            tr("新建文档 (Ctrl+N)"),
-                            !restoring,
-                        )
-                        .clicked();
-                        let open =
-                            icon_action(ui, IconName::FileOpen, tr("打开文件 (Ctrl+O)"), true)
-                                .clicked();
-                        let folder = icon_action(
-                            ui,
-                            IconName::FolderOpen,
-                            tr("打开文件夹 (Ctrl+Shift+O)"),
-                            !self.workspace_pending(),
-                        )
-                        .clicked();
                         let save = icon_action(ui, IconName::Save, tr("保存 (Ctrl+S)"), can_save)
                             .clicked();
                         let save_as = icon_action(
@@ -1136,10 +1124,13 @@ impl Quireloft {
                         {
                             ui.open_dialog("recovery");
                         }
-                        (new_note, open, folder, save, save_as)
+                        (save, save_as)
                     });
                 self.tab_strip(ui);
-                ui.row().w(13).h_fill().drag_window().children(|_| {});
+                let new_note =
+                    icon_action(ui, IconName::Plus, tr("新建文档 (Ctrl+N)"), !restoring).clicked();
+                self.tab_switcher(ui);
+                ui.row().w(7).h_fill().drag_window().children(|_| {});
                 if icon_action(ui, IconName::Minus, tr("最小化窗口"), true).clicked() {
                     ui.minimize_window();
                 }
@@ -1153,7 +1144,7 @@ impl Quireloft {
                     ui.set_window_maximized(!maximized);
                 }
                 let close = icon_action(ui, IconName::Close, tr("关闭窗口"), true).clicked();
-                (new_note, open, folder, save, save_as, close)
+                (new_note, save, save_as, close)
             });
 
         if close {
@@ -1177,7 +1168,7 @@ impl Quireloft {
             if !restoring && (new_note || ui.shortcut_pressed(Shortcut::command('n'))) {
                 self.new_note(ui);
             }
-            self.open_shortcuts(ui, open, folder);
+            self.open_shortcuts(ui);
             return;
         };
         if !restoring && (new_note || ui.shortcut_pressed(Shortcut::command('n'))) {
@@ -1186,7 +1177,7 @@ impl Quireloft {
         }
         let save_as = save_as || ui.shortcut_pressed(Shortcut::command('s').shift());
         let save = !save_as && (save || ui.shortcut_pressed(Shortcut::command('s')));
-        self.open_shortcuts(ui, open, folder);
+        self.open_shortcuts(ui);
         if let Some(doc) = self
             .documents
             .get(active_index)
@@ -1251,12 +1242,10 @@ impl Quireloft {
         }
     }
 
-    fn open_shortcuts(&mut self, ui: &mut Ui<'_>, open: bool, folder: bool) {
-        if !self.workspace_pending()
-            && (folder || ui.shortcut_pressed(Shortcut::command('o').shift()))
-        {
+    fn open_shortcuts(&mut self, ui: &mut Ui<'_>) {
+        if !self.workspace_pending() && ui.shortcut_pressed(Shortcut::command('o').shift()) {
             self.picker.folder(ui, self.library.folder());
-        } else if open || ui.shortcut_pressed(Shortcut::command('o')) {
+        } else if ui.shortcut_pressed(Shortcut::command('o')) {
             self.picker.files(ui);
         }
     }
@@ -1274,94 +1263,219 @@ impl Quireloft {
     }
 
     fn tab_strip(&mut self, ui: &mut Ui<'_>) {
-        self.docking.tabs.clear();
-        if self.documents.is_empty() {
-            self.docking.strip = Rect::default();
+        use workspace_view::{tab_span, TAB_GAP, TAB_PADDING, TAB_WIDTH};
+
+        let count = self.panes.tabs.len();
+        if count == 0 {
+            self.tab_scroll = None;
+            self.tab_viewport = Rect::default();
+            self.docking
+                .layout_tabs(Rect::default(), 0., 0, ui.elapsed());
             ui.row().w_fill().h_fill().drag_window().children(|_| {});
             return;
         }
         let theme = ui.theme();
         let visible = self.panes.visible();
         let reveal = std::mem::take(&mut self.reveal_tab);
+        let moving = self.docking.moving(ui);
+        let dragged = self.docking.dragged_in_strip(ui);
         let mut select = None;
         let mut close = None;
-        let (_, strip) = ui
+        let ((remaining, target), strip) = ui
             .stack()
             .w_fill()
             .h(38)
             .overflow_hidden()
             .children_with_response(|ui| {
+                let old_offset = self
+                    .tab_scroll
+                    .as_ref()
+                    .map_or(0., |scroll| ui.scroll_offset(scroll));
+                let width = ui.available_width();
+                let max_offset = (tab_span(count) + 2. * TAB_PADDING - width).max(0.);
+                let offset = old_offset.min(max_offset);
+                let target = if reveal && !moving {
+                    self.panes
+                        .tabs
+                        .iter()
+                        .position(|&tab| Some(tab) == self.panes.active)
+                        .map_or(offset, |slot| {
+                            workspace_view::reveal_tab(slot, offset, width)
+                        })
+                        .clamp(0., max_offset)
+                } else {
+                    offset
+                };
+                let range = workspace_view::visible_tabs(count, target, width);
                 let (_, scroll) = ui
                     .scroll()
                     .flex_row()
                     .w_fill()
                     .h(38)
-                    .px(6)
-                    .gap(workspace_view::TAB_GAP)
+                    .px(TAB_PADDING)
+                    .gap(TAB_GAP)
                     .bg(theme.muted)
                     .children_with_response(|ui| {
-                        for (slot_index, &index) in self.panes.tabs.iter().enumerate() {
+                        if range.start != 0 {
+                            ui.row().w(tab_span(range.start)).h(30).children(|_| {});
+                        }
+                        for slot in range.clone() {
+                            let index = self.panes.tabs[slot];
                             let doc = &self.documents[index];
-                            let active = self.panes.active == Some(index);
-                            let on_pane = visible.contains(&index);
-                            let dragged = self.docking.dragged_in_strip(ui) == Some(index);
-                            let shift = self.docking.tab_destination_offset(slot_index);
-                            let offset = self.docking.tab_offset(ui, index) + shift;
-                            let (_, slot) = ui
-                                .row()
-                                .w(workspace_view::TAB_WIDTH)
+                            let offset = self.docking.tab_offset(ui, index)
+                                + self.docking.tab_destination_offset(slot);
+                            ui.key((&doc.path, index), |ui| {
+                                let (_, slot) =
+                                    ui.row().w(TAB_WIDTH).h(30).children_with_response(|ui| {
+                                        ui.row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .offset(offset, 0.)
+                                            .opacity(if dragged == Some(index) { 0.22 } else { 1. })
+                                            .children(|ui| {
+                                                let (tab, dismiss) = tab_card(
+                                                    ui,
+                                                    doc,
+                                                    self.panes.active == Some(index),
+                                                    visible.contains(&index),
+                                                    false,
+                                                );
+                                                self.docking.begin(ui, &tab, index, false);
+                                                if tab.hovered() && !ui.input().down {
+                                                    ui.tooltip(
+                                                        &tab,
+                                                        library::display_path(&doc.path),
+                                                    );
+                                                }
+                                                if tab.clicked() && !self.docking.moving(ui) {
+                                                    select = Some(index);
+                                                }
+                                                if tab.middle_clicked()
+                                                    || dismiss.middle_clicked()
+                                                    || dismiss.clicked()
+                                                {
+                                                    close = Some(index);
+                                                }
+                                            });
+                                    });
+                                if slot.middle_clicked() {
+                                    close = Some(index);
+                                }
+                            });
+                        }
+                        if range.end < count {
+                            ui.row()
+                                .w(tab_span(count - range.end))
                                 .h(30)
-                                .children_with_response(|ui| {
-                                    ui.row()
-                                        .w_fill()
-                                        .h_fill()
-                                        .offset(offset, 0.)
-                                        .opacity(if dragged { 0.22 } else { 1. })
-                                        .children(|ui| {
-                                            let (tab, dismiss) =
-                                                tab_card(ui, doc, active, on_pane, false);
-                                            self.docking.begin(ui, &tab, index, false);
-                                            if tab.hovered() && !ui.input().down {
-                                                ui.tooltip(&tab, doc.path.display());
-                                            }
-                                            if tab.clicked() && !self.docking.moving(ui) {
-                                                select = Some(index);
-                                            }
-                                            if tab.middle_clicked()
-                                                || dismiss.middle_clicked()
-                                                || dismiss.clicked()
-                                            {
-                                                close = Some(index);
-                                            }
-                                        });
-                                });
-                            if reveal && active && !self.docking.moving(ui) {
-                                ui.scroll_into_view(&slot);
-                            }
-                            self.docking.tabs.push((index, slot.rect()));
-                            if slot.middle_clicked() {
-                                close = Some(index);
-                            }
+                                .children(|_| {});
                         }
                     });
-                self.docking.strip = scroll.rect();
-                self.docking.scroll_tabs(ui, &scroll);
-                let scrolled = ui.scroll_offset(&scroll);
-                let remaining = self
-                    .docking
-                    .tabs
-                    .last()
-                    .map_or(0.0, |(_, last)| last.right() + 6.0 - scroll.rect().right());
-                workspace_view::tab_fade(ui, theme.muted, scrolled, false);
+                self.tab_scroll = Some(scroll);
+                if (target - old_offset).abs() > 0.5 {
+                    ui.set_scroll_offset(&scroll, target);
+                    ui.request_repaint();
+                }
+                workspace_view::tab_fade(ui, theme.muted, target, false);
+                let remaining = max_offset - target;
                 workspace_view::tab_fade(ui, theme.muted, remaining, true);
+                (remaining, target)
             });
-        self.docking.strip = strip.rect();
+        let viewport = strip.rect();
+        if (viewport.w - self.tab_viewport.w).abs() > 0.5 {
+            self.reveal_tab |= reveal;
+            ui.request_repaint();
+        }
+        self.tab_viewport = viewport;
+        self.docking
+            .layout_tabs(viewport, target, count, ui.elapsed());
+        if let Some(scroll) = self.tab_scroll.filter(|_| target > 0. || remaining > 0.) {
+            self.docking.scroll_tabs(ui, &scroll);
+        }
         if let Some(index) = select {
             self.select_tab(index);
             ui.request_repaint();
         }
         if let Some(index) = close {
             self.request_tab_close(index, ui);
+        }
+    }
+
+    fn tab_switcher(&mut self, ui: &mut Ui<'_>) {
+        let trigger = theme::icon_action(
+            ui,
+            IconName::ChevronDown,
+            tr("所有标签页"),
+            !self.panes.tabs.is_empty(),
+        );
+        let height = (ui.window_size().1 - 96.).clamp(58., 406.);
+        let width = (ui.window_size().0 - 24.).clamp(120., 327.);
+        let selection = ui
+            .popover(&trigger)
+            .align(cpui::Align::End)
+            .w(width)
+            .children(|ui| {
+                let theme = ui.theme();
+                let tabs = &self.panes.tabs;
+                let mut selection = None;
+                let list = ui
+                    .list(tabs.len())
+                    .row_height(29)
+                    .h((tabs.len() as f32 * 29.).min(height))
+                    .show(|ui, slot| {
+                        let index = tabs[slot];
+                        let doc = &self.documents[index];
+                        let name = doc.filename().to_string_lossy();
+                        let active = self.panes.active == Some(index);
+                        let response = ui.key((&doc.path, index), |ui| {
+                            ui.stack().w_fill().h(26).children(|ui| {
+                                let hit = ui
+                                    .button("")
+                                    .small()
+                                    .ghost()
+                                    .w_fill()
+                                    .aria_label(&*name)
+                                    .response();
+                                ui.row().w_fill().h(26).px(6).gap(7).children(|ui| {
+                                    ui.row().w(14).center().children(|ui| {
+                                        if active {
+                                            ui.icon(IconName::Check)
+                                                .size(13)
+                                                .text_color(theme.accent);
+                                        }
+                                    });
+                                    theme::file_icon(ui, &doc.path, false);
+                                    let label = ui.text(&*name).text_sm().truncate().w_fill();
+                                    if active {
+                                        label.font_semibold();
+                                    }
+                                });
+                                hit
+                            })
+                        });
+                        if response.hovered() {
+                            ui.tooltip(&response, library::display_path(&doc.path));
+                        }
+                        if response.clicked() {
+                            selection = Some(index);
+                        }
+                    });
+                if trigger.clicked() {
+                    if let Some(slot) = tabs
+                        .iter()
+                        .position(|&index| Some(index) == self.panes.active)
+                    {
+                        ui.scroll_to_row(&list, slot);
+                    }
+                }
+                if selection.is_some() {
+                    ui.close_popover();
+                }
+                selection
+            })
+            .flatten();
+        if let Some(index) = selection {
+            self.select_tab(index);
+            ui.request_repaint();
         }
     }
 
@@ -1415,6 +1529,9 @@ impl Quireloft {
     }
 
     fn receive_save_as(&mut self, ui: &mut Ui<'_>) {
+        if ui.input().file_dialog.is_none() {
+            return;
+        }
         let selection = self.documents.iter().enumerate().find_map(|(index, doc)| {
             match ui.file_dialog_result(("save-as", &doc.path)) {
                 Some([path]) => Some((index, path.to_path_buf())),
@@ -1641,8 +1758,9 @@ impl Quireloft {
             Document::Workbook(book) => Some(book.loaded()),
             _ => None,
         };
+        let browser = !doc.untitled && launch::opens_in_browser(&doc.path);
         let candidate = self.panes.split_candidate(active);
-        let (copy, print, merge, export, split) = ui
+        let (copy, print, merge, export, split, open_browser) = ui
             .row()
             .w_fill()
             .h(40)
@@ -1733,12 +1851,19 @@ impl Quireloft {
                 }
                 ui.key(("view-mode", active), |ui| match &mut doc.content {
                     Document::Text(text) => text.view_controls(ui),
-                    Document::PagedText(text) => text.view_controls(ui),
                     Document::Csv(csv) => csv.view_controls(ui),
                     Document::Office(office) => office.view_controls(ui),
                     _ => {}
                 });
-                (copy, print, merge, export, split)
+                let open_browser = browser
+                    && theme::icon_action(
+                        ui,
+                        IconName::Globe,
+                        tr("在浏览器中打开已保存的文件"),
+                        self.opening_browser.is_none() && doc.saving.is_none(),
+                    )
+                    .clicked();
+                (copy, print, merge, export, split, open_browser)
             });
         ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
 
@@ -1764,6 +1889,17 @@ impl Quireloft {
         }
         if print {
             self.trigger_print(ui, active);
+        }
+        if open_browser {
+            let path = self.documents[active].path.clone();
+            let (send, receive) = mpsc::channel();
+            let wake = ui.waker();
+            self.opening_browser = Some(receive);
+            self.status.clear();
+            std::thread::spawn(move || {
+                let _ = send.send(launch::open_in_browser(&path));
+                wake.wake();
+            });
         }
         if copy {
             if let Document::Workbook(book) = &mut self.documents[active].content {
@@ -2451,6 +2587,25 @@ impl App for Quireloft {
             }
         }
         self.receive_document(ui);
+        if let Some(opening) = &self.opening_browser {
+            let result = match opening.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err(std::io::ErrorKind::Interrupted.into()))
+                }
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.opening_browser = None;
+                if let Err(error) = result {
+                    self.status = localized!(
+                        "无法打开浏览器 · {error}",
+                        "Could not open the browser · {error}",
+                        "無法打開瀏覽器 · {error}"
+                    );
+                }
+            }
+        }
         for doc in &mut self.documents {
             if let Some(result) = doc.poll_save() {
                 self.checkpoints.expedite();
@@ -2779,7 +2934,7 @@ mod tests {
         let Document::Text(text) = &mut doc.content else {
             panic!("expected a text document");
         };
-        text.text.push_str("# 尚未保存\n");
+        text.restore_text("# 尚未保存\n").unwrap();
         let json = serde_json::to_vec(&doc.snapshot()).unwrap();
         let entry: Entry = serde_json::from_slice(&json).unwrap();
         assert!(entry.has_draft() && entry.draft.is_none());
@@ -2792,7 +2947,7 @@ mod tests {
         let Document::Text(text) = doc.content else {
             panic!("expected a text document");
         };
-        assert_eq!(text.text, "# 尚未保存\n");
+        assert_eq!(text.draft().text, "# 尚未保存\n");
         assert_eq!(
             save_as_path(&name, &dir.path().join("saved"), true, None)
                 .unwrap()
