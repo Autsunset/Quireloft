@@ -968,7 +968,7 @@ impl Quireloft {
                     if let Some(icon) = &self.brand_icon {
                         ui.image(icon).size(20, 20);
                     }
-                    ui.text("页间").font_bold().text_color(theme::INK);
+                    ui.text("页间").font_semibold().text_color(theme::INK);
                     ui.text("Quireloft").text_sm().muted();
                 });
                 ui.row().w(1).h(18).bg(theme::LINE).children(|_| {});
@@ -1342,7 +1342,7 @@ impl Quireloft {
                     .w(68)
                     .h(68)
                     .center()
-                    .rounded(18)
+                    .rounded(12)
                     .bg(theme::SURFACE)
                     .border(1, theme::LINE)
                     .shadow(8, 2, Color::hex(0x191816).alpha(0.06))
@@ -1887,11 +1887,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let restart = Arc::clone(&app.restart);
     let restart_for_icon = Arc::clone(&app.restart_for_icon);
     cpui::run(
-        Options::new(WINDOW_TITLE)
-            .size(1100, 760)
-            .min_size(600, 440)
-            .themes(theme::light(), theme::dark())
-            .icon(app.app_icon.startup_bitmap()),
+        theme::apply_fonts(
+            Options::new(WINDOW_TITLE)
+                .size(1100, 760)
+                .min_size(600, 440)
+                .themes(theme::light(), theme::dark())
+                .icon(app.app_icon.startup_bitmap()),
+        ),
         app,
     )?;
     if restart_for_icon.load(Ordering::Relaxed) {
