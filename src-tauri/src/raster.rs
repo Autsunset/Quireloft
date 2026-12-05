@@ -39,7 +39,7 @@ pub async fn raster_plane(
             .0
             .lock()
             .map_err(|e| e.to_string())?
-            .plane(series, c, z, t)
+            .preview_plane(series, c, z, t)
             .map(Response::new)
     })
     .await

@@ -265,7 +265,11 @@ pub async fn output_copy(
 }
 
 #[tauri::command]
-pub async fn finish_output(webview: Webview, rid: ResourceId) -> Result<String, String> {
+pub async fn finish_output(
+    webview: Webview,
+    rid: ResourceId,
+    new_only: Option<bool>,
+) -> Result<String, String> {
     let output = webview
         .resources_table()
         .get::<Output>(rid)
@@ -278,7 +282,36 @@ pub async fn finish_output(webview: Webview, rid: ResourceId) -> Result<String, 
             .map_err(|e| format!("临时文件同步失败：{e}"))?;
         check_destination(&output.path, output.expected.as_deref())?;
         let meta = temp.as_file().metadata().map_err(|e| e.to_string())?;
-        persist_output(temp, &output.path).map_err(|e| format!("替换目标文件失败：{e}"))?;
+        if new_only == Some(true) {
+            let mut temp = temp;
+            let stem = output
+                .path
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let ext = output
+                .path
+                .extension()
+                .unwrap_or_default()
+                .to_string_lossy();
+            for index in 1u64.. {
+                let path = if index == 1 {
+                    output.path.clone()
+                } else {
+                    output
+                        .path
+                        .with_file_name(format!("{stem} ({index}).{ext}"))
+                };
+                check_scope(&webview, &path)?;
+                match temp.persist_noclobber(&path) {
+                    Ok(_) => break,
+                    Err(e) if e.error.kind() == io::ErrorKind::AlreadyExists => temp = e.file,
+                    Err(e) => return Err(e.error.to_string()),
+                }
+            }
+        } else {
+            persist_output(temp, &output.path).map_err(|e| format!("替换目标文件失败：{e}"))?;
+        }
         Ok(stamp(&meta))
     })
     .await

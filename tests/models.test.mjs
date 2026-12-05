@@ -2,14 +2,16 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { Text } from '@codemirror/state'
-import { parseCsv, cellChange } from '../lib/csv.js'
+import { parseCsv, prepareCsv, csvBoundaries, csvDelimiter } from '../lib/csv.js'
 import { decodeText, encodeDoc, encodeString, textFormat } from '../lib/text.js'
 import { PageIndex } from '../lib/page-index.js'
+import { TextSearch } from '../lib/engine/quireloft_text.js'
 import init, { OfficeFile, encode_legacy } from '../lib/engine/quireloft_office.js'
 import { unzipSync, zipSync, strFromU8, strToU8 } from 'fflate'
 
 const sample = name => readFile(new URL(`../验收样本/${name}`, import.meta.url))
 const engine = init({ module_or_path: await readFile(new URL('../lib/engine/quireloft_office_bg.wasm', import.meta.url)) })
+await prepareCsv({ module_or_path: await readFile(new URL('../lib/engine/quireloft_text_bg.wasm', import.meta.url)) })
 
 test('长行分块不切开 UTF-16 代理对、GB18030 四字节字符和 CRLF', async () => {
   await engine
@@ -84,17 +86,40 @@ test('CSV 改一个字段，保留 BOM、CRLF、其他字段的原始引号及�
   const original = await sample('带引号的表格.csv')
   const text = decodeText(original), format = textFormat(original, text)
   const doc = Text.of(text.split('\r\n')), data = parseCsv(doc.toString())
-  assert.equal(data.rows[1][0].value, '00123')
-  assert.equal(data.rows[1][1].value, '茶,花')
-  assert.equal(data.rows[1][2].value, '含有"引号"')
-  assert.equal(data.rows[2][2].value, '第一行\n第二行')
-  assert.equal(data.rows[2][3].value, '')
-  const { from, to, insert } = cellChange(data.rows[1], 2, '换为 "花"\n次行')
+  assert.equal(data.value(1, 0), '00123')
+  assert.equal(data.value(1, 1), '茶,花')
+  assert.equal(data.value(1, 2), '含有"引号"')
+  assert.equal(data.value(2, 2), '第一行\n第二行')
+  assert.equal(data.value(2, 3), '')
+  const { from, to, insert } = data.change(1, 2, '换为 "花"\n次行')
   const bytes = encodeDoc(doc.replace(from, to, Text.of(insert.split('\n'))), format)
   assert.deepEqual(Buffer.from(bytes), Buffer.from(original.toString().replace('"含有""引号"""', '"换为 ""花""\r\n次行"')))
   assert.throws(() => parseCsv('"错误'), /闭合/)
   assert.throws(() => decodeText(Uint8Array.of(0xc0, 0xaf)), /UTF-8/)
   assert.throws(() => decodeText(Uint8Array.of(0)), /空字符/)
+})
+
+test('Rust CSV 表格保留 UTF-16 编辑位置、稀疏行和转义后搜索位置', () => {
+  assert.equal(csvDelimiter('"含,逗号";B'), ';')
+  assert.deepEqual(csvBoundaries('续行"\n"跨页\n', true), { records: 1, quoted: true, endsRecord: false })
+  const source = '🙂;"第一\n🙂""！";\r\n短\r\n'
+  const data = parseCsv(source, ';')
+  assert.equal(data.rowCount, 2)
+  assert.equal(data.columns, 3)
+  assert.equal(data.rowSize(1), 1)
+  assert.equal(data.value(0, 1), '第一\n🙂"！')
+  assert.equal(data.value(0, 2), '')
+  assert.deepEqual(data.change(0, 1, '正常'), { from: 3, to: source.indexOf(';\r\n'), insert: '"正常"' })
+  assert.deepEqual(data.change(1, 2, ';🙂'), { from: source.length - 2, to: source.length - 2, insert: ';;";🙂"' })
+  assert.equal(data.change(1, 2, ''), null)
+  assert.deepEqual(data.find('🙂"').map(hit => [hit.row, hit.col, [...hit.offsets]]), [[0, 1, [3]]])
+  assert.deepEqual(data.find('！').map(hit => [hit.row, hit.col, [...hit.offsets]]), [[0, 1, [6]]])
+
+  const raw = parseCsv('a\ud800\tb', '\t')
+  assert.equal(raw.value(0, 0), 'a\ud800')
+  assert.deepEqual(raw.change(0, 1, 'b\ud800\t'), { from: 3, to: 4, insert: '"b\ud800\t"' })
+  assert.deepEqual(raw.find('\ud800').map(hit => hit.offsets), [[1]])
+  assert.throws(() => parseCsv('a,b\n"a"x,;'), /第 2 行第 1 列含有未转义/)
 })
 
 test('索引可跨读取边界，分块保持 UTF-8、CRLF 和原始行号', () => {
@@ -112,6 +137,28 @@ test('索引可跨读取边界，分块保持 UTF-8、CRLF 和原始行号', () 
   assert.equal(index.ending, '\r\n')
   assert.equal(line, text.split(/\r\n|\r|\n/).length)
   assert.ok(pages.some(p=>p.continued))
+})
+
+test('Rust 全文搜索跨空页和 UTF-16 边界，且不重叠计数', () => {
+  const query = new Uint16Array([0xd83d, 0xde42, 97, 97])
+  const search = new TextSearch(query)
+  try {
+    assert.deepEqual([...search.push('中🙂a', 4)], [])
+    assert.deepEqual([...search.push('', 0)], [])
+    assert.deepEqual([...search.push('a🙂aaa', 6)], [0, 1, 2, 1])
+  } finally { search.free() }
+  const unit = new TextSearch(new Uint16Array([0xd83d]))
+  try {
+    assert.deepEqual([...unit.push('🙂', 2)], [0, 0])
+    assert.deepEqual([...unit.push_units(new Uint16Array([97, 0xd83d]))], [1, 1])
+  } finally { unit.free() }
+  const lines = new TextSearch(new Uint16Array([10, 65]))
+  try {
+    assert.deepEqual([...lines.push_utf8(Buffer.from('\uFEFF🙂\r\n'), true)], [])
+    assert.equal(lines.page_length, 3)
+    assert.deepEqual([...lines.push_utf8(Buffer.from('A\rA'), false)], [0, 2, 1, 1])
+    assert.equal(lines.page_length, 3)
+  } finally { lines.free() }
 })
 
 test('Rust Word 引擎保留未改字节，修改后的正文、图像与表格可重开', async () => {
@@ -168,7 +215,9 @@ test('大 CSV 在记录边界分块，字段内换行与超长字段不产生伪
   for (const p of pages.filter(p=>p.recordStart && p.recordEnd)) {
     const chunk=decodeText(bytes.subarray(p.start,p.end),!p.start)
     const parsed=parseCsv(chunk)
-    assert.deepEqual(parsed.rows[0].map(c=>c.value),parseCsv(rows[p.firstRecord-1]).rows[0].map(c=>c.value))
+    const original = parseCsv(rows[p.firstRecord - 1])
+    const firstRow = table => Array.from({ length: table.rowSize(0) }, (_, col) => table.value(0, col))
+    assert.deepEqual(firstRow(parsed), firstRow(original))
   }
   assert.equal(index.record,rows.length+1)
 })
@@ -258,4 +307,44 @@ test('东亚多字节和单字节编码在长行中独立分块解码',()=>{
     assert.ok(pages.every(p=>p.end-p.start<=131076))
     assert.equal(pages.map((p,i)=>decodeText(bytes.subarray(p.start,p.end),i===0,encoding)).join(''),decodeText(bytes,true,encoding),encoding)
   }
+})
+
+test('PDF 跨文件交错排序后保留页面文字和尺寸，读取失败可继续合并', async () => {
+  const { default: load, PdfDocument, PdfMerge } = await import('../lib/engine/quireloft_pdf.js')
+  await load({module_or_path: await readFile(new URL('../lib/engine/quireloft_pdf_bg.wasm',import.meta.url))})
+  const bytes = await sample('图文笔记.pdf'), source = new PdfDocument(bytes), merge = new PdfMerge()
+  assert.equal(source.open(''),2)
+  assert.equal(merge.add(bytes),2)
+  assert.throws(()=>merge.add(Uint8Array.of(0)))
+  assert.equal(merge.add(bytes),2)
+  const output = new PdfDocument(merge.save(Uint32Array.of(3,0,2)))
+  assert.equal(output.open(''),3)
+  for (const [index,original] of [1,0,0].entries()) {
+    assert.deepEqual(output.page_size(index), source.page_size(original))
+    assert.equal(output.text_positions(index), source.text_positions(original))
+  }
+  output.free(); source.free(); merge.free()
+})
+
+test('PDF 多页拼版和小册子的纸面顺序、空白补位与翻面',async()=>{
+  const {printSides}=await import('../lib/pdf-imposition.js')
+  const sizes=Array.from({length:9},()=>[360,200]),pages=sizes.map((_,i)=>i)
+  const base={pages,mode:'multiple',rows:2,cols:2,paper:'a4',direction:'landscape',margin:4,rotate:true,center:true}
+  const slots=(config)=>printSides(sizes,{...base,...config}).map(side=>{
+    const slots=[];for(const cell of side.cells)slots[cell.slot]=cell.page+1
+    return slots
+  })
+  assert.deepEqual(slots({order:'rows'}),[[1,2,3,4],[5,6,7,8],[9]])
+  assert.deepEqual(slots({order:'rows-rtl'})[0],[2,1,4,3])
+  assert.deepEqual(slots({order:'columns'})[0],[1,3,2,4])
+  assert.deepEqual(slots({order:'columns-rtl'})[0],[3,1,4,2])
+  const booklet={mode:'booklet',rows:1,cols:2,binding:'left',subset:'both'}
+  const padded=(cfg)=>slots({...booklet,...cfg}).map(pair=>[pair[0]??null,pair[1]??null])
+  const expected=[[null,1],[2,null],[null,3],[4,9],[8,5],[6,7]]
+  assert.deepEqual(padded({}),expected)
+  assert.deepEqual(padded({binding:'right'}),expected.map(([a,b])=>[b,a]))
+  assert.deepEqual(padded({subset:'backs'}),expected.filter((_,i)=>i%2===1))
+  assert.deepEqual(padded({subset:'fronts'}),expected.filter((_,i)=>i%2===0))
+  assert.deepEqual(padded({pages:[8]}),[[null,9],[null,null]])
+  assert.deepEqual(padded({pages:[7,2,0,8]}),[[9,8],[3,1]])
 })

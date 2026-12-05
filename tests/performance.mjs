@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import assert from 'node:assert/strict'
 import { zipSync, unzipSync, strToU8 } from 'fflate'
 import { browserSession, wait } from './browser-session.mjs'
+import { scrollWorkbook } from './sheet-selection.mjs'
 
 const MiB=1024*1024
 const root=await mkdtemp(join(process.env.QUIRELOFT_TEST_TMP || tmpdir(),'quireloft-perf-'))
@@ -28,6 +29,7 @@ await repeatLines(file('高亮.cpp'),10*MiB,'int value = 42; // C++',81920)
 await repeatLines(file('百万行.log'),100*MiB,'2026-12-02 01:00:00 INFO entry',1_000_000)
 await repeatLines(file('百万行.csv'),100*MiB,'00123,"garden,notes",field',1_000_000)
 await writeFile(file('长行.json'),'{"data":"'+'x'.repeat(3*MiB)+'"}')
+await writeFile(file('大工作表.xlsx'), await scrollWorkbook(20000))
 const paper=unzipSync(await readFile(resolve('验收样本/图文笔记.docx')))
 paper['word/document.xml']=strToU8('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'+
   '<w:p><w:r><w:t>后台读写的文档包含中文段落和分页。</w:t></w:r></w:p>'.repeat(6000)+'<w:sectPr/></w:body></w:document>')
@@ -109,6 +111,32 @@ try {
     results.scenarios[key]={firstPaintMs:firstMs,indexMs,pages}
     await closeFile(name)
   }
+  const sheetFirstMs = await opened(file('大工作表.xlsx'), '.office-grid td[data-row]')
+  const scroll = panel.locator('.office-scroll')
+  const sheetSamples = []
+  let maxRowsRendered = 0, lastRow = 0
+  for (const row of Array.from({ length: 20 }, (_, i) => 200 + i * 910)) {
+    await scroll.evaluate((node, row) => {
+      window.sheetScrollStart = performance.now()
+      node.scrollTop = row * 28
+    }, row)
+    const visible = await page.waitForFunction(previous => {
+      const node = document.querySelector('.pane:not([hidden]) .office-scroll')
+      const { right, bottom } = node.querySelector('thead th').getBoundingClientRect()
+      const cell = document.elementFromPoint(right + 12, bottom + 15)?.closest('td[data-col="1"]')
+      const r = +cell?.dataset.row
+      return r > previous + 100 && cell.textContent === `记录 ${r}` ? r : false
+    }, lastRow)
+    lastRow = await visible.jsonValue()
+    sheetSamples.push(await page.evaluate(() => performance.now() - window.sheetScrollStart))
+    maxRowsRendered = Math.max(maxRowsRendered, await panel.locator('.office-grid tr[aria-rowindex]').count())
+  }
+  assert.ok(maxRowsRendered <= 96)
+  results.scenarios.sheetScroll = {
+    rows: 20000, firstPaintMs: sheetFirstMs, scrollSteps: sheetSamples.length,
+    p50Ms: percentile(sheetSamples, .5), p95Ms: percentile(sheetSamples, .95), maxRowsRendered,
+  }
+  await closeFile('大工作表.xlsx')
   await page.locator('#edit').click()
   await wait(120)
   const baseline=await memory(), samples=[baseline]

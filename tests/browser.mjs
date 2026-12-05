@@ -1,3 +1,4 @@
+import {checkPdfTools} from './pdf-tools.mjs'
 import assert from 'node:assert/strict'
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -8,6 +9,7 @@ import { checkLibrary } from './library.mjs'
 import { checkScientificPreview } from './science.mjs'
 import { checkLocaleTiff } from './locale-tiff.mjs'
 import { checkSettingsCad } from './settings-cad.mjs'
+import { checkSheetSelection } from './sheet-selection.mjs'
 import init, { OfficeFile } from '../lib/engine/quireloft_office.js'
 
 const dir=await mkdtemp(join(tmpdir(),'quireloft-accept-'))
@@ -104,7 +106,15 @@ try {
   console.log('通过：Markdown 分栏、目录、中文输入、撤销、BOM/CRLF、浏览器保存')
 
   await open(fixture('带引号的表格.csv'))
-  await pane.getByRole('cell',{name:'茶,花',exact:true}).click()
+  const gridCell = pane.getByRole('cell',{name:'茶,花',exact:true})
+  const sameCell = await gridCell.elementHandle()
+  await pane.getByRole('cell',{name:'00123',exact:true}).click()
+  assert.ok(await sameCell.evaluate(node=>node.isConnected))
+  await page.keyboard.press('Control+f')
+  await pane.getByRole('searchbox',{name:'查找文字'}).fill('引号')
+  await has(pane.locator('.find-count'),/1\s*\/\s*1/)
+  await page.keyboard.press('Escape')
+  await gridCell.click()
   const cellInput = pane.getByRole('textbox',{name:'单元格内容'})
   await cellInput.fill('夏,荷')
   await cellInput.press('Control+z')
@@ -291,6 +301,7 @@ try {
   await tab('草稿.txt').click()
   await has(editor,'草稿留在这里')
   assert.ok(await page.locator('.tab-holder.active.changed').isVisible())
+  await checkSheetSelection(app)
   await open(fixture('物资清单.xlsx'))
   await has(pane.locator('td'),'花园物资')
   assert.equal(await pane.locator('td').filter({hasText:'花园物资'}).getAttribute('colspan'),'3')
@@ -365,6 +376,7 @@ try {
   assert.deepEqual(errors,[])
   assert.deepEqual(external,[])
   console.log('通过：大文件分块编辑、后台查找末尾、标签恢复、字节往返、无外部网络请求')
+  await checkPdfTools(app,dir)
   await checkWorkspace(app)
   await checkLibrary(app,dir)
   await checkSettingsCad(app,dir)

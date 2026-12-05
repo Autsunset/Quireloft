@@ -120,6 +120,7 @@ function updateChrome() {
   const status = message || (pane?.dirty ? '有未保存的更改' : pane ? '就绪' : '正在打开文件…')
   el('status').textContent = ui(saving ? '正在保存…' : active?.reopening ? '正在重新读取…' : active ? status : emptyMessage)
   el('status').classList.toggle('changed', !!pane?.dirty)
+  el('print-document').disabled = !pane || !!pane.failed || (pane.createPrintFrame && !pane.count)
   el('save').disabled = !pane?.canSave || !!saving || !!active?.reopening
   el('save-as').disabled = !(pane?.canSave || pane?.saveCopy) || !!saving || !!active?.reopening
   const modes = el('modes'), options = pane?.options ?? []
@@ -165,6 +166,7 @@ function attach(tab, pane) {
 }
 async function blank(name, text = '', mode = 'edit', format) {
   const { TextPane } = await import('./lib/text-pane.js')
+  await TextPane.prepare(extensionOf(name))
   const tab = newTab(name)
   attach(tab, new TextPane(tab, { text, mode, format }, scheduleChrome))
   return tab
@@ -210,6 +212,7 @@ function report(error, tab = active) {
 }
 async function makeTextPane(tab, encoding, sample, paged, notify = scheduleChrome) {
   const { TextPane } = await import('./lib/text-pane.js')
+  await TextPane.prepare(tab.ext)
   const source = tab.source
   if (paged) return new TextPane(tab, { paged: true, format: { encoding, ending: '\n', mixed: false } }, notify)
   const bytes = source.size === sample.length ? sample : await source.read(0, source.size)
@@ -427,6 +430,8 @@ el('sample-note').onclick = async () => {
   sample.sample = true
 }
 el('open').onclick = el('empty-open').onclick = () => openDocuments().catch(report)
+el('print-document').append(svgIcon('M7 8V3h10v5M7 17H4V9h16v8h-3M7 14h10v7H7zM17 11h1',17))
+el('print-document').onclick = printDocument
 el('save').onclick = () => saveDocument()
 el('save-as').onclick = () => saveDocument(true)
 el('outline').onclick = () => active?.pane?.toggleOutline()

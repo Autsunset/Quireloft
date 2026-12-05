@@ -32,18 +32,25 @@ export async function checkWorkspace(app) {
     const pdf=group('图文笔记.pdf'), word=group('图文笔记.docx'), md=group('随笔.md')
     const pr=await pdf.boundingBox(),wr=await word.boundingBox(),mr=await md.boundingBox()
     assert.ok(wr.x<pr.x && wr.y>pr.y && mr.x>wr.x && mr.y>pr.y)
-    // Use the same event as the WebView2 menu, then let Chromium take the print snapshot.
-    await page.evaluate(() => { window.print = () => { window.printReady = true } })
+    await page.evaluate(() => {
+      window.print = () => {}
+      const observer = new MutationObserver(() => {
+        const frame = document.querySelector('.pdf-print-frame')
+        if (!frame) return
+        observer.disconnect()
+        frame.contentWindow.print = () => {
+          window.printedPages = [...frame.contentDocument.images].map(n=>[n.tagName,n.naturalWidth])
+          frame.contentWindow.dispatchEvent(new Event('afterprint'))
+        }
+      })
+      observer.observe(document.body, {childList:true})
+    })
     await pdf.locator('.pdf-scroll').click({button:'right',position:{x:12,y:12}})
-    await page.evaluate(() => window.dispatchEvent(new Event('quireloft-print')))
-    await page.waitForFunction(() => window.printReady)
+    await pdf.getByRole('menuitem',{name:'打印'}).click()
+    await page.getByRole('dialog',{name:'打印'}).getByRole('button',{name:'打印',exact:true}).click()
+    await page.waitForFunction(() => window.printedPages?.length===2 && !document.querySelector('.pdf-print-frame'))
+    assert.ok(await page.evaluate(() => window.printedPages.every(([tag,width])=>tag==='IMG' && width>0)))
     const print = page.locator('.print-document')
-    assert.equal(await print.locator('img.print-page').count(),2)
-    await page.emulateMedia({media:'print'})
-    assert.deepEqual(await page.evaluate(() => [...document.body.children].filter(n => n.getClientRects().length).map(n=>n.className)),['print-document'])
-    assert.ok((await page.pdf()).byteLength > 1000)
-    await page.emulateMedia({media:'screen'})
-    assert.equal(await print.locator('*').count(),0)
     await md.locator('.prose').click({button:'right',position:{x:10,y:10}})
     await page.keyboard.press('Control+p')
     await print.locator('h1').filter({hasText:'在页间读写'}).waitFor({state:'attached'})

@@ -30,6 +30,37 @@ fn imagej_raw_measurement_and_calibration() {
     assert_eq!(roi[0], 1199.5);
     assert_eq!(roi[7], 1200.75);
 }
+
+#[test]
+fn preview_range_ignores_nonfinite_samples_and_handles_flat_images() {
+    use std::io::Cursor;
+    use tiff::encoder::{colortype::Gray32Float, TiffEncoder};
+
+    for (samples, expected) in [
+        ([f32::NAN, -3.5, 900., f32::INFINITY], [-3.5, 900.]),
+        (
+            [f32::INFINITY, f32::NAN, f32::NEG_INFINITY, f32::NAN],
+            [0., 1.],
+        ),
+        ([-16., -16., -16., -16.], [-16., -15.]),
+    ] {
+        let mut out = Cursor::new(Vec::new());
+        TiffEncoder::new(&mut out)
+            .unwrap()
+            .write_image::<Gray32Float>(2, 2, &samples)
+            .unwrap();
+        let mut doc = TiffDocument::new(out.into_inner()).unwrap();
+        let raw = doc.plane(0, 0, 0, 0).unwrap();
+        let preview = doc.preview_plane(0, 0, 0, 0).unwrap();
+        let (plane, range) = preview.split_at(raw.len());
+        assert_eq!(plane, raw);
+        assert_eq!(range.len(), 16);
+        assert_eq!(
+            [0, 8].map(|i| f64::from_le_bytes(range[i..i + 8].try_into().unwrap())),
+            expected
+        );
+    }
+}
 #[test]
 fn ome_ifd_order_and_channel_metadata() {
     let mut d = TiffDocument::new(OME.to_vec()).unwrap();

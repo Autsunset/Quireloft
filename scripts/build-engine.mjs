@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const crate = process.argv[2]
-if (!['office', 'pdf', 'cad', 'raster'].includes(crate)) throw Error('请选择 office、pdf、cad 或 raster 引擎。')
+if (!['office', 'pdf', 'cad', 'raster', 'text'].includes(crate)) throw Error('请选择 office、pdf、cad、raster 或 text 引擎。')
 function run(command, args) {
   const result = spawnSync(command, args, { cwd: root, stdio: 'inherit' })
   if (result.error) throw result.error

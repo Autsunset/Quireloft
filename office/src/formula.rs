@@ -1,11 +1,17 @@
 use std::cmp::Ordering;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub type SharedText = std::sync::Arc<str>;
+#[cfg(target_arch = "wasm32")]
+pub type SharedText = std::rc::Rc<str>;
+
 pub type Pos = (u32, u32); // one-based row and column
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Blank,
     Number(f64),
     Text(String),
+    SharedText(SharedText),
     Bool(bool),
     Error(String),
 }
@@ -15,6 +21,7 @@ impl Value {
             Self::Blank => String::new(),
             Self::Number(n) => n.to_string(),
             Self::Text(s) | Self::Error(s) => s.clone(),
+            Self::SharedText(s) => s.to_string(),
             Self::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
         }
     }
@@ -24,25 +31,49 @@ impl Value {
             Self::Number(n) => Some(*n),
             Self::Bool(b) => Some(u8::from(*b) as f64),
             Self::Text(s) => s.parse().ok(),
+            Self::SharedText(s) => s.parse().ok(),
             Self::Error(_) => None,
+        }
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::SharedText(text) => Some(text),
+            _ => None,
         }
     }
 }
 pub fn address(s: &str) -> Option<Pos> {
-    let s = s.strip_prefix('$').unwrap_or(s);
-    let count = s.bytes().take_while(u8::is_ascii_alphabetic).count();
-    if !(1..=3).contains(&count) {
+    let mut bytes = s.as_bytes();
+    bytes = bytes.strip_prefix(b"$").unwrap_or(bytes);
+    let mut col = 0;
+    while let [letter, rest @ ..] = bytes {
+        let letter = letter.to_ascii_uppercase();
+        if !letter.is_ascii_uppercase() {
+            break;
+        }
+        col = col * 26 + u32::from(letter - b'A' + 1);
+        if col > 16_384 {
+            return None;
+        }
+        bytes = rest;
+    }
+    let digits = bytes.strip_prefix(b"$").unwrap_or(bytes);
+    if col == 0 || !matches!(digits.first(), Some(b'1'..=b'9')) {
         return None;
     }
-    let col = s.as_bytes()[..count].iter().fold(0u32, |n, b| {
-        n * 26 + u32::from(b.to_ascii_uppercase() - b'A' + 1)
-    });
-    let digits = s[count..].strip_prefix('$').unwrap_or(&s[count..]);
-    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+    let mut row = 0;
+    for &digit in digits {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        row = row * 10 + u32::from(digit - b'0');
+        if row > 1_048_576 {
+            return None;
+        }
     }
-    let row = digits.parse().ok()?;
-    (row <= 1_048_576 && col <= 16_384).then_some((row, col))
+    Some((row, col))
 }
 pub fn label((row, mut col): Pos) -> String {
     let mut chars = Vec::new();
@@ -236,7 +267,7 @@ impl<'a> Parser<'a> {
 
 fn finite(n: f64) -> Value {
     if n.is_finite() {
-        Value::Number(n)
+        Value::Number(if n == 0.0 { 0.0 } else { n })
     } else {
         Value::Error("#NUM!".into())
     }

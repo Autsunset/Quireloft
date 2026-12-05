@@ -2735,7 +2735,7 @@ dependencies = [
 
 [[package]]
 name = "quireloft"
-version = "0.1.11"
+version = "0.1.16"
 dependencies = [
  "quireloft-office",
  "quireloft-raster",
@@ -2759,6 +2759,7 @@ dependencies = [
  "calamine",
  "cfb 0.16.0",
  "encoding_rs",
+ "quick-xml",
  "roxmltree",
  "serde",
  "serde_json",
