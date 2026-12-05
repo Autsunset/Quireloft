@@ -1,4 +1,4 @@
-use cpui::{CursorIcon, Easing, Key, Place, Rect, Response, Ui};
+use cpui::{Color, CursorIcon, Easing, Key, Place, Rect, Response, Ui};
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -8,6 +8,33 @@ pub const TAB_WIDTH: f32 = 174.;
 pub const TAB_GAP: f32 = 4.;
 const TAB_STEP: f32 = TAB_WIDTH + TAB_GAP;
 const SLIDE_TIME: f32 = 0.15;
+const TAB_FADE: f32 = 24.0;
+
+pub fn tab_fade(ui: &mut Ui<'_>, color: Color, overflow: f32, right: bool) {
+    let strength = (overflow / TAB_FADE).clamp(0.0, 1.0);
+    if strength == 0.0 {
+        return;
+    }
+    let fade = ui.column().w(TAB_FADE).h(34).self_center();
+    let fade = if right {
+        fade.justify_self_end()
+    } else {
+        fade.justify_self_start()
+    };
+    fade.children(|ui| {
+        ui.canvas(TAB_FADE, 34).paint(|painter| {
+            for step in 0..24 {
+                let alpha = strength * (1.0 - step as f32 / TAB_FADE).powi(2);
+                let x = if right {
+                    TAB_FADE - 1.0 - step as f32
+                } else {
+                    step as f32
+                };
+                painter.rect(Rect::new(x, 0.0, 1.0, 34.0), color.alpha(alpha));
+            }
+        });
+    });
+}
 
 #[derive(Default)]
 pub struct Docking {

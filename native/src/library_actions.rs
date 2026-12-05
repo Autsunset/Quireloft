@@ -1,4 +1,5 @@
 use crate::files;
+use crate::locale::{localized, tr};
 use cpui::{Key, Response, Ui};
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
@@ -86,8 +87,8 @@ impl Actions {
             group(
                 ui,
                 &[
-                    (Command::NewFile, "新建文件…", idle),
-                    (Command::NewFolder, "新建文件夹…", idle),
+                    (Command::NewFile, tr("新建文件…"), idle),
+                    (Command::NewFolder, tr("新建文件夹…"), idle),
                 ],
             );
             ui.menu_separator();
@@ -95,36 +96,36 @@ impl Actions {
                 group(
                     ui,
                     &[
-                        (Command::NewWindow, "在新窗口中打开", true),
-                        (Command::DefaultApp, "用默认应用打开", true),
+                        (Command::NewWindow, tr("在新窗口中打开"), true),
+                        (Command::DefaultApp, tr("用默认应用打开"), true),
                     ],
                 );
             }
-            group(ui, &[(Command::Reveal, "在文件管理器中显示", true)]);
+            group(ui, &[(Command::Reveal, tr("在文件管理器中显示"), true)]);
             ui.menu_separator();
             if item {
                 group(
                     ui,
                     &[
-                        (Command::Cut, "剪切", idle && !protected_item),
-                        (Command::Copy, "复制", idle),
+                        (Command::Cut, tr("剪切"), idle && !protected_item),
+                        (Command::Copy, tr("复制"), idle),
                     ],
                 );
             }
-            group(ui, &[(Command::Paste, "粘贴", idle && paste)]);
+            group(ui, &[(Command::Paste, tr("粘贴"), idle && paste)]);
             ui.menu_separator();
-            group(ui, &[(Command::Path, "复制路径", true)]);
+            group(ui, &[(Command::Path, tr("复制路径"), true)]);
             if item {
                 if relative {
-                    group(ui, &[(Command::Relative, "复制相对路径", true)]);
+                    group(ui, &[(Command::Relative, tr("复制相对路径"), true)]);
                 }
-                group(ui, &[(Command::Name, "复制文件名", true)]);
+                group(ui, &[(Command::Name, tr("复制文件名"), true)]);
                 ui.menu_separator();
                 group(
                     ui,
                     &[
-                        (Command::Rename, "重命名…", idle && !protected_item),
-                        (Command::Trash, "移到回收站…", idle && !protected_item),
+                        (Command::Rename, tr("重命名…"), idle && !protected_item),
+                        (Command::Trash, tr("移到回收站…"), idle && !protected_item),
                     ],
                 );
             }
@@ -221,7 +222,9 @@ impl Actions {
             .and_then(|worker| match worker.try_recv() {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(io::Error::other("文件操作已中断。"))),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err(io::Error::other(tr("文件操作已中断。"))))
+                }
             });
         let mut event = None;
         if let Some(result) = result {
@@ -240,7 +243,13 @@ impl Actions {
                     }
                     event = Some(done);
                 }
-                Err(error) => self.error = format!("文件操作失败 · {error}"),
+                Err(error) => {
+                    self.error = localized!(
+                        "文件操作失败 · {error}",
+                        "File operation failed · {error}",
+                        "文件操作失敗 · {error}"
+                    )
+                }
             }
         }
         if !self.error.is_empty() {
@@ -248,23 +257,23 @@ impl Actions {
         }
         if let Some((pending, name)) = &mut self.name {
             let title = match pending {
-                Named::File(_) => "新建文件",
-                Named::Folder(_) => "新建文件夹",
-                Named::Rename(_) => "重命名",
+                Named::File(_) => tr("新建文件"),
+                Named::Folder(_) => tr("新建文件夹"),
+                Named::Rename(_) => tr("重命名"),
             };
             let submit = ui.dialog(NAME_DIALOG).title(title).children(|ui| {
                 let input = ui
                     .text_input(name)
                     .w_fill()
                     .autofocus()
-                    .aria_label("名称")
+                    .aria_label(tr("名称"))
                     .response();
                 let valid = leaf_name(name);
                 ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                    if ui.button("取消").ghost().clicked() {
+                    if ui.button(tr("取消")).ghost().clicked() {
                         ui.close_dialog(NAME_DIALOG);
                     }
-                    let confirm = ui.button("确定").primary().disabled(!valid).clicked();
+                    let confirm = ui.button(tr("确定")).primary().disabled(!valid).clicked();
                     valid && (confirm || input.submitted())
                 })
             });
@@ -299,11 +308,11 @@ impl Actions {
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy();
             if ui
-                .alert_dialog(TRASH_DIALOG, "移到回收站？")
+                .alert_dialog(TRASH_DIALOG, tr("移到回收站？"))
                 .description(label)
-                .cancel("取消")
+                .cancel(tr("取消"))
                 .danger()
-                .confirm("移到回收站")
+                .confirm(tr("移到回收站"))
                 .confirmed()
             {
                 let path = self.trash.take().unwrap();
@@ -352,10 +361,13 @@ fn leaf_name(name: &str) -> bool {
 
 fn target_available(source: &Path, destination: &Path) -> io::Result<()> {
     if destination.starts_with(source) {
-        return Err(io::Error::other("目标不能是原位置或其子文件夹。"));
+        return Err(io::Error::other(tr("目标不能是原位置或其子文件夹。")));
     }
     match destination.symlink_metadata() {
-        Ok(_) => Err(io::Error::new(io::ErrorKind::AlreadyExists, "目标已存在。")),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            tr("目标已存在。"),
+        )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
@@ -404,7 +416,7 @@ fn copy_new(source: &Path, destination: &Path) -> io::Result<()> {
     let temp = tempfile::tempdir_in(
         destination
             .parent()
-            .ok_or_else(|| io::Error::other("缺少目标文件夹。"))?,
+            .ok_or_else(|| io::Error::other(tr("缺少目标文件夹。")))?,
     )?;
     let content = temp.path().join("copy");
     copy_item(source, &content)?;
@@ -427,7 +439,7 @@ fn copy_item(source: &Path, destination: &Path) -> io::Result<()> {
         io::copy(&mut File::open(source)?, &mut output)?;
         output.set_permissions(meta.permissions())?;
     } else {
-        return Err(io::Error::other("复制文件夹时遇到符号链接或特殊文件。"));
+        return Err(io::Error::other(tr("复制文件夹时遇到符号链接或特殊文件。")));
     }
     Ok(())
 }
@@ -457,8 +469,7 @@ fn reveal(path: &Path) -> io::Result<()> {
 fn trash(path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::UI::Shell::{
-        SHFileOperationW, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FO_DELETE,
-        SHFILEOPSTRUCTW,
+        SHFileOperationW, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FO_DELETE, SHFILEOPSTRUCTW,
     };
     let path: Vec<_> = OsStr::new(crate::library::display_path(path).as_ref())
         .encode_wide()
@@ -472,7 +483,11 @@ fn trash(path: &Path) -> io::Result<()> {
     };
     let result = unsafe { SHFileOperationW(&mut action) };
     if result != 0 || action.fAnyOperationsAborted != 0 {
-        return Err(io::Error::other(format!("无法移到回收站 · {result}")));
+        return Err(io::Error::other(localized!(
+            "无法移到回收站 · {result}",
+            "Could not move to Trash · {result}",
+            "無法移到回收站 · {result}"
+        )));
     }
     Ok(())
 }

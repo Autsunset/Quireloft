@@ -1,5 +1,6 @@
 use crate::document_zoom::ZoomAction;
 use crate::files::FileVersion;
+use crate::locale::tr;
 use crate::pdf_find::{PdfFind, Scan};
 use crate::pdf_source::PdfSource;
 use crate::pdf_view::PdfView;
@@ -28,7 +29,8 @@ struct PreviewImage {
 impl PreviewImage {
     fn new(width: u32, height: u32, rgba: Vec<u8>) -> Result<Self, String> {
         let rgba: Arc<[u8]> = rgba.into();
-        let bitmap = Bitmap::from_rgba(width, height, Arc::clone(&rgba)).ok_or("图片尺寸无效。")?;
+        let bitmap =
+            Bitmap::from_rgba(width, height, Arc::clone(&rgba)).ok_or(tr("图片尺寸无效。"))?;
         Ok(Self {
             bitmap,
             pixels: Pixels {
@@ -295,7 +297,7 @@ impl Preview {
         let result = match receive.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("预览恢复任务已中断。".into()),
+            Err(TryRecvError::Disconnected) => Err(tr("预览恢复任务已中断。").into()),
         };
         self.resuming = None;
         match result {
@@ -324,7 +326,7 @@ impl Preview {
                 self.unlocking = Some(receive);
                 self.error.clear();
             }
-            Err(_) => self.error = "PDF 后台任务已中断。".into(),
+            Err(_) => self.error = tr("PDF 后台任务已中断。").into(),
         }
     }
 
@@ -376,11 +378,11 @@ impl Preview {
         if self.suspended {
             let retry = ui.column().fill().center().gap(10).children(|ui| {
                 if self.error.is_empty() {
-                    ui.text("正在恢复预览…").muted();
+                    ui.text(tr("正在恢复预览…")).muted();
                     false
                 } else {
                     ui.text(&self.error).muted();
-                    ui.button("重试").outline().clicked()
+                    ui.button(tr("重试")).outline().clicked()
                 }
             });
             if self.resuming.is_none() && (self.error.is_empty() || retry) {
@@ -390,15 +392,15 @@ impl Preview {
         }
         if self.page.count == 0 {
             ui.column().fill().center().gap(10).children(|ui| {
-                ui.text("这份 PDF 需要密码");
+                ui.text(tr("这份 PDF 需要密码"));
                 let input = ui
                     .text_input(&mut self.password)
                     .password()
-                    .aria_label("PDF 密码")
+                    .aria_label(tr("PDF 密码"))
                     .disabled(self.unlocking.is_some())
                     .response();
                 let open = ui
-                    .button("解锁")
+                    .button(tr("解锁"))
                     .primary()
                     .disabled(self.unlocking.is_some())
                     .clicked();
@@ -432,7 +434,7 @@ impl Preview {
             ui.flow().w_fill().px(12).py(6).gap(6).children(|ui| {
                 if count > 1 {
                     if ui
-                        .button("上一页")
+                        .button(tr("上一页"))
                         .small()
                         .outline()
                         .disabled(index == 1)
@@ -441,7 +443,7 @@ impl Preview {
                         index -= 1;
                     }
                     if ui
-                        .button("下一页")
+                        .button(tr("下一页"))
                         .small()
                         .outline()
                         .disabled(index as usize == count)
@@ -453,15 +455,15 @@ impl Preview {
                         .muted();
                     ui.slider(&mut index, 1..=count as u32)
                         .w(128)
-                        .aria_label("页码");
+                        .aria_label(tr("页码"));
                 }
-                if ui.button("缩小").small().outline().clicked() {
+                if ui.button(tr("缩小")).small().outline().clicked() {
                     layout.zoom(0.8);
                 }
-                if ui.button("放大").small().outline().clicked() {
+                if ui.button(tr("放大")).small().outline().clicked() {
                     layout.zoom(1.25);
                 }
-                if ui.button("适合窗口").small().outline().clicked() {
+                if ui.button(tr("适合窗口")).small().outline().clicked() {
                     layout.fit();
                 }
                 if !self.error.is_empty() {
@@ -487,7 +489,7 @@ impl Preview {
                     Ok(()) => self.rendering = Some((key, receive)),
                     Err(_) => {
                         self.worker = None;
-                        self.error = "PDF 后台任务已中断。".into();
+                        self.error = tr("PDF 后台任务已中断。").into();
                         ui.request_repaint();
                     }
                 }
@@ -520,14 +522,14 @@ impl Preview {
             self.fit = false;
         }
         ui.flow().w_fill().px(12).py(6).gap(6).children(|ui| {
-            for (label, factor) in [("缩小", 0.8), ("放大", 1.25)] {
+            for (label, factor) in [(tr("缩小"), 0.8), (tr("放大"), 1.25)] {
                 if ui.button(label).small().outline().clicked() {
                     self.zoom =
                         ((if self.fit { fit_zoom } else { self.zoom }) * factor).clamp(0.01, 4.0);
                     self.fit = false;
                 }
             }
-            if ui.button("适合窗口").small().outline().clicked() {
+            if ui.button(tr("适合窗口")).small().outline().clicked() {
                 self.fit = true;
             }
         });
@@ -540,7 +542,7 @@ impl Preview {
             ui.scroll().flex_row().w_fill().h(height).children(|ui| {
                 let padding = ((area_w - 24. - width) / 2.).max(0.);
                 ui.column().pl(padding).children(|ui| {
-                    ui.image(bitmap).size(width, height).alt("图片");
+                    ui.image(bitmap).size(width, height).alt(tr("图片"));
                 });
             });
         });
@@ -594,7 +596,7 @@ fn start_worker(mut pdf: PdfDocument, mut count: usize) -> Sender<Request> {
                 } => {
                     let result = pdf.open(&password).and_then(|pages| {
                         if pages == 0 {
-                            return Err("密码不正确。".into());
+                            return Err(tr("密码不正确。").into());
                         }
                         count = pages;
                         Ok(pdf.page_dimensions())
@@ -613,7 +615,7 @@ fn start_worker(mut pdf: PdfDocument, mut count: usize) -> Sender<Request> {
 fn poll<T>(rx: &Receiver<Result<T, String>>) -> Option<Result<T, String>> {
     match rx.try_recv() {
         Ok(result) => Some(result),
-        Err(TryRecvError::Disconnected) => Some(Err("PDF 后台任务已中断。".into())),
+        Err(TryRecvError::Disconnected) => Some(Err(tr("PDF 后台任务已中断。").into())),
         Err(TryRecvError::Empty) => None,
     }
 }
@@ -629,8 +631,8 @@ pub fn decode_thumbnail(
     } else {
         image.into_rgba8()
     };
-    let bitmap =
-        Bitmap::from_rgba(rgba.width(), rgba.height(), rgba.into_raw()).ok_or("图片尺寸无效。")?;
+    let bitmap = Bitmap::from_rgba(rgba.width(), rgba.height(), rgba.into_raw())
+        .ok_or(tr("图片尺寸无效。"))?;
     Ok((bitmap, original))
 }
 

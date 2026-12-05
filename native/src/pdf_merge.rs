@@ -1,4 +1,5 @@
 use crate::files::{write_new_with, FileVersion};
+use crate::locale::{localized, tr};
 use crate::pdf_source::{read_pdf, PdfSource};
 use cpui::{FileDialog, Side, Ui, Waker};
 use quireloft_pdf::PdfMerge;
@@ -23,7 +24,7 @@ impl Source {
     fn inspect(path: &Path, seed: Option<PdfSource>) -> Result<Self, String> {
         let path = path.canonicalize().map_err(|error| error.to_string())?;
         if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
-            return Err("请选择普通 PDF 文件。".into());
+            return Err(tr("请选择普通 PDF 文件。").into());
         }
         let version = match &seed {
             Some(source) => source.version.clone(),
@@ -170,21 +171,21 @@ impl MergeDialog {
             .sheet(PANEL)
             .side(Side::Right)
             .size(592)
-            .title("合并 PDF")
+            .title(tr("合并 PDF"))
             .children(|ui| self.panel(ui))
             .flatten();
         match action {
             Some(Action::Add) => ui.show_file_dialog(
                 ADD,
                 FileDialog::open_files()
-                    .title("添加 PDF")
+                    .title(tr("添加 PDF"))
                     .filter("PDF", &["pdf"]),
             ),
             Some(Action::Save) => ui.show_file_dialog(
                 SAVE,
                 FileDialog::save_file()
-                    .title("保存合并 PDF")
-                    .file_name("合并文档.pdf")
+                    .title(tr("保存合并 PDF"))
+                    .file_name(tr("合并文档.pdf"))
                     .filter("PDF", &["pdf"]),
             ),
             Some(Action::Move(from, to)) => {
@@ -228,15 +229,15 @@ impl MergeDialog {
     fn panel(&mut self, ui: &mut Ui<'_>) -> Option<Action> {
         let busy = self.busy();
         let mut action = ui.row().w_fill().gap(8).children(|ui| {
-            let add = ui.button("添加 PDF").outline().disabled(busy).clicked();
+            let add = ui.button(tr("添加 PDF")).outline().disabled(busy).clicked();
             let save = ui
-                .button("保存合并 PDF")
+                .button(tr("保存合并 PDF"))
                 .primary()
                 .disabled(busy || self.pages.is_empty())
                 .clicked();
             ui.spacer();
             let close = ui
-                .button("关闭")
+                .button(tr("关闭"))
                 .ghost()
                 .disabled(self.saving.is_some())
                 .clicked();
@@ -250,9 +251,9 @@ impl MergeDialog {
         });
         if busy {
             ui.text(if self.saving.is_some() {
-                "正在写入 PDF…"
+                tr("正在写入 PDF…")
             } else {
-                "正在读取 PDF 页数…"
+                tr("正在读取 PDF 页数…")
             })
             .muted();
         }
@@ -263,7 +264,7 @@ impl MergeDialog {
         }
         if self.sources.is_empty() {
             if !busy {
-                ui.text("添加要合并的 PDF 文件。").muted();
+                ui.text(tr("添加要合并的 PDF 文件。")).muted();
             }
             return action;
         }
@@ -277,9 +278,11 @@ impl MergeDialog {
                         .w_fill()
                         .truncate()
                         .tooltip(source.path.display());
-                    ui.text(format!("{} 页", source.pages)).text_sm().muted();
+                    ui.text(localized!("{} 页", "{} pages", "{} 頁", source.pages))
+                        .text_sm()
+                        .muted();
                     if ui
-                        .button("移除文件")
+                        .button(tr("移除文件"))
                         .ghost()
                         .small()
                         .disabled(busy)
@@ -290,19 +293,25 @@ impl MergeDialog {
                 });
             });
         if self.pages.is_empty() {
-            ui.text("没有保留的页面。").muted();
+            ui.text(tr("没有保留的页面。")).muted();
             return action;
         }
         ui.separator();
         ui.row().w_fill().gap(8).children(|ui| {
-            ui.text(format!("输出 {} 页", self.pages.len())).muted();
+            ui.text(localized!(
+                "输出 {} 页",
+                "{} output pages",
+                "輸出 {} 頁",
+                self.pages.len()
+            ))
+            .muted();
             ui.spacer();
-            ui.text("跳至输出页").text_sm().muted();
+            ui.text(tr("跳至输出页")).text_sm().muted();
             let mut page = self.selected + 1;
             if ui
                 .number_input(&mut page, 1..=self.pages.len())
                 .w(100)
-                .aria_label("跳至输出页")
+                .aria_label(tr("跳至输出页"))
                 .changed()
             {
                 action = Some(Action::Go(page - 1));
@@ -317,26 +326,33 @@ impl MergeDialog {
                 let source = &self.sources[page.source];
                 ui.row().w_fill().gap(6).children(|ui| {
                     ui.text(format!("{}", index + 1)).w(38).text_sm().muted();
-                    ui.text(format!(
+                    ui.text(localized!(
                         "{} · 第 {} 页",
+                        "{} · Page {}",
+                        "{} · 第 {} 頁",
                         filename(&source.path),
                         page.index + 1
                     ))
                     .w_fill()
                     .truncate();
                     let up = ui
-                        .button("上移")
+                        .button(tr("上移"))
                         .small()
                         .ghost()
                         .disabled(busy || index == 0)
                         .clicked();
                     let down = ui
-                        .button("下移")
+                        .button(tr("下移"))
                         .small()
                         .ghost()
                         .disabled(busy || index + 1 >= self.pages.len())
                         .clicked();
-                    let remove = ui.button("移除").small().ghost().disabled(busy).clicked();
+                    let remove = ui
+                        .button(tr("移除"))
+                        .small()
+                        .ghost()
+                        .disabled(busy)
+                        .clicked();
                     if up {
                         action = Some(Action::Move(index, index - 1));
                     } else if down {
@@ -376,7 +392,7 @@ fn poll_task<T>(receiver: &Receiver<Result<T, String>>) -> Option<Result<T, Stri
     match receiver.try_recv() {
         Ok(value) => Some(value),
         Err(TryRecvError::Empty) => None,
-        Err(TryRecvError::Disconnected) => Some(Err("PDF 合并任务已中断。".into())),
+        Err(TryRecvError::Disconnected) => Some(Err(tr("PDF 合并任务已中断。").into())),
     }
 }
 
@@ -399,13 +415,15 @@ impl MergePlan {
             } else {
                 let source = &sources[page.source];
                 let offset = next;
-                next = next.checked_add(source.pages).ok_or("PDF 页数超出范围。")?;
+                next = next
+                    .checked_add(source.pages)
+                    .ok_or(tr("PDF 页数超出范围。"))?;
                 plan.sources.push(source.clone());
                 offsets.insert(page.source, offset);
                 offset
             };
             plan.order
-                .push(u32::try_from(offset + page.index).map_err(|_| "PDF 页数超出范围。")?);
+                .push(u32::try_from(offset + page.index).map_err(|_| tr("PDF 页数超出范围。"))?);
         }
         Ok(plan)
     }
@@ -415,7 +433,7 @@ impl MergePlan {
             .try_exists()
             .map_err(|error| error.to_string())?
         {
-            return Err("目标文件已经存在。请选择新的文件名。".into());
+            return Err(tr("目标文件已经存在。请选择新的文件名。").into());
         }
         let mut pdf = PdfMerge::new();
         for source in &self.sources {
@@ -427,7 +445,7 @@ impl MergePlan {
                     pdf.add_path(&source.path)?
                 };
                 if pages != source.pages {
-                    return Err("源文件页数已经改变。请重新添加。".into());
+                    return Err(tr("源文件页数已经改变。请重新添加。").into());
                 }
                 source.version.check(&source.path)
             })()
@@ -439,7 +457,13 @@ impl MergePlan {
                 .map_err(io::Error::other)?;
             output.flush()
         })
-        .map_err(|error| format!("无法写入合并 PDF · {error}"))
+        .map_err(|error| {
+            localized!(
+                "无法写入合并 PDF · {error}",
+                "Could not write merged PDF · {error}",
+                "無法寫入合併 PDF · {error}"
+            )
+        })
     }
 }
 

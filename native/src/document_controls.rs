@@ -1,4 +1,5 @@
 use crate::encoding::Encoding;
+use crate::locale::{localized, tr};
 use crate::text_document::Ending;
 use cpui::{Align, IconName, Side, Ui};
 
@@ -36,9 +37,11 @@ pub fn encoding_menu(
         .button(target.label())
         .small()
         .ghost()
-        .aria_label("文档编码")
-        .tooltip(format_args!(
+        .aria_label(tr("文档编码"))
+        .tooltip(localized!(
             "当前读取编码 {} · 点击可重读或设置保存编码",
+            "Current encoding {} · Click to reopen or set save encoding",
+            "目前讀取編碼 {} · 點擊可重讀或設定保存編碼",
             source.label()
         ))
         .response();
@@ -59,18 +62,18 @@ pub fn encoding_menu(
                 };
                 let choice = menu(ui, common);
                 let extra = ui
-                    .submenu("其他编码")
+                    .submenu(tr("其他编码"))
                     .children(|ui| menu(ui, other))
                     .flatten();
                 choice.or(extra)
             };
             let read = ui
-                .submenu("以编码重新打开")
+                .submenu(tr("以编码重新打开"))
                 .disabled(!can_read)
                 .children(|ui| choices(ui, source))
                 .flatten();
             let save = ui
-                .submenu("设置保存编码")
+                .submenu(tr("设置保存编码"))
                 .disabled(!can_save)
                 .children(|ui| choices(ui, target))
                 .flatten();
@@ -91,8 +94,8 @@ pub fn ending_menu(
         .button(chosen.unwrap_or(current).label())
         .small()
         .ghost()
-        .tooltip("文档换行符")
-        .aria_label("文档换行符")
+        .tooltip(tr("文档换行符"))
+        .aria_label(tr("文档换行符"))
         .disabled(!enabled)
         .response();
     ui.dropdown_menu(&button)
@@ -102,7 +105,7 @@ pub fn ending_menu(
             let mut choice = None;
             if preserve
                 && ui
-                    .menu_item("保留原有换行")
+                    .menu_item(tr("保留原有换行"))
                     .checked(chosen.is_none())
                     .clicked()
             {

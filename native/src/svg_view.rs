@@ -1,3 +1,4 @@
+use crate::locale::{localized, tr};
 use crate::markdown::Mode;
 use crate::text_document::MAX_EDIT_BYTES;
 use cpui::{Bitmap, Ui};
@@ -71,9 +72,9 @@ impl SvgView {
 
     pub fn label(&self) -> &'static str {
         if self.mermaid {
-            "Mermaid 预览"
+            tr("Mermaid 预览")
         } else {
-            "SVG 预览"
+            tr("SVG 预览")
         }
     }
 
@@ -103,7 +104,12 @@ impl SvgView {
         if let Some((rendered, receiver)) = &self.pending {
             let result = match receiver.try_recv() {
                 Ok(result) => result,
-                Err(TryRecvError::Disconnected) => Err(format!("{}任务已中断。", self.label())),
+                Err(TryRecvError::Disconnected) => Err(localized!(
+                    "{}任务已中断。",
+                    "{} task interrupted.",
+                    "{}任務已中斷。",
+                    self.label()
+                )),
                 Err(TryRecvError::Empty) => return,
             };
             if rendered.0 == self.revision {
@@ -139,8 +145,13 @@ impl SvgView {
         if source.len() as u64 > MAX_EDIT_BYTES {
             self.release_preview();
             ui.column().fill().center().p(12).children(|ui| {
-                ui.text(format!("{}支持最多 2 MiB 的源码。", self.label()))
-                    .muted();
+                ui.text(localized!(
+                    "{}支持最多 2 MiB 的源码。",
+                    "{} supports up to 2 MiB of source text.",
+                    "{}支持最多 2 MiB 的源碼。",
+                    self.label()
+                ))
+                .muted();
             });
             return;
         }
@@ -179,12 +190,12 @@ impl SvgView {
                 }
                 frame => {
                     let message = if self.pending.is_some() {
-                        "正在绘制图像…"
+                        tr("正在绘制图像…")
                     } else {
                         frame
                             .as_ref()
                             .and_then(|(_, result)| result.as_ref().err())
-                            .map_or("正在绘制图像…", String::as_str)
+                            .map_or(tr("正在绘制图像…"), String::as_str)
                     };
                     ui.text(message).muted();
                 }
@@ -202,9 +213,8 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
     FONTS
         .get_or_init(|| {
             let mut db = usvg::fontdb::Database::new();
-            db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(
-                crate::theme::NOTO_SANS_SC,
-            )));
+            let fallback: &'static [u8] = &crate::theme::NOTO_SANS_SC;
+            db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(fallback)));
             db.load_system_fonts();
             db.set_sans_serif_family("Noto Sans SC");
             for (names, serif) in [
@@ -245,7 +255,7 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
 pub(crate) fn render(source: &str, target: RasterTarget) -> Rendered {
     let (pixels, size) = rasterize(source, target)?;
     let bitmap = Bitmap::from_rgba(pixels.width(), pixels.height(), pixels.take_demultiplied())
-        .ok_or("无法建立 SVG 预览位图。")?;
+        .ok_or(tr("无法建立 SVG 预览位图。"))?;
     Ok(SvgImage { bitmap, size })
 }
 
@@ -261,7 +271,13 @@ fn rasterize(
             ..Default::default()
         },
     )
-    .map_err(|error| format!("无法解析 SVG · {error}"))?;
+    .map_err(|error| {
+        localized!(
+            "无法解析 SVG · {error}",
+            "Could not parse SVG · {error}",
+            "無法解析 SVG · {error}"
+        )
+    })?;
     let image_budget = AtomicU64::new(MAX_EMBEDDED_PIXELS);
     let system_fallback = usvg::FontResolver::default_fallback_selector();
     let options = usvg::Options {
@@ -317,8 +333,13 @@ fn rasterize(
         },
         ..Default::default()
     };
-    let tree = usvg::Tree::from_xmltree(&xml, &options)
-        .map_err(|error| format!("无法解析 SVG · {error}"))?;
+    let tree = usvg::Tree::from_xmltree(&xml, &options).map_err(|error| {
+        localized!(
+            "无法解析 SVG · {error}",
+            "Could not parse SVG · {error}",
+            "無法解析 SVG · {error}"
+        )
+    })?;
     let size = (tree.size().width(), tree.size().height());
     let (w, h) = (f64::from(size.0), f64::from(size.1));
     let logical = (f64::from(target.width) / w)
@@ -330,7 +351,7 @@ fn rasterize(
     let width = (w * scale).ceil().clamp(1.0, f64::from(MAX_EDGE)) as u32;
     let height = (h * scale).ceil().clamp(1.0, f64::from(MAX_EDGE)) as u32;
     let height = height.min(MAX_PIXELS as u32 / width);
-    let mut pixels = tiny_skia::Pixmap::new(width, height).ok_or("无法分配 SVG 预览位图。")?;
+    let mut pixels = tiny_skia::Pixmap::new(width, height).ok_or(tr("无法分配 SVG 预览位图。"))?;
     resvg::render(
         &tree,
         tiny_skia::Transform::from_scale(scale as f32, scale as f32),

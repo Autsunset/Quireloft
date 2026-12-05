@@ -1,5 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+use crate::locale::{localized, tr};
 mod app_icon;
 mod cad_document;
 mod cell_editor;
@@ -13,6 +14,7 @@ mod json_view;
 mod launch;
 mod library;
 mod library_actions;
+mod locale;
 mod markdown;
 mod math_view;
 mod mermaid;
@@ -32,6 +34,7 @@ mod print_table;
 mod session;
 mod settings;
 mod sheet_document;
+mod source_code;
 mod svg_view;
 mod text_document;
 mod text_find;
@@ -127,7 +130,7 @@ impl Document {
             Self::Office(office) => office.save(target, version),
             Self::PagedText(text) => text.save(target, version),
             Self::Text(_) | Self::Preview(_) | Self::Cad(_) | Self::Tiff(_) | Self::Saving => {
-                Err("当前文件无法保存。".into())
+                Err(tr("当前文件无法保存。").into())
             }
         }
     }
@@ -273,7 +276,7 @@ impl OpenDocument {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         content.save(target, &mut version)
                     }))
-                    .unwrap_or_else(|_| Err("保存任务异常中断。".into()));
+                    .unwrap_or_else(|_| Err(tr("保存任务异常中断。").into()));
                     (SavedContent::Document(content), result)
                 }
                 SaveWork::Text(text) => match text.write(target, &mut version) {
@@ -304,9 +307,9 @@ impl OpenDocument {
             Err(TryRecvError::Disconnected) => {
                 self.saving = None;
                 let hint = if matches!(self.content, Document::Saving) {
-                    "保存任务没有返回文档。请重新打开文件。"
+                    tr("保存任务没有返回文档。请重新打开文件。")
                 } else {
-                    "保存任务已中断。当前编辑仍保留。"
+                    tr("保存任务已中断。当前编辑仍保留。")
                 };
                 return Some(Err(hint.into()));
             }
@@ -473,7 +476,7 @@ impl OpenDocument {
             (Document::Office(office), Changes::FormattedWord(edits)) => office.restore(edits),
             (Document::Text(text), Changes::Text(value)) => {
                 if !text.editable() {
-                    return Err("原件无法按当前编码读取。".into());
+                    return Err(tr("原件无法按当前编码读取。").into());
                 }
                 text.text.clone_from(value);
                 Ok(())
@@ -489,7 +492,7 @@ impl OpenDocument {
             (Document::Csv(csv), Changes::FormattedCsv(edits)) => {
                 csv.restore_format(&self.path, edits)
             }
-            _ => Err("草稿与原件的格式不一致。".into()),
+            _ => Err(tr("草稿与原件的格式不一致。").into()),
         }
     }
 }
@@ -500,26 +503,34 @@ fn save_as_path(
     untitled: bool,
     conversion: Option<&str>,
 ) -> Result<PathBuf, String> {
-    let mut name = chosen.file_name().ok_or("请输入文件名。")?.to_os_string();
+    let mut name = chosen
+        .file_name()
+        .ok_or(tr("请输入文件名。"))?
+        .to_os_string();
     if untitled {
         match chosen.extension() {
             Some(ext) if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("txt") => {}
-            Some(_) => return Err("请输入 .md 或 .txt 文件名。".into()),
+            Some(_) => return Err(tr("请输入 .md 或 .txt 文件名。").into()),
             None => name.push(".md"),
         }
     } else if let Some(extension) = conversion.map(std::ffi::OsStr::new).or(source.extension()) {
         if let Some(chosen_ext) = chosen.extension() {
             if !chosen_ext.eq_ignore_ascii_case(extension) {
-                return Err(format!("请保留 .{} 扩展名。", extension.to_string_lossy()));
+                return Err(localized!(
+                    "请保留 .{} 扩展名。",
+                    "Keep the .{} extension.",
+                    "請保留 .{} 擴展名。",
+                    extension.to_string_lossy()
+                ));
             }
         } else {
             name.push(".");
             name.push(extension);
         }
     } else if chosen.extension().is_some() {
-        return Err("请选择不带扩展名的文件名。".into());
+        return Err(tr("请选择不带扩展名的文件名。").into());
     }
-    let parent = chosen.parent().ok_or("无法确定目标文件夹。")?;
+    let parent = chosen.parent().ok_or(tr("无法确定目标文件夹。"))?;
     let parent = if parent.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -530,7 +541,7 @@ fn save_as_path(
         .map_err(|error| error.to_string())?
         .join(name);
     if path.try_exists().map_err(|error| error.to_string())? {
-        return Err("目标文件已存在，请选择新的文件名。".into());
+        return Err(tr("目标文件已存在，请选择新的文件名。").into());
     }
     Ok(path)
 }
@@ -561,7 +572,7 @@ fn open_entry(entry: &Entry, open_paths: &[PathBuf]) -> Result<Opened, String> {
         return Ok(Opened::Directory(path));
     }
     if !metadata.is_file() {
-        return Err("此路径不是普通文件。".into());
+        return Err(tr("此路径不是普通文件。").into());
     }
     if entry.draft.is_none() && open_paths.contains(&path) {
         return Ok(Opened::Existing(path));
@@ -632,7 +643,12 @@ impl Quireloft {
     fn new_note(&mut self, ui: &mut Ui<'_>) {
         let path = loop {
             self.next_note += 1;
-            let path = PathBuf::from(format!("未命名-{}.md", self.next_note));
+            let path = PathBuf::from(localized!(
+                "未命名-{}.md",
+                "Untitled-{}.md",
+                "未命名-{}.md",
+                self.next_note
+            ));
             if !self.documents.iter().any(|doc| doc.path == path)
                 && !self.restore_tabs.iter().any(|entry| entry.path == path)
             {
@@ -677,9 +693,21 @@ impl Quireloft {
                 app.launch_inbox = Some(launch::Inbox::new(store.directory()));
                 app.store = Some(Arc::new(store));
             }
-            Ok(None) => {}
-            Err(error) => app.status = format!("无法保存工作区 · {error}"),
+            Ok(None) => {
+                if let Some(directory) = session::app_directory() {
+                    app.preferences = Preferences::load(&directory);
+                    app.library_open = app.preferences.show_library;
+                }
+            }
+            Err(error) => {
+                app.status = localized!(
+                    "无法保存工作区 · {error}",
+                    "Could not save workspace · {error}",
+                    "無法保存工作區 · {error}"
+                )
+            }
         }
+        app.preferences.language.activate();
         if let Ok(error) = std::env::var("QUIRELOFT_UPDATE_ERROR") {
             app.updater.report(error);
         }
@@ -693,7 +721,7 @@ impl Quireloft {
             let (send, receive) = mpsc::channel();
             let wake = ui.waker();
             self.loading_workspace = Some(receive);
-            self.status = "正在读取工作区…".into();
+            self.status = tr("正在读取工作区…").into();
             std::thread::spawn(move || {
                 if send.send(store.load_workspace()).is_ok() {
                     wake.wake();
@@ -706,7 +734,9 @@ impl Quireloft {
         let result = match receiver.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err(std::io::Error::other("工作区读取任务已中断")),
+            Err(TryRecvError::Disconnected) => {
+                Err(std::io::Error::other(tr("工作区读取任务已中断")))
+            }
         };
         self.loading_workspace = None;
         self.workspace_loaded = true;
@@ -729,7 +759,11 @@ impl Quireloft {
                 self.restore_errors = notices;
             }
             Err(error) => {
-                self.status = format!("无法读取工作区，现有记录已保留 · {error}");
+                self.status = localized!(
+                    "无法读取工作区，现有记录已保留 · {error}",
+                    "Could not read workspace. Existing records were kept · {error}",
+                    "無法讀取工作區，現有記錄已保留 · {error}"
+                );
                 self.session_write_failed = true;
             }
         }
@@ -773,7 +807,11 @@ impl Quireloft {
         let needed = self.documents.iter().any(OpenDocument::dirty);
         let (ready, error) = self.checkpoints.poll(ui.waker(), needed, busy);
         if let Some(error) = error {
-            self.status = format!("无法自动保存工作区草稿 · {error}");
+            self.status = localized!(
+                "无法自动保存工作区草稿 · {error}",
+                "Could not autosave workspace drafts · {error}",
+                "無法自動保存工作區草稿 · {error}"
+            );
         }
         if ready {
             let snapshot = self.session_snapshot();
@@ -786,24 +824,26 @@ impl Quireloft {
             return;
         }
         let mut selected = None;
-        ui.dialog("recovery").title("待恢复草稿").children(|ui| {
-            ui.text("原件缺失或已更改。可以先导出草稿。").muted();
-            for (index, entry) in self.recovery.iter().enumerate() {
-                ui.row().w_fill().gap(8).children(|ui| {
-                    ui.text(
-                        entry
-                            .path
-                            .file_name()
-                            .unwrap_or(entry.path.as_os_str())
-                            .to_string_lossy(),
-                    )
-                    .w_fill();
-                    if ui.button("导出").outline().clicked() {
-                        selected = Some(index);
-                    }
-                });
-            }
-        });
+        ui.dialog("recovery")
+            .title(tr("待恢复草稿"))
+            .children(|ui| {
+                ui.text(tr("原件缺失或已更改。可以先导出草稿。")).muted();
+                for (index, entry) in self.recovery.iter().enumerate() {
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        ui.text(
+                            entry
+                                .path
+                                .file_name()
+                                .unwrap_or(entry.path.as_os_str())
+                                .to_string_lossy(),
+                        )
+                        .w_fill();
+                        if ui.button(tr("导出")).outline().clicked() {
+                            selected = Some(index);
+                        }
+                    });
+                }
+            });
         if let Some(index) = selected {
             let entry = &self.recovery[index];
             let name = entry
@@ -822,7 +862,7 @@ impl Quireloft {
             ui.show_file_dialog(
                 ("export-draft", index),
                 FileDialog::save_file()
-                    .title("导出草稿")
+                    .title(tr("导出草稿"))
                     .file_name(format!("{name}.recovered.{extension}")),
             );
         }
@@ -838,8 +878,12 @@ impl Quireloft {
                         .and_then(|bytes| files::write_new(path, &bytes)),
                 };
                 self.status = match result {
-                    Ok(()) => "已导出草稿。".into(),
-                    Err(error) => format!("无法导出草稿，请选择新文件名 · {error}"),
+                    Ok(()) => tr("已导出草稿。").into(),
+                    Err(error) => localized!(
+                        "无法导出草稿，请选择新文件名 · {error}",
+                        "Could not export draft. Choose a new file name · {error}",
+                        "無法導出草稿，請選擇新文件名 · {error}"
+                    ),
                 };
             }
         }
@@ -883,13 +927,23 @@ impl Quireloft {
             let wake = ui.waker();
             let open_paths: Vec<_> = self.documents.iter().map(|doc| doc.path.clone()).collect();
             std::thread::spawn(move || {
-                let result = open_entry(&entry, &open_paths)
-                    .map_err(|e| format!("无法打开 {} · {e}", entry.path.display()));
+                let result = open_entry(&entry, &open_paths).map_err(|e| {
+                    localized!(
+                        "无法打开 {} · {e}",
+                        "Could not open {} · {e}",
+                        "無法打開 {} · {e}",
+                        entry.path.display()
+                    )
+                });
                 let _ = tx.send((entry, result));
                 wake.wake();
             });
             self.loading = Some(rx);
-            self.status = format!("正在打开 {filename}…");
+            self.status = localized!(
+                "正在打开 {filename}…",
+                "Opening {filename}…",
+                "正在打開 {filename}…"
+            );
             break;
         }
     }
@@ -918,7 +972,7 @@ impl Quireloft {
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
                 self.loading = None;
-                self.status = "文件加载中断。".into();
+                self.status = tr("文件加载中断。").into();
                 return;
             }
         };
@@ -955,8 +1009,10 @@ impl Quireloft {
                 if let Some(draft) = &entry.draft {
                     match doc.restore(draft) {
                         Ok(()) => entry.draft = None,
-                        Err(error) => self.restore_errors.push(format!(
+                        Err(error) => self.restore_errors.push(localized!(
                             "{} 的草稿仍在恢复记录中 · {error}",
+                            "Draft for {} remains in recovery · {error}",
+                            "{} 的草稿仍在恢復記錄中 · {error}",
                             doc.filename().to_string_lossy()
                         )),
                     }
@@ -1008,7 +1064,9 @@ impl Quireloft {
         self.status.clear();
     }
 
-    fn toolbar(&mut self, ui: &mut Ui<'_>) {
+    fn toolbar(&mut self, ui: &mut Ui<'_>, sidebar_width: f32) {
+        use theme::icon_action;
+
         let theme = ui.theme();
         let restoring = self.workspace_pending() || self.restore_layout.is_some();
         let can_save = self
@@ -1016,130 +1074,87 @@ impl Quireloft {
             .active
             .and_then(|index| self.documents.get(index))
             .is_some_and(|doc| doc.saving.is_none() && doc.can_save());
-        let compact = ui.window_size().0 < 830.0;
+        let recovery = !self.recovery.is_empty();
+        let actions_width = if recovery { 220.0 } else { 190.0 };
+        let inset = if ui.window_maximized() { 0. } else { 6. };
         let (new_note, open, folder, save, save_as, close) = ui
             .row()
             .w_fill()
-            .h(45)
-            .px(10)
-            .gap(4)
+            .h(42)
+            .px(inset)
+            .gap(0)
             .bg(theme.muted)
+            .drag_window()
             .children(|ui| {
-                ui.row().h_fill().pr(8).gap(7).drag_window().children(|ui| {
-                    if let Some(icon) = &self.brand_icon {
-                        ui.image(icon).size(22, 22);
-                    }
-                    ui.text("页间").font_semibold();
-                    if !compact {
-                        ui.text("Quireloft").text_sm().muted();
-                    }
-                });
-                let sidebar_label = if self.library_open {
-                    "收起文件栏"
-                } else {
-                    "显示文件栏"
-                };
-                let sidebar_icon = if self.library_open {
-                    IconName::Sidebar
-                } else {
-                    IconName::SidebarCollapsed
-                };
-                if ui
-                    .button(sidebar_label)
-                    .small()
-                    .ghost()
-                    .icon(sidebar_icon)
-                    .icon_only()
-                    .tooltip(sidebar_label)
-                    .disabled(self.workspace_pending())
-                    .clicked()
-                {
-                    self.library_open = !self.library_open;
-                    ui.request_repaint();
-                }
-                ui.row().w(1).h(19).bg(theme.border).children(|_| {});
-                let new_note = ui
-                    .button("新建")
-                    .small()
-                    .ghost()
-                    .icon(IconName::FilePlus)
-                    .tooltip("新建文档 (Ctrl+N)")
-                    .disabled(restoring)
-                    .clicked();
-                let open = ui
-                    .button("打开文件")
-                    .small()
-                    .outline()
-                    .icon(IconName::FolderOpen)
-                    .tooltip("打开文件 (Ctrl+O)")
-                    .clicked();
-                let folder = ui
-                    .button("打开文件夹")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Folder)
-                    .tooltip("打开文件夹 (Ctrl+Shift+O)")
-                    .disabled(self.workspace_pending());
-                let folder = if compact { folder.icon_only() } else { folder }.clicked();
-                let save = ui
-                    .button("保存")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Save)
-                    .tooltip("保存 (Ctrl+S)")
-                    .disabled(!can_save)
-                    .clicked();
-                let save_as = ui
-                    .button("另存为")
-                    .small()
-                    .ghost()
-                    .tooltip("另存为 (Ctrl+Shift+S)")
-                    .disabled(!can_save)
-                    .clicked();
-                if !self.recovery.is_empty() && ui.button("待恢复草稿").small().outline().clicked()
-                {
-                    ui.open_dialog("recovery");
-                }
-                ui.row().w_fill().h_fill().drag_window().children(|_| {});
-                if ui
-                    .button("最小化窗口")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Minus)
-                    .icon_only()
-                    .tooltip("最小化窗口")
-                    .clicked()
-                {
+                let (new_note, open, folder, save, save_as) = ui
+                    .row()
+                    .w(sidebar_width.max(actions_width))
+                    .h_fill()
+                    .px(7)
+                    .gap(3)
+                    .children(|ui| {
+                        let (sidebar_label, sidebar_icon) = if self.library_open {
+                            (tr("收起文件栏"), IconName::Sidebar)
+                        } else {
+                            (tr("显示文件栏"), IconName::SidebarCollapsed)
+                        };
+                        if icon_action(ui, sidebar_icon, sidebar_label, !self.workspace_pending())
+                            .clicked()
+                        {
+                            self.library_open = !self.library_open;
+                            ui.request_repaint();
+                        }
+                        ui.row().w(1).h(16).bg(theme.border).children(|_| {});
+                        let new_note = icon_action(
+                            ui,
+                            IconName::FilePlus,
+                            tr("新建文档 (Ctrl+N)"),
+                            !restoring,
+                        )
+                        .clicked();
+                        let open =
+                            icon_action(ui, IconName::FileOpen, tr("打开文件 (Ctrl+O)"), true)
+                                .clicked();
+                        let folder = icon_action(
+                            ui,
+                            IconName::FolderOpen,
+                            tr("打开文件夹 (Ctrl+Shift+O)"),
+                            !self.workspace_pending(),
+                        )
+                        .clicked();
+                        let save = icon_action(ui, IconName::Save, tr("保存 (Ctrl+S)"), can_save)
+                            .clicked();
+                        let save_as = icon_action(
+                            ui,
+                            IconName::Download,
+                            tr("另存为 (Ctrl+Shift+S)"),
+                            can_save,
+                        )
+                        .clicked();
+                        if recovery
+                            && icon_action(ui, IconName::History, tr("待恢复草稿"), true).clicked()
+                        {
+                            ui.open_dialog("recovery");
+                        }
+                        (new_note, open, folder, save, save_as)
+                    });
+                self.tab_strip(ui);
+                ui.row().w(13).h_fill().drag_window().children(|_| {});
+                if icon_action(ui, IconName::Minus, tr("最小化窗口"), true).clicked() {
                     ui.minimize_window();
                 }
                 let maximized = ui.window_maximized();
                 let (label, icon) = if maximized {
-                    ("还原窗口", IconName::WindowRestore)
+                    (tr("还原窗口"), IconName::WindowRestore)
                 } else {
-                    ("最大化窗口", IconName::WindowMaximize)
+                    (tr("最大化窗口"), IconName::WindowMaximize)
                 };
-                if ui
-                    .button(label)
-                    .small()
-                    .ghost()
-                    .icon(icon)
-                    .icon_only()
-                    .tooltip(label)
-                    .clicked()
-                {
+                if icon_action(ui, icon, label, true).clicked() {
                     ui.set_window_maximized(!maximized);
                 }
-                let close = ui
-                    .button("关闭窗口")
-                    .small()
-                    .ghost()
-                    .icon(IconName::Close)
-                    .icon_only()
-                    .tooltip("关闭窗口")
-                    .clicked();
+                let close = icon_action(ui, IconName::Close, tr("关闭窗口"), true).clicked();
                 (new_note, open, folder, save, save_as, close)
             });
-        ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
 
         if close {
             if self.close_requested(ui.window()) {
@@ -1148,8 +1163,6 @@ impl Quireloft {
             ui.request_repaint();
             return;
         }
-        self.tab_strip(ui);
-
         let previous = ui.shortcut_pressed(Shortcut::command(Key::Tab).shift());
         if previous || ui.shortcut_pressed(Shortcut::command(Key::Tab)) {
             let tabs = &self.panes.tabs;
@@ -1187,17 +1200,17 @@ impl Quireloft {
                     .unwrap_or(doc.filename())
                     .to_os_string();
                 let mut dialog = FileDialog::save_file().title(match (doc.untitled, conversion) {
-                    (true, _) => "保存新文档",
-                    (_, Some("docx")) => "另存为 Word 文档",
-                    (_, Some("xlsx")) => "另存为 Excel 工作簿",
-                    _ => "另存为",
+                    (true, _) => tr("保存新文档"),
+                    (_, Some("docx")) => tr("另存为 Word 文档"),
+                    (_, Some("xlsx")) => tr("另存为 Excel 工作簿"),
+                    _ => tr("另存为"),
                 });
                 if doc.untitled {
                     name.push(".md");
                     dialog = dialog.filter("Markdown / TXT", &["md", "txt"]);
                 } else {
                     if conversion.is_none() {
-                        name.push(" - 副本");
+                        name.push(tr(" - 副本"));
                     }
                     if let Some(extension) = conversion
                         .map(std::ffi::OsStr::new)
@@ -1224,7 +1237,12 @@ impl Quireloft {
         }
         if let Some(doc) = self.documents.get_mut(active_index) {
             if save && !doc.untitled && doc.start_save(ui.waker(), None) {
-                self.status = format!("正在保存 {}…", doc.filename().to_string_lossy());
+                self.status = localized!(
+                    "正在保存 {}…",
+                    "Saving {}…",
+                    "正在保存 {}…",
+                    doc.filename().to_string_lossy()
+                );
                 ui.request_repaint();
             }
         }
@@ -1259,6 +1277,7 @@ impl Quireloft {
         self.docking.tabs.clear();
         if self.documents.is_empty() {
             self.docking.strip = Rect::default();
+            ui.row().w_fill().h_fill().drag_window().children(|_| {});
             return;
         }
         let theme = ui.theme();
@@ -1266,61 +1285,77 @@ impl Quireloft {
         let reveal = std::mem::take(&mut self.reveal_tab);
         let mut select = None;
         let mut close = None;
-        let ((_, scroll), strip) = ui.column().w_fill().h(36).children_with_response(|ui| ui
-            .scroll()
-            .flex_row()
+        let (_, strip) = ui
+            .stack()
             .w_fill()
-            .h(36)
-            .px(8)
-            .gap(workspace_view::TAB_GAP)
-            .bg(theme.muted)
+            .h(38)
+            .overflow_hidden()
             .children_with_response(|ui| {
-                for (slot_index, &index) in self.panes.tabs.iter().enumerate() {
-                    let doc = &self.documents[index];
-                    let active = self.panes.active == Some(index);
-                    let on_pane = visible.contains(&index);
-                    let dragged = self.docking.dragged_in_strip(ui) == Some(index);
-                    let shift = self.docking.tab_destination_offset(slot_index);
-                    let offset = self.docking.tab_offset(ui, index) + shift;
-                    let (_, slot) = ui
-                        .row()
-                        .w(workspace_view::TAB_WIDTH)
-                        .h(30)
-                        .children_with_response(|ui| {
-                            ui.row()
-                                .w_fill()
-                                .h_fill()
-                                .offset(offset, 0.)
-                                .opacity(if dragged { 0.22 } else { 1. })
-                                .children(|ui| {
-                                    let (tab, dismiss) = tab_card(ui, doc, active, on_pane, false);
-                                    self.docking.begin(ui, &tab, index, false);
-                                    if reveal && active && !self.docking.moving(ui) {
-                                        ui.scroll_into_view(&tab);
-                                    }
-                                    if tab.hovered() && !ui.input().down {
-                                        ui.tooltip(&tab, doc.path.display());
-                                    }
-                                    if tab.clicked() && !self.docking.moving(ui) {
-                                        select = Some(index);
-                                    }
-                                    if tab.middle_clicked()
-                                        || dismiss.middle_clicked()
-                                        || dismiss.clicked()
-                                    {
-                                        close = Some(index);
-                                    }
+                let (_, scroll) = ui
+                    .scroll()
+                    .flex_row()
+                    .w_fill()
+                    .h(38)
+                    .px(6)
+                    .gap(workspace_view::TAB_GAP)
+                    .bg(theme.muted)
+                    .children_with_response(|ui| {
+                        for (slot_index, &index) in self.panes.tabs.iter().enumerate() {
+                            let doc = &self.documents[index];
+                            let active = self.panes.active == Some(index);
+                            let on_pane = visible.contains(&index);
+                            let dragged = self.docking.dragged_in_strip(ui) == Some(index);
+                            let shift = self.docking.tab_destination_offset(slot_index);
+                            let offset = self.docking.tab_offset(ui, index) + shift;
+                            let (_, slot) = ui
+                                .row()
+                                .w(workspace_view::TAB_WIDTH)
+                                .h(30)
+                                .children_with_response(|ui| {
+                                    ui.row()
+                                        .w_fill()
+                                        .h_fill()
+                                        .offset(offset, 0.)
+                                        .opacity(if dragged { 0.22 } else { 1. })
+                                        .children(|ui| {
+                                            let (tab, dismiss) =
+                                                tab_card(ui, doc, active, on_pane, false);
+                                            self.docking.begin(ui, &tab, index, false);
+                                            if tab.hovered() && !ui.input().down {
+                                                ui.tooltip(&tab, doc.path.display());
+                                            }
+                                            if tab.clicked() && !self.docking.moving(ui) {
+                                                select = Some(index);
+                                            }
+                                            if tab.middle_clicked()
+                                                || dismiss.middle_clicked()
+                                                || dismiss.clicked()
+                                            {
+                                                close = Some(index);
+                                            }
+                                        });
                                 });
-                        });
-                    self.docking.tabs.push((index, slot.rect()));
-                    if slot.middle_clicked() {
-                        close = Some(index);
-                    }
-                }
-            }));
+                            if reveal && active && !self.docking.moving(ui) {
+                                ui.scroll_into_view(&slot);
+                            }
+                            self.docking.tabs.push((index, slot.rect()));
+                            if slot.middle_clicked() {
+                                close = Some(index);
+                            }
+                        }
+                    });
+                self.docking.strip = scroll.rect();
+                self.docking.scroll_tabs(ui, &scroll);
+                let scrolled = ui.scroll_offset(&scroll);
+                let remaining = self
+                    .docking
+                    .tabs
+                    .last()
+                    .map_or(0.0, |(_, last)| last.right() + 6.0 - scroll.rect().right());
+                workspace_view::tab_fade(ui, theme.muted, scrolled, false);
+                workspace_view::tab_fade(ui, theme.muted, remaining, true);
+            });
         self.docking.strip = strip.rect();
-        self.docking.scroll_tabs(ui, &scroll);
-        ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
         if let Some(index) = select {
             self.select_tab(index);
             ui.request_repaint();
@@ -1368,7 +1403,7 @@ impl Quireloft {
         else {
             return;
         };
-        self.status = "正在准备打印预览…".into();
+        self.status = tr("正在准备打印预览…").into();
         let (tx, rx) = mpsc::channel();
         let wake = ui.waker();
         self.preparing_print = Some(rx);
@@ -1404,24 +1439,28 @@ impl Quireloft {
                         .and_then(|save| save.destination.as_ref())
                         == Some(&path)
             }) {
-                return Err("目标文件已在另一个标签中打开或正在保存。".into());
+                return Err(tr("目标文件已在另一个标签中打开或正在保存。").into());
             }
             if self.documents[index].start_save(ui.waker(), Some(path)) {
                 Ok(())
             } else {
-                Err("当前文件还不能另存。".into())
+                Err(tr("当前文件还不能另存。").into())
             }
         });
         self.status = match result {
-            Ok(()) => "正在另存文件…".into(),
-            Err(error) => format!("无法另存 · {error}"),
+            Ok(()) => tr("正在另存文件…").into(),
+            Err(error) => localized!(
+                "无法另存 · {error}",
+                "Could not save as · {error}",
+                "無法另存 · {error}"
+            ),
         };
         ui.request_repaint();
     }
 
     fn start_print(&mut self, ui: &Ui<'_>, job: print::Job) {
         self.print_task(ui, move || {
-            print::submit(job).map(|sent| sent.then_some("已提交打印作业。"))
+            print::submit(job).map(|sent| sent.then_some(tr("已提交打印作业。")))
         });
     }
 
@@ -1443,7 +1482,7 @@ impl Quireloft {
         if let Some(preparing) = &self.preparing_print {
             let result = match preparing.try_recv() {
                 Ok(result) => Some(result),
-                Err(TryRecvError::Disconnected) => Some(Err("打印准备任务已中断。".into())),
+                Err(TryRecvError::Disconnected) => Some(Err(tr("打印准备任务已中断。").into())),
                 Err(TryRecvError::Empty) => None,
             };
             if let Some(result) = result {
@@ -1454,7 +1493,13 @@ impl Quireloft {
                         self.print_settings = Some(print_settings::PrintSettings::new(source));
                         ui.open_dialog(print_settings::DIALOG);
                     }
-                    Err(error) => self.status = format!("无法准备打印 · {error}"),
+                    Err(error) => {
+                        self.status = localized!(
+                            "无法准备打印 · {error}",
+                            "Could not prepare print job · {error}",
+                            "無法準備列印 · {error}"
+                        )
+                    }
                 }
             }
         }
@@ -1464,7 +1509,7 @@ impl Quireloft {
         match settings.show(ui, self.printing.is_some()) {
             Some(print_settings::Action::Print(job)) => self.start_print(ui, job),
             Some(print_settings::Action::Export(job, path)) => self.print_task(ui, move || {
-                job.export(&path).map(|()| Some("已导出打印版 PDF。"))
+                job.export(&path).map(|()| Some(tr("已导出打印版 PDF。")))
             }),
             None => {}
         }
@@ -1473,15 +1518,10 @@ impl Quireloft {
         }
     }
 
-    fn workspace(&mut self, ui: &mut Ui<'_>) {
+    fn sidebar_width(&mut self, ui: &mut Ui<'_>) -> f32 {
         if std::mem::take(&mut self.library.sidebar_requested) {
             self.library_open = true;
         }
-        let active_path = self
-            .panes
-            .active
-            .map(|index| self.documents[index].path.clone());
-        let theme = ui.theme();
         let panel = library::SIDEBAR_WIDTH + 1.;
         let target = if self.library_open { 1. } else { 0. };
         let reduce_motion = self.reduce_motion();
@@ -1491,7 +1531,16 @@ impl Quireloft {
             target,
             Motion::new(motion).cubic_bezier(0.32, 0.72, 0., 1.),
         );
-        let sidebar_width = (panel * shown * ui.scale_factor()).round() / ui.scale_factor();
+        (panel * shown * ui.scale_factor()).round() / ui.scale_factor()
+    }
+
+    fn workspace(&mut self, ui: &mut Ui<'_>, sidebar_width: f32) {
+        let active_path = self
+            .panes
+            .active
+            .map(|index| self.documents[index].path.clone());
+        let theme = ui.theme();
+        let reduce_motion = self.reduce_motion();
         let work_width = ui.available_width() - sidebar_width;
         let mut opened = None;
         let library_open = self.library_open;
@@ -1557,22 +1606,22 @@ impl Quireloft {
                         .text_color(theme.accent);
                 });
             ui.heading(if restoring {
-                "正在恢复工作区…"
+                tr("正在恢复工作区…")
             } else {
-                "暂无打开的文档"
+                tr("暂无打开的文档")
             });
             if !restoring {
-                ui.text("拖入文件，或按 Ctrl+O 打开。").muted();
+                ui.text(tr("拖入文件，或按 Ctrl+O 打开。")).muted();
                 ui.row().gap(6).children(|ui| {
                     if ui
-                        .button("打开文件")
+                        .button(tr("打开文件"))
                         .primary()
                         .icon(IconName::FolderOpen)
                         .clicked()
                     {
                         self.picker.files(ui);
                     }
-                    if ui.button("打开文件夹").outline().clicked() {
+                    if ui.button(tr("打开文件夹")).outline().clicked() {
                         self.picker.folder(ui, self.library.folder());
                     }
                 });
@@ -1608,9 +1657,9 @@ impl Quireloft {
                         .text_color(badge.fg);
                 });
                 let state = if doc.saving.is_some() {
-                    " · 正在保存"
+                    tr(" · 正在保存")
                 } else if doc.dirty() {
-                    " · 未保存"
+                    tr(" · 未保存")
                 } else {
                     ""
                 };
@@ -1619,56 +1668,59 @@ impl Quireloft {
                     .truncate()
                     .w_fill();
                 let copy = workbook_loaded.is_some_and(|loaded| {
-                    ui.button("复制选区")
+                    ui.button(tr("复制选区"))
                         .small()
                         .ghost()
                         .icon(IconName::Copy)
                         .icon_only()
-                        .tooltip("复制选区")
+                        .tooltip(tr("复制选区"))
                         .disabled(!loaded)
                         .clicked()
                 });
                 let print = can_print
                     && ui
-                        .button("打印")
+                        .button(tr("打印"))
                         .small()
                         .ghost()
                         .icon(IconName::Printer)
-                        .tooltip("打印 (Ctrl+P)")
+                        .icon_only()
+                        .tooltip(tr("打印 (Ctrl+P)"))
                         .disabled(self.printing.is_some() || self.preparing_print.is_some())
                         .clicked();
                 let merge = pdf
-                    && ui
-                        .button("合并 PDF")
-                        .small()
-                        .ghost()
-                        .disabled(self.pdf_merge.is_some())
-                        .clicked();
+                    && theme::icon_action(
+                        ui,
+                        IconName::Layers,
+                        tr("合并 PDF"),
+                        self.pdf_merge.is_none(),
+                    )
+                    .clicked();
                 let export = pdf
-                    && ui
-                        .button("PDF 导出")
-                        .small()
-                        .ghost()
-                        .disabled(self.pdf_export.is_some())
-                        .clicked();
+                    && theme::icon_action(
+                        ui,
+                        IconName::ArrowUpRight,
+                        tr("PDF 导出"),
+                        self.pdf_export.is_none(),
+                    )
+                    .clicked();
                 let mut split = None;
                 if can_split {
                     let horizontal = ui
-                        .button("左右分屏")
+                        .button(tr("左右分屏"))
                         .small()
                         .ghost()
                         .icon(IconName::PanelRight)
                         .icon_only()
-                        .tooltip("左右分屏 · 也可拖动标签到窗格边缘")
+                        .tooltip(tr("左右分屏 · 也可拖动标签到窗格边缘"))
                         .disabled(candidate.is_none())
                         .clicked();
                     let vertical = ui
-                        .button("上下分屏")
+                        .button(tr("上下分屏"))
                         .small()
                         .ghost()
                         .icon(IconName::PanelBottom)
                         .icon_only()
-                        .tooltip("上下分屏 · 也可拖动标签到窗格边缘")
+                        .tooltip(tr("上下分屏 · 也可拖动标签到窗格边缘"))
                         .disabled(candidate.is_none())
                         .clicked();
                     if horizontal || vertical {
@@ -1681,6 +1733,7 @@ impl Quireloft {
                 }
                 ui.key(("view-mode", active), |ui| match &mut doc.content {
                     Document::Text(text) => text.view_controls(ui),
+                    Document::PagedText(text) => text.view_controls(ui),
                     Document::Csv(csv) => csv.view_controls(ui),
                     Document::Office(office) => office.view_controls(ui),
                     _ => {}
@@ -1735,7 +1788,7 @@ impl Quireloft {
         if view.zoomed {
             view.leaf(ui, view.focus, width);
         } else if let Some(root) = &mut self.panes.root {
-            view.show(ui, root, width, height - 154.0);
+            view.show(ui, root, width, height - 112.0);
         }
         match view.action {
             Some(PaneAction::Focus(index)) if self.panes.active != Some(index) => {
@@ -1766,7 +1819,6 @@ fn tab_card(
 ) -> (cpui::Response, cpui::Response) {
     let theme = ui.theme();
     let name = doc.filename().to_string_lossy();
-    let badge = theme::format_badge(&doc.path, doc.untitled, &theme);
     let bg = if floating {
         theme.surface.mix(theme.accent, 0.10)
     } else if active {
@@ -1802,9 +1854,7 @@ fn tab_card(
                             .bg(theme.warning)
                             .children(|_| {});
                     } else {
-                        ui.icon(theme::file_icon(&badge.label))
-                            .size(14)
-                            .text_color(badge.fg);
+                        theme::file_icon(ui, &doc.path, false);
                     }
                     let label = ui.text(&*name).text_sm().w_fill().truncate();
                     if active {
@@ -1815,7 +1865,7 @@ fn tab_card(
                 });
                 button
             });
-            let label = format!("关闭 {name}");
+            let label = localized!("关闭 {name}", "Close {name}", "關閉 {name}");
             let dismiss = ui
                 .button(&label)
                 .small()
@@ -1904,24 +1954,33 @@ impl PaneView<'_> {
                         })
                         .children(|ui| {
                             let title = ui.stack().w_fill().h(26).children(|ui| {
-                                let title = ui.button("").small().ghost().w_fill()
-                                    .aria_label(&*name).response();
+                                let title = ui
+                                    .button("")
+                                    .small()
+                                    .ghost()
+                                    .w_fill()
+                                    .aria_label(&*name)
+                                    .response();
                                 ui.row().h(26).w_fill().px(4).children(|ui| {
                                     let label = ui.text(&*name).text_sm().w_fill().truncate();
-                                    if focused { label.font_semibold(); } else { label.muted(); }
+                                    if focused {
+                                        label.font_semibold();
+                                    } else {
+                                        label.muted();
+                                    }
                                 });
                                 title
                             });
                             if !self.zoomed {
                                 self.docking.begin(ui, &title, index, true);
                                 if title.hovered() && !ui.input().down {
-                                    ui.tooltip(&title, "拖动窗格到中央交换，或拖到边缘分屏");
+                                    ui.tooltip(&title, tr("拖动窗格到中央交换，或拖到边缘分屏"));
                                 }
                             }
                             let (label, icon) = if self.zoomed {
-                                ("还原窗格", IconName::WindowRestore)
+                                (tr("还原窗格"), IconName::WindowRestore)
                             } else {
-                                ("放大窗格", IconName::WindowMaximize)
+                                (tr("放大窗格"), IconName::WindowMaximize)
                             };
                             if ui
                                 .button(label)
@@ -1934,12 +1993,12 @@ impl PaneView<'_> {
                             {
                                 Some(PaneAction::Zoom(index))
                             } else if ui
-                                .button("收起窗格")
+                                .button(tr("收起窗格"))
                                 .small()
                                 .ghost()
                                 .icon(IconName::Close)
                                 .icon_only()
-                                .tooltip("收起窗格，保留标签")
+                                .tooltip(tr("收起窗格，保留标签"))
                                 .clicked()
                             {
                                 Some(PaneAction::Close(index))
@@ -1975,6 +2034,7 @@ impl PaneView<'_> {
                         self.status,
                         self.find && focused,
                         zoom_action,
+                        focused,
                     );
                 });
                 if let Some(mut pinch) = ui.pinch_on(&body) {
@@ -1995,6 +2055,12 @@ impl PaneView<'_> {
 impl Quireloft {
     fn status_bar(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        let path = self
+            .panes
+            .active
+            .and_then(|index| self.documents.get(index))
+            .filter(|doc| !doc.untitled)
+            .map(|doc| doc.path.clone());
         ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
         ui.row()
             .w_fill()
@@ -2003,6 +2069,17 @@ impl Quireloft {
             .gap(4)
             .bg(theme.muted)
             .children(|ui| {
+                let picked = ui.key(&path, |ui| self.library.breadcrumbs(ui, path.as_deref()));
+                match picked {
+                    Some(library::BreadcrumbAction::Open(path)) => {
+                        self.queued.push_back(path);
+                        ui.request_repaint();
+                    }
+                    Some(library::BreadcrumbAction::Browse(folder)) => {
+                        self.library.browse_folder(ui, folder)
+                    }
+                    None => {}
+                }
                 let status = if self.status.is_empty() {
                     self.panes
                         .active
@@ -2051,7 +2128,7 @@ impl Quireloft {
                             .button(format_args!("{:.0}%", zoom * 100.0))
                             .small()
                             .ghost()
-                            .tooltip("恢复 100% (Ctrl+0)")
+                            .tooltip(tr("恢复 100% (Ctrl+0)"))
                             .clicked()
                         {
                             doc.zoom_action = Some(ZoomAction::Reset);
@@ -2063,12 +2140,12 @@ impl Quireloft {
                 }
                 let has_update = self.updater.available();
                 let label = if has_update {
-                    "设置 · 有可用更新"
+                    tr("设置 · 有可用更新")
                 } else {
-                    "设置"
+                    tr("设置")
                 };
                 if ui
-                    .button("设置")
+                    .button(tr("设置"))
                     .small()
                     .ghost()
                     .icon(IconName::Gear)
@@ -2097,210 +2174,203 @@ impl Quireloft {
         let (mut update, mut restart, mut close, mut license, mut changed) =
             (None, false, false, false, false);
         let theme = ui.theme();
-        let (width, height) = ui.window_size();
-        let inset = (width - 900.).max(0.) / 2.;
+        let height = (ui.window_size().1 - 112.0).clamp(230.0, 350.0);
         let writable = self.store.is_some();
-        ui.sheet(SETTINGS)
-            .side(cpui::Side::Bottom)
-            .size(height - 28.)
-            .children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .px(inset)
-                    .gap(18)
-                    .items_start()
-                    .children(|ui| {
-                        ui.column()
-                            .w((width * 0.24).clamp(130., 205.))
-                            .h(height - 96.)
-                            .p(9)
-                            .gap(6)
-                            .rounded(8)
-                            .bg(theme.muted)
-                            .children(|ui| {
-                                ui.text_input(&mut self.settings_query)
-                                    .w_fill()
-                                    .small()
-                                    .placeholder("搜索设置")
-                                    .clearable();
-                                let query = self.settings_query.trim().to_lowercase();
-                                let pages: Vec<_> = SettingsPage::ALL
-                                    .into_iter()
-                                    .filter(|page| page.matches(&query))
-                                    .collect();
-                                if !pages.is_empty() && !pages.contains(&self.settings_page) {
-                                    self.settings_page = pages[0];
-                                }
-                                for page in pages {
-                                    let selected = self.settings_page == page;
-                                    ui.stack()
-                                        .w_fill()
-                                        .h(32)
-                                        .rounded(5)
-                                        .bg(if selected {
-                                            theme.secondary
-                                        } else {
-                                            theme.muted
-                                        })
-                                        .children(|ui| {
-                                            let hit = ui
-                                                .button("")
-                                                .ghost()
-                                                .w_fill()
-                                                .aria_label(page.label())
-                                                .response();
-                                            ui.row().w_fill().h(32).px(10).gap(8).children(|ui| {
-                                                ui.icon(page.icon()).size(15);
-                                                ui.text(page.label()).text_sm();
-                                            });
-                                            if hit.clicked() {
-                                                self.settings_page = page;
-                                                ui.request_repaint();
-                                            }
-                                        });
-                                }
-                            });
-                        ui.column().w_fill().gap(10).children(|ui| {
-                            ui.row().w_fill().h(28).gap(6).children(|ui| {
-                                ui.text("设置").muted();
-                                ui.icon(IconName::ChevronRight).size(13);
-                                ui.text(self.settings_page.label()).font_semibold();
-                                ui.spacer();
-                                close = ui
-                                    .button("关闭设置")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .icon_only()
-                                    .clicked();
-                            });
+        ui.dialog(SETTINGS).children(|ui| {
+            ui.row().w_fill().h(28).gap(6).children(|ui| {
+                ui.heading(tr("设置"));
+                ui.spacer();
+                close = theme::icon_action(ui, IconName::Close, tr("关闭设置"), true).clicked();
+            });
+            ui.row()
+                .w_fill()
+                .h(height)
+                .gap(14)
+                .items_start()
+                .children(|ui| {
+                    ui.column()
+                        .w(124)
+                        .h_fill()
+                        .p(6)
+                        .gap(4)
+                        .rounded(8)
+                        .bg(theme.muted)
+                        .children(|ui| {
+                            ui.text_input(&mut self.settings_query)
+                                .w_fill()
+                                .small()
+                                .placeholder(tr("搜索设置"))
+                                .clearable();
                             let query = self.settings_query.trim().to_lowercase();
-                            if !SettingsPage::ALL.iter().any(|page| page.matches(&query)) {
-                                ui.text("没有匹配的设置").muted();
-                                return;
+                            let pages: Vec<_> = SettingsPage::ALL
+                                .into_iter()
+                                .filter(|page| page.matches(&query))
+                                .collect();
+                            if !pages.is_empty() && !pages.contains(&self.settings_page) {
+                                self.settings_page = pages[0];
                             }
-                            ui.key(self.settings_page.label(), |ui| {
-                                ui.scroll()
-                                    .w_fill()
-                                    .h((height - 145.).max(190.))
-                                    .pr(7)
-                                    .gap(10)
-                                    .children(|ui| match self.settings_page {
-                                        SettingsPage::General => {
-                                            ui.text("启动").text_sm().muted();
-                                            ui.column()
-                                                .w_fill()
-                                                .gap(6)
-                                                .disabled(!writable)
-                                                .children(|ui| {
-                                                    changed |= settings::preferences_row(
-                                                        ui,
-                                                        "恢复上次工作区",
-                                                        "启动时重新打开上次的标签和目录",
-                                                        &mut self.preferences.restore_workspace,
-                                                    );
-                                                    changed |= settings::preferences_row(
-                                                        ui,
-                                                        "启动时显示文件栏",
-                                                        "打开应用时展开左侧文件栏",
-                                                        &mut self.preferences.show_library,
-                                                    );
-                                                });
-                                        }
-                                        SettingsPage::Appearance => {
-                                            ui.column().w_fill().disabled(!writable).children(
-                                                |ui| {
-                                                    changed |= settings::preferences_row(
-                                                        ui,
-                                                        "减少动画",
-                                                        "简化文件栏和标签的过渡效果",
-                                                        &mut self.preferences.reduce_motion,
-                                                    );
-                                                },
-                                            );
-                                            restart = self.app_icon.show(ui);
-                                        }
-                                        SettingsPage::Shortcuts => settings::shortcuts(ui),
-                                        SettingsPage::About => {
-                                            ui.column()
-                                                .w_fill()
-                                                .items_center()
-                                                .gap(6)
-                                                .p(14)
-                                                .rounded(8)
-                                                .bg(theme.muted)
-                                                .children(|ui| {
-                                                    if let Some(icon) = &self.brand_icon {
-                                                        ui.image(icon)
-                                                            .size(52, 52)
-                                                            .alt("Quireloft");
-                                                    }
-                                                    ui.heading("页间 Quireloft");
-                                                    ui.text(format_args!(
-                                                        "版本 {} · {}",
-                                                        env!("CARGO_PKG_VERSION"),
-                                                        std::env::consts::ARCH
-                                                    ))
-                                                    .text_sm()
-                                                    .muted();
-                                                });
-                                            ui.text("更新").text_sm().muted();
-                                            ui.row()
-                                                .w_fill()
-                                                .p(12)
-                                                .gap(10)
-                                                .rounded(8)
-                                                .bg(theme.muted)
-                                                .children(|ui| {
-                                                    ui.text("软件更新").w_fill();
-                                                    update = self.updater.show(ui);
-                                                });
-                                            ui.text("链接").text_sm().muted();
-                                            ui.column()
-                                                .w_fill()
-                                                .px(12)
-                                                .rounded(8)
-                                                .bg(theme.muted)
-                                                .children(|ui| {
-                                                    ui.row().w_fill().h(38).gap(8).children(|ui| {
-                                                        ui.text("GitHub").w_fill();
-                                                        if ui
-                                                            .button(update::REPOSITORY)
-                                                            .small()
-                                                            .ghost()
-                                                            .icon_end(IconName::ArrowUpRight)
-                                                            .clicked()
-                                                        {
-                                                            if let Err(error) =
-                                                                settings::open_repository()
-                                                            {
-                                                                self.status = format!(
-                                                                    "无法打开 GitHub · {error}"
-                                                                );
-                                                            }
-                                                        }
-                                                    });
-                                                    ui.separator();
-                                                    ui.row().w_fill().h(38).gap(8).children(|ui| {
-                                                        ui.text("开源许可").w_fill();
-                                                        license = ui
-                                                            .button("GPL-3.0-or-later")
-                                                            .small()
-                                                            .ghost()
-                                                            .icon_end(IconName::ChevronRight)
-                                                            .clicked();
-                                                    });
-                                                });
-                                        }
+                            for page in pages {
+                                let selected = self.settings_page == page;
+                                let row = ui.stack().w_fill().h(29).rounded(5);
+                                let row = if selected {
+                                    row.bg(theme.secondary)
+                                } else {
+                                    row
+                                };
+                                row.children(|ui| {
+                                    let hit = ui
+                                        .button("")
+                                        .small()
+                                        .ghost()
+                                        .w_fill()
+                                        .aria_label(page.label())
+                                        .response();
+                                    ui.row().w_fill().h(29).px(7).gap(6).children(|ui| {
+                                        ui.icon(page.icon()).size(14);
+                                        ui.text(page.label()).text_sm().w_fill().truncate();
                                     });
+                                    if hit.clicked() {
+                                        self.settings_page = page;
+                                        ui.request_repaint();
+                                    }
+                                });
+                            }
+                        });
+                    ui.column().w_fill().h_fill().gap(8).children(|ui| {
+                        let query = self.settings_query.trim().to_lowercase();
+                        if !SettingsPage::ALL.iter().any(|page| page.matches(&query)) {
+                            ui.text(tr("没有匹配的设置")).muted();
+                            return;
+                        }
+                        ui.text(self.settings_page.label()).font_semibold();
+                        ui.key(self.settings_page as u8, |ui| {
+                            ui.scroll().w_fill().h_fill().pr(4).gap(8).children(|ui| {
+                                match self.settings_page {
+                                    SettingsPage::General => {
+                                        changed |= settings::language_row(
+                                            ui,
+                                            &mut self.preferences.language,
+                                            writable,
+                                        );
+                                        ui.text(tr("启动")).text_sm().muted();
+                                        ui.column().w_fill().gap(6).disabled(!writable).children(
+                                            |ui| {
+                                                changed |= settings::preferences_row(
+                                                    ui,
+                                                    tr("恢复上次工作区"),
+                                                    tr("启动时重新打开上次的标签和目录"),
+                                                    &mut self.preferences.restore_workspace,
+                                                );
+                                                changed |= settings::preferences_row(
+                                                    ui,
+                                                    tr("启动时显示文件栏"),
+                                                    tr("打开应用时展开左侧文件栏"),
+                                                    &mut self.preferences.show_library,
+                                                );
+                                            },
+                                        );
+                                    }
+                                    SettingsPage::Appearance => {
+                                        ui.column().w_fill().disabled(!writable).children(|ui| {
+                                            changed |= settings::preferences_row(
+                                                ui,
+                                                tr("减少动画"),
+                                                tr("简化文件栏和标签的过渡效果"),
+                                                &mut self.preferences.reduce_motion,
+                                            );
+                                        });
+                                        restart = self.app_icon.show(ui);
+                                    }
+                                    SettingsPage::Shortcuts => settings::shortcuts(ui),
+                                    SettingsPage::About => {
+                                        ui.column()
+                                            .w_fill()
+                                            .items_center()
+                                            .gap(6)
+                                            .p(14)
+                                            .rounded(8)
+                                            .bg(theme.muted)
+                                            .children(|ui| {
+                                                if let Some(icon) = &self.brand_icon {
+                                                    ui.image(icon).size(52, 52).alt("Quireloft");
+                                                }
+                                                ui.heading(tr("页间 Quireloft"));
+                                                ui.text(localized!(
+                                                    "版本 {} · {}",
+                                                    "Version {} · {}",
+                                                    "版本 {} · {}",
+                                                    env!("CARGO_PKG_VERSION"),
+                                                    std::env::consts::ARCH
+                                                ))
+                                                .text_sm()
+                                                .muted();
+                                            });
+                                        ui.text(tr("更新")).text_sm().muted();
+                                        ui.row()
+                                            .w_fill()
+                                            .p(12)
+                                            .gap(10)
+                                            .rounded(8)
+                                            .bg(theme.muted)
+                                            .children(|ui| {
+                                                ui.text(tr("软件更新")).w_fill();
+                                                update = self.updater.show(ui);
+                                            });
+                                        ui.text(tr("链接")).text_sm().muted();
+                                        ui.column()
+                                            .w_fill()
+                                            .px(12)
+                                            .rounded(8)
+                                            .bg(theme.muted)
+                                            .children(|ui| {
+                                                ui.row().w_fill().h(38).gap(8).children(|ui| {
+                                                    ui.text("GitHub").w_fill();
+                                                    if ui
+                                                        .button(update::REPOSITORY)
+                                                        .small()
+                                                        .ghost()
+                                                        .icon_end(IconName::ArrowUpRight)
+                                                        .clicked()
+                                                    {
+                                                        if let Err(error) =
+                                                            settings::open_repository()
+                                                        {
+                                                            self.status = localized!(
+                                                                "无法打开 GitHub · {error}",
+                                                                "Could not open GitHub · {error}",
+                                                                "無法打開 GitHub · {error}"
+                                                            );
+                                                        }
+                                                    }
+                                                });
+                                                ui.separator();
+                                                ui.row().w_fill().h(38).gap(8).children(|ui| {
+                                                    ui.text(tr("开源许可")).w_fill();
+                                                    license = ui
+                                                        .button("GPL-3.0-or-later")
+                                                        .small()
+                                                        .ghost()
+                                                        .icon_end(IconName::ChevronRight)
+                                                        .clicked();
+                                                });
+                                            });
+                                    }
+                                }
                             });
                         });
                     });
-            });
+                });
+        });
         if changed {
+            self.preferences.language.activate();
+            ui.set_title(locale::tr(WINDOW_TITLE));
             if let Some(store) = &self.store {
                 if let Err(error) = self.preferences.save(store.directory()) {
-                    self.status = format!("无法保存设置 · {error}");
+                    self.status = localized!(
+                        "无法保存设置 · {error}",
+                        "Could not save settings · {error}",
+                        "無法保存設定 · {error}"
+                    );
                 }
             }
             ui.request_repaint();
@@ -2323,6 +2393,7 @@ fn document_ui(
     status: &mut String,
     find_shortcut: bool,
     zoom_action: Option<ZoomAction>,
+    focused: bool,
 ) {
     let tag = index as u32;
     let zoom = doc.zoom;
@@ -2339,14 +2410,16 @@ fn document_ui(
         }
         Document::Preview(preview) => preview.show(ui, tag, find_shortcut, zoom_action),
         Document::Tiff(tiff) => tiff.show(ui, tag, &doc.path, &doc.version, status, zoom_action),
-        Document::Office(office) => office.show(ui, &doc.path, &doc.version, find_shortcut, zoom),
+        Document::Office(office) => {
+            office.show(ui, &doc.path, &doc.version, find_shortcut, zoom, focused)
+        }
         Document::Cad(cad) => cad.show(ui, tag, zoom_action),
         Document::Saving => {
             ui.column().fill().center().children(|ui| {
                 ui.text(if doc.saving.is_some() {
-                    "正在保存此文件…"
+                    tr("正在保存此文件…")
                 } else {
-                    "请重新打开此文件。"
+                    tr("请重新打开此文件。")
                 })
                 .muted();
             });
@@ -2369,7 +2442,11 @@ impl App for Quireloft {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    self.status = format!("无法接收外部打开请求 · {error}");
+                    self.status = localized!(
+                        "无法接收外部打开请求 · {error}",
+                        "Could not receive external file requests · {error}",
+                        "無法接收外部打開請求 · {error}"
+                    );
                     self.launch_inbox = None;
                 }
             }
@@ -2382,10 +2459,14 @@ impl App for Quireloft {
                 self.status = match result {
                     Ok(true) => {
                         self.library.remember_file(&doc.path);
-                        format!("已另存 {name}")
+                        localized!("已另存 {name}", "Saved a copy as {name}", "已另存 {name}")
                     }
-                    Ok(false) => format!("已保存 {name}"),
-                    Err(error) => format!("无法保存 {name} · {error}"),
+                    Ok(false) => localized!("已保存 {name}", "Saved {name}", "已保存 {name}"),
+                    Err(error) => localized!(
+                        "无法保存 {name} · {error}",
+                        "Could not save {name} · {error}",
+                        "無法保存 {name} · {error}"
+                    ),
                 };
             }
         }
@@ -2395,13 +2476,17 @@ impl App for Quireloft {
                     self.printing = None;
                     self.status = match result {
                         Ok(Some(message)) => message.into(),
-                        Ok(None) => "已取消打印。".into(),
-                        Err(error) => format!("打印或导出失败 · {error}"),
+                        Ok(None) => tr("已取消打印。").into(),
+                        Err(error) => localized!(
+                            "打印或导出失败 · {error}",
+                            "Could not print or export · {error}",
+                            "列印或導出失敗 · {error}"
+                        ),
                     };
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.printing = None;
-                    self.status = "打印任务中断。".into();
+                    self.status = tr("打印任务中断。").into();
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -2421,10 +2506,10 @@ impl App for Quireloft {
             ui.open_dialog("discard");
         }
         if ui
-            .alert_dialog("discard", "有未保存的更改")
-            .description("继续后会丢弃关闭文件中的未保存修改。")
-            .cancel("返回")
-            .confirm("丢弃更改")
+            .alert_dialog("discard", tr("有未保存的更改"))
+            .description(tr("继续后会丢弃关闭文件中的未保存修改。"))
+            .cancel(tr("返回"))
+            .confirm(tr("丢弃更改"))
             .danger()
             .confirmed()
         {
@@ -2449,7 +2534,8 @@ impl App for Quireloft {
             }
         }
         ui.column().fill().children(|ui| {
-            self.toolbar(ui);
+            let sidebar_width = self.sidebar_width(ui);
+            self.toolbar(ui, sidebar_width);
             let inset = if ui.window_maximized() { 0. } else { 6. };
             ui.column().fill().px(inset).bg(theme.muted).children(|ui| {
                 ui.column()
@@ -2457,7 +2543,7 @@ impl App for Quireloft {
                     .rounded(if inset > 0. { 8. } else { 0. })
                     .border(if inset > 0. { 1. } else { 0. }, theme.border)
                     .overflow_hidden()
-                    .children(|ui| self.workspace(ui));
+                    .children(|ui| self.workspace(ui, sidebar_width));
             });
             let visible = self.panes.visible();
             let mut released = false;
@@ -2473,6 +2559,8 @@ impl App for Quireloft {
                         }
                         Document::Tiff(tiff) => released |= tiff.release_hidden(),
                         Document::Text(text) => released |= text.release_hidden_preview(),
+                        Document::PagedText(text) => released |= text.release_hidden_preview(),
+                        Document::Cad(cad) => cad.release_hidden(),
                         _ => {}
                     }
                 }
@@ -2496,7 +2584,7 @@ impl App for Quireloft {
                 return;
             }
             if self.store.is_none() || self.session_write_failed {
-                self.status = "无法保存工作区，请处理后再更新。".into();
+                self.status = tr("无法保存工作区，请处理后再更新。").into();
             }
             self.updater.restore(update);
         }
@@ -2510,14 +2598,19 @@ impl App for Quireloft {
                 return;
             }
             self.app_icon.report(if self.session_write_failed {
-                "无法保存工作区，请保存后再重启。"
+                tr("无法保存工作区，请保存后再重启。")
             } else {
-                "还有文档操作在进行，完成后可以重启。"
+                tr("还有文档操作在进行，完成后可以重启。")
             });
         }
         if let Some(merge) = &mut self.pdf_merge {
             if let Some(path) = merge.show(ui) {
-                self.status = format!("已保存合并 PDF · {}", path.display());
+                self.status = localized!(
+                    "已保存合并 PDF · {}",
+                    "Saved merged PDF · {}",
+                    "已保存合併 PDF · {}",
+                    path.display()
+                );
                 ui.request_repaint();
             }
             if !merge.active(ui) {
@@ -2560,15 +2653,15 @@ impl App for Quireloft {
             .as_ref()
             .is_some_and(pdf_export::ExportDialog::busy)
         {
-            self.status = "正在导出 PDF，请等待完成或停止导出。".into();
+            self.status = tr("正在导出 PDF，请等待完成或停止导出。").into();
             return false;
         }
         if self.documents.iter().any(|doc| doc.saving.is_some()) {
-            self.status = "正在保存文件，请稍候再关闭窗口。".into();
+            self.status = tr("正在保存文件，请稍候再关闭窗口。").into();
             return false;
         }
         if self.workspace_pending() || self.restore_layout.is_some() {
-            self.status = "正在恢复工作区，请稍候。".into();
+            self.status = tr("正在恢复工作区，请稍候。").into();
             return false;
         }
         if self.loading.is_some()
@@ -2578,18 +2671,22 @@ impl App for Quireloft {
                 .as_ref()
                 .is_some_and(|inbox| inbox.pending().unwrap_or(false))
         {
-            self.status = "正在打开文件，请稍候再关闭窗口。".into();
+            self.status = tr("正在打开文件，请稍候再关闭窗口。").into();
             return false;
         }
         if let Some(store) = self.store.as_ref().filter(|_| !self.session_write_failed) {
             if self.checkpoints.writing() {
-                self.status = "正在保存工作区草稿，请稍候再关闭窗口。".into();
+                self.status = tr("正在保存工作区草稿，请稍候再关闭窗口。").into();
                 return false;
             }
             match store.save(&self.session_snapshot()) {
                 Ok(()) => return true,
                 Err(error) => {
-                    self.status = format!("无法保存工作区 · {error}");
+                    self.status = localized!(
+                        "无法保存工作区 · {error}",
+                        "Could not save workspace · {error}",
+                        "無法保存工作區 · {error}"
+                    );
                     self.session_write_failed = true;
                     return false;
                 }
@@ -2639,7 +2736,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let restart_for_icon = Arc::clone(&app.restart_for_icon);
     cpui::run(
         theme::apply_fonts(
-            Options::new(WINDOW_TITLE)
+            Options::new(locale::tr(WINDOW_TITLE))
                 .size(1100, 760)
                 .min_size(600, 440)
                 .decorations(false)

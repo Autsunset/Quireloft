@@ -1,3 +1,4 @@
+use crate::locale::{localized, tr};
 use crate::print::{Job, Source};
 use cpui::{Bitmap, Side, Ui};
 use quireloft_pdf::imposition::{
@@ -45,7 +46,7 @@ impl Preview {
         if let Some((_, worker)) = &self.rendering {
             let result = match worker.try_recv() {
                 Ok(result) => Some(result),
-                Err(TryRecvError::Disconnected) => Some(Err("打印预览任务已中断。".into())),
+                Err(TryRecvError::Disconnected) => Some(Err(tr("打印预览任务已中断。").into())),
                 Err(TryRecvError::Empty) => None,
             };
             if let Some(result) = result {
@@ -126,7 +127,7 @@ impl PrintSettings {
             scaling: 0,
             percent: 100.,
             watermark: false,
-            mark_text: "内部资料".into(),
+            mark_text: tr("内部资料").into(),
             mark_color: "#646b74".into(),
             mark_opacity: 28,
             mark_diagonal: true,
@@ -156,7 +157,7 @@ impl PrintSettings {
             ui.sheet(DIALOG)
                 .side(Side::Bottom)
                 .size(h - 28.)
-                .title("打印设置")
+                .title(tr("打印设置"))
                 .children(|ui| {
                     ui.text(&description).text_sm().muted().w_fill().truncate();
                     let ready =
@@ -174,11 +175,11 @@ impl PrintSettings {
                         });
                     let mut choice = None;
                     ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                        if ui.button("取消").ghost().clicked() {
+                        if ui.button(tr("取消")).ghost().clicked() {
                             choice = Some(Choice::Cancel);
                         }
                         if ui
-                            .button("导出 PDF")
+                            .button(tr("导出 PDF"))
                             .outline()
                             .disabled(!ready || busy)
                             .clicked()
@@ -186,7 +187,7 @@ impl PrintSettings {
                             choice = Some(Choice::Export);
                         }
                         if ui
-                            .button("打印")
+                            .button(tr("打印"))
                             .primary()
                             .disabled(!ready || busy)
                             .clicked()
@@ -209,7 +210,7 @@ impl PrintSettings {
                 ui.show_file_dialog(
                     "pdf-print-export",
                     cpui::FileDialog::save_file()
-                        .title("导出打印版 PDF")
+                        .title(tr("导出打印版 PDF"))
                         .file_name(format!(
                             "{}-print.pdf",
                             Path::new(&self.source.title)
@@ -238,19 +239,19 @@ impl PrintSettings {
     fn form(&mut self, ui: &mut Ui<'_>) -> bool {
         ui.tabs(
             &mut self.style,
-            &[(0, "页面大小"), (1, "一张多页"), (2, "小册子")],
+            &[(0, tr("页面大小")), (1, tr("一张多页")), (2, tr("小册子"))],
         )
         .line();
         ui.row().w_fill().gap(5).children(|ui| {
-            ui.text("页码").muted();
+            ui.text(tr("页码")).muted();
             ui.text_input(&mut self.ranges)
                 .w_fill()
                 .placeholder("1–3, 5")
-                .aria_label("打印页码");
-            if ui.button("当前页").small().ghost().clicked() {
+                .aria_label(tr("打印页码"));
+            if ui.button(tr("当前页")).small().ghost().clicked() {
                 self.ranges = self.source.current.to_string();
             }
-            if ui.button("全部").small().ghost().clicked() {
+            if ui.button(tr("全部")).small().ghost().clicked() {
                 self.ranges = format!("1-{}", self.source.last);
             }
         });
@@ -260,64 +261,64 @@ impl PrintSettings {
                 &[
                     (Paper::A4, "A4"),
                     (Paper::Letter, "Letter"),
-                    (Paper::Original, "原页大小"),
+                    (Paper::Original, tr("原页大小")),
                 ],
             )
             .w(116)
-            .aria_label("纸张");
+            .aria_label(tr("纸张"));
             ui.select(
                 &mut self.settings.direction,
                 &[
-                    (Direction::Auto, "自动方向"),
-                    (Direction::Portrait, "纵向"),
-                    (Direction::Landscape, "横向"),
+                    (Direction::Auto, tr("自动方向")),
+                    (Direction::Portrait, tr("纵向")),
+                    (Direction::Landscape, tr("横向")),
                 ],
             )
             .w(108)
-            .aria_label("纸张方向");
+            .aria_label(tr("纸张方向"));
             ui.select(
                 &mut self.parity,
-                &[(0, "奇偶页"), (1, "奇数页"), (2, "偶数页")],
+                &[(0, tr("奇偶页")), (1, tr("奇数页")), (2, tr("偶数页"))],
             )
             .w(95)
-            .aria_label("奇偶页");
+            .aria_label(tr("奇偶页"));
         });
         ui.flow().w_fill().gap(7).children(|ui| {
-            ui.text("边距 mm").muted();
+            ui.text(tr("边距 mm")).muted();
             ui.number_input(&mut self.settings.margin_mm, 0. ..=40.)
                 .decimals(1)
                 .step(1.)
                 .w(80)
-                .aria_label("页边距");
-            ui.checkbox(&mut self.reverse, "逆序");
-            ui.checkbox(&mut self.settings.center, "居中");
-            ui.checkbox(&mut self.settings.rotate, "自动旋转");
-            ui.checkbox(&mut self.grayscale, "灰度打印");
+                .aria_label(tr("页边距"));
+            ui.checkbox(&mut self.reverse, tr("逆序"));
+            ui.checkbox(&mut self.settings.center, tr("居中"));
+            ui.checkbox(&mut self.settings.rotate, tr("自动旋转"));
+            ui.checkbox(&mut self.grayscale, tr("灰度打印"));
         });
         match self.style {
             1 => {
                 ui.flow().w_fill().gap(6).children(|ui| {
-                    ui.text("列").muted();
+                    ui.text(tr("列")).muted();
                     ui.number_input(&mut self.columns, 1..=8)
                         .w(70)
-                        .aria_label("列数");
-                    ui.text("行").muted();
+                        .aria_label(tr("列数"));
+                    ui.text(tr("行")).muted();
                     ui.number_input(&mut self.rows, 1..=8)
                         .w(70)
-                        .aria_label("行数");
-                    ui.checkbox(&mut self.settings.border, "边框");
+                        .aria_label(tr("行数"));
+                    ui.checkbox(&mut self.settings.border, tr("边框"));
                 });
                 ui.select(
                     &mut self.order,
                     &[
-                        (Order::Rows, "先横后纵，从左到右"),
-                        (Order::RowsRight, "先横后纵，从右到左"),
-                        (Order::Columns, "先纵后横，从左到右"),
-                        (Order::ColumnsRight, "先纵后横，从右到左"),
+                        (Order::Rows, tr("先横后纵，从左到右")),
+                        (Order::RowsRight, tr("先横后纵，从右到左")),
+                        (Order::Columns, tr("先纵后横，从左到右")),
+                        (Order::ColumnsRight, tr("先纵后横，从右到左")),
                     ],
                 )
                 .w(215)
-                .aria_label("页面顺序");
+                .aria_label(tr("页面顺序"));
                 self.settings.mode = Mode::Multiple {
                     columns: self.columns,
                     rows: self.rows,
@@ -329,19 +330,19 @@ impl PrintSettings {
                     ui.select(
                         &mut self.faces,
                         &[
-                            (Faces::Both, "正面和背面"),
-                            (Faces::Fronts, "仅正面"),
-                            (Faces::Backs, "仅背面"),
+                            (Faces::Both, tr("正面和背面")),
+                            (Faces::Fronts, tr("仅正面")),
+                            (Faces::Backs, tr("仅背面")),
                         ],
                     )
                     .w(130)
-                    .aria_label("小册子纸面");
+                    .aria_label(tr("小册子纸面"));
                     ui.select(
                         &mut self.right_binding,
-                        &[(false, "左侧装订"), (true, "右侧装订")],
+                        &[(false, tr("左侧装订")), (true, tr("右侧装订"))],
                     )
                     .w(125)
-                    .aria_label("装订方向");
+                    .aria_label(tr("装订方向"));
                 });
                 self.settings.mode = Mode::Booklet {
                     right_binding: self.right_binding,
@@ -353,19 +354,19 @@ impl PrintSettings {
                     ui.select(
                         &mut self.scaling,
                         &[
-                            (0, "适合纸张"),
-                            (1, "实际大小"),
-                            (2, "仅缩小"),
-                            (3, "自定义比例"),
+                            (0, tr("适合纸张")),
+                            (1, tr("实际大小")),
+                            (2, tr("仅缩小")),
+                            (3, tr("自定义比例")),
                         ],
                     )
                     .w(135)
-                    .aria_label("打印缩放");
+                    .aria_label(tr("打印缩放"));
                     if self.scaling == 3 {
                         ui.number_input(&mut self.percent, 1. ..=1000.)
                             .step(1.)
                             .w(100)
-                            .aria_label("比例");
+                            .aria_label(tr("比例"));
                         ui.text("%");
                     }
                 });
@@ -378,32 +379,32 @@ impl PrintSettings {
             3 => Scale::Percent(self.percent),
             _ => Scale::Fit,
         };
-        ui.checkbox(&mut self.watermark, "水印");
+        ui.checkbox(&mut self.watermark, tr("水印"));
         if self.watermark {
             ui.text_input(&mut self.mark_text)
                 .w_fill()
-                .aria_label("水印文字");
+                .aria_label(tr("水印文字"));
             ui.flow().w_fill().gap(8).children(|ui| {
                 ui.text_input(&mut self.mark_color)
                     .w(91)
-                    .aria_label("水印颜色")
+                    .aria_label(tr("水印颜色"))
                     .placeholder("#646b74");
                 ui.number_input(&mut self.mark_opacity, 1..=100)
                     .w(85)
-                    .aria_label("水印不透明度");
+                    .aria_label(tr("水印不透明度"));
                 ui.text("%").muted();
-                ui.checkbox(&mut self.mark_diagonal, "斜向");
+                ui.checkbox(&mut self.mark_diagonal, tr("斜向"));
             });
             let color = self.mark_color.trim().trim_start_matches('#');
             let Some(color) = u32::from_str_radix(color, 16)
                 .ok()
                 .filter(|_| color.len() == 6)
             else {
-                ui.text("请输入六位十六进制水印颜色。");
+                ui.text(tr("请输入六位十六进制水印颜色。"));
                 return false;
             };
             if self.mark_text.trim().is_empty() || self.mark_text.chars().count() > 120 {
-                ui.text("水印文字须为 1–120 个字符。");
+                ui.text(tr("水印文字须为 1–120 个字符。"));
                 return false;
             }
             self.settings.watermark = Some(Watermark {
@@ -451,12 +452,12 @@ impl PrintSettings {
         let planned = self.planned.as_ref().filter(|_| valid);
         let count = planned.map_or(0, |(_, _, sides)| sides.len());
         ui.row().w_fill().gap(7).children(|ui| {
-            ui.text("打印预览").w_fill().font_semibold();
+            ui.text(tr("打印预览")).w_fill().font_semibold();
             if count > 0 {
                 let mut side = self.side + 1;
                 ui.number_input(&mut side, 1..=count)
                     .w(68)
-                    .aria_label("纸面编号");
+                    .aria_label(tr("纸面编号"));
                 self.side = side - 1;
                 ui.text(format!("/ {count}")).text_sm().muted();
             }
@@ -493,21 +494,30 @@ impl PrintSettings {
                     ui.column().border(1., theme.border_strong).children(|ui| {
                         ui.image(image)
                             .size(w as f32 * zoom, h as f32 * zoom)
-                            .alt(format!("第 {} 张纸面的打印预览", self.side + 1));
+                            .alt(localized!(
+                                "第 {} 张纸面的打印预览",
+                                "Print preview for sheet {}",
+                                "第 {} 張紙面的列印預覽",
+                                self.side + 1
+                            ));
                     });
                     true
                 }
                 Some(Err(error)) => {
-                    ui.text(format!("无法生成打印预览 · {error}"))
-                        .w_fill()
-                        .muted();
+                    ui.text(localized!(
+                        "无法生成打印预览 · {error}",
+                        "Could not generate print preview · {error}",
+                        "無法生成列印預覽 · {error}"
+                    ))
+                    .w_fill()
+                    .muted();
                     false
                 }
                 None => {
                     ui.text(if valid {
-                        "正在生成打印预览…"
+                        tr("正在生成打印预览…")
                     } else {
-                        "请检查打印设置。"
+                        tr("请检查打印设置。")
                     })
                     .muted();
                     false
@@ -530,7 +540,7 @@ fn select_pages(
         .filter(|n| seen.insert(*n))
         .collect();
     if pages.is_empty() {
-        return Err("所选范围没有可打印页面。".into());
+        return Err(tr("所选范围没有可打印页面。").into());
     }
     if reverse {
         pages.reverse();

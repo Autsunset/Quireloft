@@ -1,5 +1,6 @@
 use crate::document_controls::mode_button;
 use crate::files::{FileVersion, SaveTarget};
+use crate::locale::{localized, tr};
 use crate::preview::decode_thumbnail;
 use crate::print;
 use crate::session::WordChanges;
@@ -344,7 +345,7 @@ impl OfficeDocument {
                 Err(TryRecvError::Empty) => return false,
                 Ok(Err(error)) => self.reload_error = error,
                 Err(TryRecvError::Disconnected) => {
-                    self.reload_error = "文档恢复任务已中断。".into()
+                    self.reload_error = tr("文档恢复任务已中断。").into()
                 }
                 Ok(Ok(_)) => {}
             }
@@ -407,11 +408,11 @@ impl OfficeDocument {
     fn show_reload(&mut self, ui: &mut Ui<'_>, path: &Path, version: &FileVersion) {
         let retry = ui.column().fill().center().gap(8).children(|ui| {
             if self.reload_error.is_empty() {
-                ui.text("正在恢复文档…").muted();
+                ui.text(tr("正在恢复文档…")).muted();
                 false
             } else {
                 ui.text(&self.reload_error).muted();
-                ui.button("重试").outline().clicked()
+                ui.button(tr("重试")).outline().clicked()
             }
         });
         if self.reload.is_none() && (self.reload_error.is_empty() || retry) {
@@ -433,7 +434,7 @@ impl OfficeDocument {
         let result = match reload.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("文档恢复任务已中断。".into()),
+            Err(TryRecvError::Disconnected) => Err(tr("文档恢复任务已中断。").into()),
         };
         self.reload = None;
         match result {
@@ -454,7 +455,7 @@ impl OfficeDocument {
 
     pub fn restore(&mut self, edits: &WordChanges) -> Result<(), String> {
         if !self.can_save() {
-            return Err("此文档为只读。".into());
+            return Err(tr("此文档为只读。").into());
         }
         self.edits.clone_from(edits);
         self.repaginate();
@@ -475,7 +476,7 @@ impl OfficeDocument {
             let bytes = self
                 .file
                 .as_mut()
-                .ok_or("文档预览正在恢复。")?
+                .ok_or(tr("文档预览正在恢复。"))?
                 .export_word(&edits.text, &edits.formats, &edits.paragraphs)?;
             // Formatting can split Word runs. Reparse before replacing the file so
             // later edits and recovery use the slot IDs of the saved package.
@@ -588,7 +589,7 @@ impl OfficeDocument {
     }
 
     fn word_page(&self, page: usize, section: usize) -> Result<Vec<WordBlock>, String> {
-        let file = self.file.as_ref().ok_or("文档预览正在恢复。")?;
+        let file = self.file.as_ref().ok_or(tr("文档预览正在恢复。"))?;
         match self.section_blocks(section) {
             Some(raw) => raw
                 .iter()
@@ -601,7 +602,7 @@ impl OfficeDocument {
                     let block = file
                         .word_blocks(unit.block, 1)?
                         .first()
-                        .ok_or("找不到文档段落。")?;
+                        .ok_or(tr("找不到文档段落。"))?;
                     read_unit(block, unit.slice).map_err(|error| error.to_string())
                 })
                 .collect::<Result<Vec<_>, _>>(),
@@ -609,18 +610,27 @@ impl OfficeDocument {
     }
 
     fn publication_page(&self, page: usize) -> Result<Vec<Block>, String> {
-        let file = self.file.as_ref().ok_or("文档预览正在恢复。")?;
+        let file = self.file.as_ref().ok_or(tr("文档预览正在恢复。"))?;
         let pages = file.blocks(page, 1)?;
         let pages: Vec<PublicationPage> =
             serde_json::from_str(&pages).map_err(|e| e.to_string())?;
         Ok(pages
             .into_iter()
             .flat_map(|page| {
-                std::iter::once(Block::Heading(page.title)).chain(page.blocks.into_iter().map(
-                    |block| match block {
+                let title_in_body = self.extension == "epub"
+                    && page.blocks.iter().any(|block| {
+                        matches!(block, PublicationBlock::Heading(text)
+                            if text.split_whitespace().eq(page.title.split_whitespace()))
+                    });
+                (!title_in_body)
+                    .then_some(Block::Heading(page.title))
+                    .into_iter()
+                    .chain(page.blocks.into_iter().map(|block| match block {
                         PublicationBlock::Text(text) => Block::Text(text),
                         PublicationBlock::Heading(text) => Block::Heading(text),
-                        PublicationBlock::Image(id) => Block::Image(id, "文档图片".into(), None),
+                        PublicationBlock::Image(id) => {
+                            Block::Image(id, tr("文档图片").into(), None)
+                        }
                         PublicationBlock::Row(cells) => Block::Table {
                             rows: vec![cells
                                         .into_iter()
@@ -635,8 +645,7 @@ impl OfficeDocument {
                                         .collect()],
                             grid: Vec::new(),
                         },
-                    },
-                ))
+                    }))
             })
             .collect())
     }
@@ -700,7 +709,7 @@ impl OfficeDocument {
                                     align.clone(),
                                 ));
                             }
-                            let alt = run.alt.unwrap_or_else(|| "文档图片".into());
+                            let alt = run.alt.unwrap_or_else(|| tr("文档图片").into());
                             if let Some(id) = run.id.and_then(|id| id.as_str().map(str::to_owned)) {
                                 blocks.push(Block::Image(id, alt, run.width.zip(run.height)));
                             } else {
@@ -871,9 +880,9 @@ impl OfficeDocument {
         }
         self.find.location_summary(ui, |hit| {
             if hit.page >= self.pages {
-                "页眉或页脚".into()
+                tr("页眉或页脚").into()
             } else {
-                format!("第 {} 页", hit.page + 1)
+                localized!("第 {} 页", "Page {}", "第 {} 頁", hit.page + 1)
             }
         });
         let Some(hit) = hit else { return false };
@@ -904,6 +913,7 @@ impl OfficeDocument {
         version: &FileVersion,
         find_shortcut: bool,
         zoom: f32,
+        focused: bool,
     ) {
         self.poll_reload();
         if self.file.is_none() {
@@ -921,19 +931,33 @@ impl OfficeDocument {
         }
         let mut page = self.page;
         let mut section = self.section;
+        let epub = self.extension == "epub";
+        if epub && focused {
+            if ui.key_pressed(Key::Left) || ui.shortcut_pressed(Shortcut::new('a')) {
+                page = page.saturating_sub(1);
+            }
+            if ui.key_pressed(Key::Right) || ui.shortcut_pressed(Shortcut::new('d')) {
+                page = (page + 1).min(self.pages - 1);
+            }
+        }
         let has_regions =
             !self.info.margins.header.is_empty() || !self.info.margins.footer.is_empty();
         let editing = self.editor.as_ref().is_some_and(|editor| editor.writable);
         if self.pages > 1 || has_regions || editing || !self.error.is_empty() {
             ui.flow().w_fill().px(12).py(4).gap(6).children(|ui| {
                 if self.pages > 1 && self.section == 0 {
+                    let (previous, next) = if epub {
+                        (tr("上一章"), tr("下一章"))
+                    } else {
+                        (tr("上一页"), tr("下一页"))
+                    };
                     if ui
-                        .button("上一页")
+                        .button(previous)
                         .small()
                         .ghost()
                         .icon(IconName::ChevronLeft)
                         .icon_only()
-                        .tooltip("上一页")
+                        .tooltip(previous)
                         .disabled(page == 0)
                         .clicked()
                     {
@@ -943,12 +967,12 @@ impl OfficeDocument {
                         .text_sm()
                         .muted();
                     if ui
-                        .button("下一页")
+                        .button(next)
                         .small()
                         .ghost()
                         .icon(IconName::ChevronRight)
                         .icon_only()
-                        .tooltip("下一页")
+                        .tooltip(next)
                         .disabled(page + 1 == self.pages)
                         .clicked()
                     {
@@ -956,15 +980,15 @@ impl OfficeDocument {
                     }
                 }
                 if has_regions {
-                    let mut regions = vec![(0, "正文".to_owned())];
+                    let mut regions = vec![(0, tr("正文").to_owned())];
                     for (name, variants) in [
-                        ("页眉", &self.info.margins.header),
-                        ("页脚", &self.info.margins.footer),
+                        (tr("页眉"), &self.info.margins.header),
+                        (tr("页脚"), &self.info.margins.footer),
                     ] {
                         for (kind, _) in variants.iter().filter(|(_, blocks)| !blocks.is_empty()) {
                             let suffix = match kind.as_str() {
-                                "first" => "（首页）",
-                                "even" => "（偶数页）",
+                                "first" => tr("（首页）"),
+                                "even" => tr("（偶数页）"),
                                 _ => "",
                             };
                             regions.push((regions.len(), format!("{name}{suffix}")));
@@ -973,25 +997,25 @@ impl OfficeDocument {
                     ui.select(&mut section, &regions)
                         .small()
                         .w(112)
-                        .aria_label("Word 文档区域");
+                        .aria_label(tr("Word 文档区域"));
                 }
                 if editing {
                     let undo = ui
-                        .button("撤销")
+                        .button(tr("撤销"))
                         .small()
                         .ghost()
                         .icon(IconName::Undo)
                         .icon_only()
-                        .tooltip("撤销 (Ctrl+Z)")
+                        .tooltip(tr("撤销 (Ctrl+Z)"))
                         .disabled(self.undo.is_empty())
                         .clicked();
                     let redo = ui
-                        .button("重做")
+                        .button(tr("重做"))
                         .small()
                         .ghost()
                         .icon(IconName::Redo)
                         .icon_only()
-                        .tooltip("重做 (Ctrl+Y)")
+                        .tooltip(tr("重做 (Ctrl+Y)"))
                         .disabled(self.redo.is_empty())
                         .clicked();
                     if undo || redo {
@@ -1117,9 +1141,9 @@ impl OfficeDocument {
                                     paper.rect().h.max(if word_page { height } else { 32.0 });
                                 let canvas = ui.canvas(laid_width, paper_height).aria_label(
                                     if self.editor.as_ref().is_some_and(|editor| editor.writable) {
-                                        "Word 正文编辑"
+                                        tr("Word 正文编辑")
                                     } else {
-                                        "Word 正文"
+                                        tr("Word 正文")
                                     },
                                 );
                                 let editable =
@@ -1150,6 +1174,19 @@ impl OfficeDocument {
         if let Some(target) = target {
             self.edit_page(ui, &scroll, viewport.rect(), &target, &geometry);
         }
+        if epub && focused {
+            let up = ui.key_pressed(Key::Up) || ui.shortcut_pressed(Shortcut::new('w'));
+            let down = ui.key_pressed(Key::Down) || ui.shortcut_pressed(Shortcut::new('s'));
+            let step = (i32::from(down) - i32::from(up)) as f32 * 72.0;
+            let pages =
+                i32::from(ui.key_pressed(Key::PageDown)) - i32::from(ui.key_pressed(Key::PageUp));
+            if step != 0.0 || pages != 0 {
+                ui.set_scroll_offset(
+                    &scroll,
+                    ui.scroll_offset(&scroll) + step + pages as f32 * viewport.rect().h * 0.9,
+                );
+            }
+        }
     }
 
     pub fn view_controls(&mut self, ui: &mut Ui<'_>) {
@@ -1157,8 +1194,8 @@ impl OfficeDocument {
             return;
         }
         let editing = self.editor.as_ref().is_some_and(|editor| editor.writable);
-        let enter = mode_button(ui, "编辑正文", IconName::Edit, editing);
-        let read = mode_button(ui, "阅读", IconName::Eye, !editing);
+        let enter = mode_button(ui, tr("编辑正文"), IconName::Edit, editing);
+        let read = mode_button(ui, tr("阅读"), IconName::Eye, !editing);
         if enter && !editing {
             self.editor = Some(Editor {
                 writable: true,
@@ -2209,7 +2246,7 @@ impl OfficeDocument {
             })
             .collect();
         if inserted.len() > 2 * 1024 * 1024 {
-            return Err("单次最多插入 2 MiB 文字。".into());
+            return Err(tr("单次最多插入 2 MiB 文字。").into());
         }
         let typing = self
             .editor
@@ -2310,21 +2347,21 @@ impl OfficeDocument {
         let mut patch = Format::default();
         patch.bold = mode_button(
             ui,
-            "加粗 (Ctrl+B)",
+            tr("加粗 (Ctrl+B)"),
             IconName::Bold,
             effective.bold == Some(true),
         )
         .then_some(effective.bold != Some(true));
         patch.italic = mode_button(
             ui,
-            "斜体 (Ctrl+I)",
+            tr("斜体 (Ctrl+I)"),
             IconName::Italic,
             effective.italic == Some(true),
         )
         .then_some(effective.italic != Some(true));
         patch.underline = mode_button(
             ui,
-            "下划线 (Ctrl+U)",
+            tr("下划线 (Ctrl+U)"),
             IconName::Underline,
             effective.underline == Some(true),
         )
@@ -2335,7 +2372,7 @@ impl OfficeDocument {
             .step(0.5)
             .decimals(1)
             .w(72)
-            .aria_label("字号（磅）")
+            .aria_label(tr("字号（磅）"))
             .changed()
         {
             patch.size = Some((size * 2.0).round() / 2.0);
@@ -2345,13 +2382,17 @@ impl OfficeDocument {
             .as_deref()
             .and_then(parse_color)
             .unwrap_or(Color::hex(0x000000));
-        if ui.color_picker(&mut color).aria_label("文字颜色").changed() {
+        if ui
+            .color_picker(&mut color)
+            .aria_label(tr("文字颜色"))
+            .changed()
+        {
             let [r, g, b] = [color.r, color.g, color.b].map(|value| (value * 255.0).round() as u8);
             patch.color = Some(format!("{r:02X}{g:02X}{b:02X}"));
         }
         let mut font = effective.font.as_deref().unwrap_or("");
         let mut fonts = vec![
-            ("", "字体"),
+            ("", tr("字体")),
             ("Noto Sans SC", "Noto Sans SC"),
             ("Calibri", "Calibri"),
             ("Arial", "Arial"),
@@ -2367,7 +2408,7 @@ impl OfficeDocument {
             .select(&mut font, &fonts)
             .small()
             .w(100)
-            .aria_label("字体")
+            .aria_label(tr("字体"))
             .changed()
             && !font.is_empty()
         {
@@ -2377,15 +2418,15 @@ impl OfficeDocument {
             .select(
                 &mut align,
                 &[
-                    ("left", "左对齐"),
-                    ("center", "居中"),
-                    ("right", "右对齐"),
-                    ("both", "两端对齐"),
+                    ("left", tr("左对齐")),
+                    ("center", tr("居中")),
+                    ("right", tr("右对齐")),
+                    ("both", tr("两端对齐")),
                 ],
             )
             .small()
             .w(104)
-            .aria_label("段落对齐")
+            .aria_label(tr("段落对齐"))
             .changed()
             .then(|| align.to_owned());
         if patch != Format::default() || alignment.is_some() {
@@ -2774,6 +2815,46 @@ fn replace_formats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epub_displays_the_body_heading_once_and_uses_the_title_for_unheaded_chapters() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader.epub");
+        let mut archive = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        for (path, contents) in [
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+            ),
+            (
+                "book.opf",
+                r#"<package><manifest><item id="one" href="one.xhtml"/><item id="two" href="two.xhtml"/></manifest><spine><itemref idref="one"/><itemref idref="two"/></spine></package>"#,
+            ),
+            (
+                "one.xhtml",
+                "<html><head><title>书名 · 第一章</title></head><body><h1>第一章</h1><p>正文一</p></body></html>",
+            ),
+            (
+                "two.xhtml",
+                "<html><head><title>第二章</title></head><body><p>正文二</p></body></html>",
+            ),
+        ] {
+            archive.start_file(path, zip::write::SimpleFileOptions::default()).unwrap();
+            archive.write_all(contents.as_bytes()).unwrap();
+        }
+        archive.finish().unwrap();
+
+        let mut doc = OfficeDocument::open(&path, "epub").unwrap();
+        assert!(matches!(doc.blocks.as_slice(),
+            [Block::Heading(heading), Block::Text(body)] if heading == "第一章" && body == "正文一"
+        ));
+        doc.restore_page(1).unwrap();
+        assert!(matches!(doc.blocks.as_slice(),
+            [Block::Heading(heading), Block::Text(body)] if heading == "第二章" && body == "正文二"
+        ));
+    }
 
     fn replace_run(doc: &mut OfficeDocument, id: usize, text: &str) {
         let run = doc.runs.iter().find(|run| run.id == id).unwrap();

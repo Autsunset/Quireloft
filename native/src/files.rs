@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -131,7 +132,7 @@ impl<'a> SaveTarget<'a> {
             let (result, updated) =
                 create_file_with(path, write).map_err(|error| match error.kind() {
                     std::io::ErrorKind::AlreadyExists => {
-                        "目标文件已存在，请选择新的文件名。".into()
+                        tr("目标文件已存在，请选择新的文件名。").into()
                     }
                     _ => error.to_string(),
                 })?;

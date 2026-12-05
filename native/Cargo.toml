@@ -1,6 +1,6 @@
 [package]
 name = "quireloft"
-version = "0.1.26"
+version = "0.1.27"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
@@ -23,6 +23,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
 sha2 = "0.11"
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+sys-locale = "0.3"
 tempfile = "3"
 ttf-parser = "0.25"
 unicode-linebreak = "0.1.5"

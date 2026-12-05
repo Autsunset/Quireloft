@@ -1,7 +1,9 @@
-use cpui::{Color, FontKind, FontSet, FontSpec, FontStack, IconName, Options, Theme};
+use cpui::{Color, FontKind, FontSet, FontSpec, FontStack, IconName, Options, Response, Theme, Ui};
 use std::path::Path;
 
-pub const NOTO_SANS_SC: &[u8] = include_bytes!("../assets/fonts/NotoSansSC-Variable.ttf");
+// The UI font stacks and the SVG font database must reference the same font data.
+pub static NOTO_SANS_SC: [u8; include_bytes!("../assets/fonts/NotoSansSC-Variable.ttf").len()] =
+    *include_bytes!("../assets/fonts/NotoSansSC-Variable.ttf");
 
 pub struct FormatBadge {
     pub label: String,
@@ -18,15 +20,15 @@ pub fn fonts() -> FontSet {
     fonts.cjk_language = Some("zh-cn".into());
     fonts.ui = vec![
         FontSpec::Bytes(include_bytes!("../assets/fonts/Geist.ttf")),
-        FontSpec::Bytes(NOTO_SANS_SC),
+        FontSpec::Bytes(&NOTO_SANS_SC),
     ];
     fonts.mono = vec![
         FontSpec::Bytes(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
-        FontSpec::Bytes(NOTO_SANS_SC),
+        FontSpec::Bytes(&NOTO_SANS_SC),
     ];
     for names in WORD_FONTS {
         let stack = if *names == ["Noto Sans SC"] {
-            vec![FontSpec::Bytes(NOTO_SANS_SC)]
+            vec![FontSpec::Bytes(&NOTO_SANS_SC)]
         } else {
             names
                 .iter()
@@ -57,14 +59,74 @@ pub fn word_font(name: Option<&str>) -> FontKind {
         .map_or(FontKind::Ui, |index| FontKind::Custom(index as u8))
 }
 
-pub fn file_icon(extension: &str) -> IconName {
-    match extension {
-        "MD" | "MARKDOWN" => IconName::FileMarkdown,
-        "CSV" | "TSV" | "TAB" | "XLS" | "XLSX" | "ODS" => IconName::Table,
-        "SVG" | "PNG" | "JPG" | "JPEG" | "TIFF" | "TIF" | "GIF" | "WEBP" => IconName::FileImage,
-        "JSON" | "TOML" | "YAML" | "JS" | "TS" | "RS" | "PY" | "HTML" | "CSS" => IconName::FileCode,
-        _ => IconName::FileText,
-    }
+pub fn icon_action(ui: &mut Ui<'_>, icon: IconName, label: &str, enabled: bool) -> Response {
+    ui.button(label)
+        .small()
+        .ghost()
+        .icon(icon)
+        .icon_only()
+        .tooltip(label)
+        .disabled(!enabled)
+        .response()
+}
+
+pub fn file_icon(ui: &mut Ui<'_>, path: &Path, folder: bool) {
+    let theme = ui.theme();
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let ext = ext.to_ascii_lowercase();
+    let (icon, letters, color) = if folder {
+        (IconName::Folder, "", 0x64748b)
+    } else {
+        match ext.as_str() {
+            "md" | "markdown" | "mdown" | "mkd" | "mkdn" => (IconName::Hash, "", 0x426eaa),
+            "tex" | "ltx" | "sty" | "cls" | "dtx" => (IconName::Sigma, "", 0x267140),
+            "pdf" | "ofd" | "xps" | "oxps" => (IconName::FileText, "", 0xb33246),
+            "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot" | "rtf" | "odt" | "ott" | "odm"
+            | "wps" | "wpt" | "pages" => (IconName::FileText, "", 0x2168a4),
+            "pptx" | "pptm" | "ppt" | "pps" | "ppsx" | "odp" | "key" => {
+                (IconName::PanelRight, "", 0xaf542e)
+            }
+            "xlsx" | "xlsm" | "xltx" | "xltm" | "xlam" | "xls" | "xlt" | "xla" | "xlsb" | "ods"
+            | "ots" | "et" | "ett" | "csv" | "tsv" | "tab" | "numbers" => {
+                (IconName::Table, "", 0x267745)
+            }
+            "epub" => (IconName::Bookmark, "", 0x316da7),
+            "dwg" | "dxf" => (IconName::Cube, "", 0x1c777c),
+            "svg" => (IconName::FileImage, "", 0x86641c),
+            "png" | "jpg" | "jpeg" | "tiff" | "tif" | "btf" | "tf2" | "tf8" | "gif" | "webp"
+            | "bmp" | "ico" => (IconName::FileImage, "", 0x7744b0),
+            "json" | "jsonc" | "json5" | "toml" | "yaml" | "yml" => {
+                (IconName::Braces, "", 0x92711b)
+            }
+            "rs" => (IconName::Code, "RS", 0xa94b28),
+            "py" | "pyw" => (IconName::Code, "PY", 0x286eb4),
+            "js" | "jsx" | "mjs" | "cjs" => (IconName::Code, "JS", 0x927013),
+            "ts" | "tsx" | "mts" | "cts" => (IconName::Code, "TS", 0x286eb4),
+            "c" | "h" => (IconName::Code, "C", 0x4e679c),
+            "cc" | "cpp" | "cxx" | "hpp" => (IconName::Code, "C++", 0x4e679c),
+            "html" | "htm" | "xml" => (IconName::Code, "", 0xb2512f),
+            "css" | "scss" | "less" => (IconName::Code, "", 0x306bae),
+            "sh" | "bash" | "ps1" | "bat" | "cmd" => (IconName::FileShell, "", 0x467658),
+            "zip" | "7z" | "tar" | "gz" => (IconName::FileArchive, "", 0x78613d),
+            _ => (IconName::FileText, "", 0x6b7280),
+        }
+    };
+    let ink = Color::hex(color);
+    let ink = if theme.is_dark() {
+        ink.mix(theme.foreground, 0.42)
+    } else {
+        ink
+    };
+    ui.row().w(16).h(16).center().children(|ui| {
+        if letters.is_empty() {
+            ui.icon(icon).size(15).text_color(ink);
+        } else {
+            ui.text(letters)
+                .text_size(9.0)
+                .font_semibold()
+                .text_color(ink);
+        }
+    });
 }
 
 pub fn light() -> Theme {
@@ -85,6 +147,8 @@ pub fn light() -> Theme {
         accent_active: Color::hex(0x3b2b99),
         accent_foreground: Color::hex(0xffffff),
         warning: Color::hex(0xb85c17),
+        tooltip: Color::hex(0xfffefd),
+        tooltip_foreground: Color::hex(0x302e2b),
         ring: accent.alpha(0.35),
         selection: accent.alpha(0.17),
         font_size: 14.0,
@@ -117,6 +181,8 @@ pub fn dark() -> Theme {
         accent_active: Color::hex(0xa497ee),
         accent_foreground: Color::hex(0x25213c),
         warning: Color::hex(0xf1ad68),
+        tooltip: Color::hex(0x30323d),
+        tooltip_foreground: Color::hex(0xe5e4ec),
         ring: accent.alpha(0.38),
         selection: accent.alpha(0.23),
         font_size: 14.0,

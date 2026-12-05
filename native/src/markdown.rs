@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use crate::math_view::{Formula, MathView};
 use crate::svg_view::{RasterTarget, SvgImage};
 use cpui::{Align, IconName, Ui};
@@ -140,13 +141,13 @@ impl Markdown {
                 .into_iter()
                 .map(|(index, source)| {
                     if pixels >= MAX_DIAGRAM_PIXELS {
-                        return (index, Err("本页的 Mermaid 位图超过预览上限。".into()));
+                        return (index, Err(tr("本页的 Mermaid 位图超过预览上限。").into()));
                     }
                     let result = crate::mermaid::render(&source, key.2).and_then(|image| {
                         let (w, h) = image.bitmap.size();
                         pixels += u64::from(w) * u64::from(h);
                         if pixels > MAX_DIAGRAM_PIXELS {
-                            Err("本页的 Mermaid 位图超过预览上限。".into())
+                            Err(tr("本页的 Mermaid 位图超过预览上限。").into())
                         } else {
                             Ok(image)
                         }
@@ -189,7 +190,7 @@ impl Markdown {
                 Err(TryRecvError::Disconnected) => {
                     self.task = None;
                     self.rendered = Some(self.revision);
-                    self.error = Some("生成预览的任务已中断。".into());
+                    self.error = Some(tr("生成预览的任务已中断。").into());
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -226,12 +227,12 @@ impl Markdown {
             return;
         };
         let button = ui
-            .button("标题目录")
+            .button(tr("标题目录"))
             .small()
             .ghost()
             .icon(IconName::ListTree)
             .icon_only()
-            .tooltip("标题目录")
+            .tooltip(tr("标题目录"))
             .response();
         let selected = ui
             .dropdown_menu(&button)
@@ -274,9 +275,9 @@ impl Markdown {
             self.release_previews();
             ui.column().fill().center().children(|ui| {
                 ui.text(if source.len() > MAX_PREVIEW_BYTES {
-                    "预览支持最多 2 MiB 的源码。"
+                    tr("预览支持最多 2 MiB 的源码。")
                 } else {
-                    self.error.as_deref().unwrap_or("正在生成预览…")
+                    self.error.as_deref().unwrap_or(tr("正在生成预览…"))
                 })
                 .muted();
             });
@@ -286,7 +287,7 @@ impl Markdown {
         if last > 0 {
             ui.row().w_fill().px(16).py(6).gap(8).children(|ui| {
                 if ui
-                    .button("上一段")
+                    .button(tr("上一段"))
                     .outline()
                     .small()
                     .disabled(self.page == 0)
@@ -296,7 +297,7 @@ impl Markdown {
                     self.outline = None;
                 }
                 if ui
-                    .button("下一段")
+                    .button(tr("下一段"))
                     .outline()
                     .small()
                     .disabled(self.page == last)
@@ -312,7 +313,7 @@ impl Markdown {
         }
         if document.blocks.is_empty() {
             ui.column().fill().center().children(|ui| {
-                ui.text("文档为空").muted();
+                ui.text(tr("文档为空")).muted();
             });
             return;
         }
@@ -485,15 +486,15 @@ fn render(
             if let Some(Ok(image)) = diagram {
                 let (w, h) = image.fit(ui.available_width(), f32::INFINITY);
                 ui.column().w_fill().items_center().children(|ui| {
-                    ui.image(&image.bitmap).size(w, h).alt("Mermaid 图表");
+                    ui.image(&image.bitmap).size(w, h).alt(tr("Mermaid 图表"));
                 });
             } else {
                 ui.column().w_fill().p(10).gap(4).bordered().children(|ui| {
                     let label = diagram.and_then(|result| result.as_ref().err()).map_or(
                         if pending {
-                            "正在绘制 Mermaid…"
+                            tr("正在绘制 Mermaid…")
                         } else {
-                            "此 Mermaid 图表暂无预览。"
+                            tr("此 Mermaid 图表暂无预览。")
                         },
                         String::as_str,
                     );
@@ -606,7 +607,7 @@ fn parse(source: &str) -> Result<Parsed, String> {
     for (count, event) in Parser::new_ext(source, options).enumerate() {
         if count >= 240_000 || matches!(&event, Event::Start(Tag::Table(cols)) if cols.len() > 128)
         {
-            return Err("这份 Markdown 的结构过于复杂，请切换到源码视图。".into());
+            return Err(tr("这份 Markdown 的结构过于复杂，请切换到源码视图。").into());
         }
         match event {
             Event::Start(tag) => build.start(tag),
@@ -628,7 +629,7 @@ fn parse(source: &str) -> Result<Parsed, String> {
         }
     }
     build.flush();
-    let mut headings = vec![(None, "标题目录".into())];
+    let mut headings = vec![(None, tr("标题目录").into())];
     for (index, block) in build.blocks.iter().enumerate() {
         if let Block::Text(line) = block {
             if line.heading > 0 {

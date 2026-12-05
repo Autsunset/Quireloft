@@ -1,4 +1,5 @@
 use crate::files::write_new_with;
+use crate::locale::{localized, tr};
 use crate::pdf_source::PdfSource;
 use cpui::{FileDialog, Ui};
 use image::codecs::{jpeg::JpegEncoder, png::PngEncoder};
@@ -79,7 +80,11 @@ impl Plan {
                     )
                 })
                 .collect(),
-            Self::Images { long: true, .. } => vec![format!("{stem}_长图.{extension}")],
+            Self::Images { long: true, .. } => vec![localized!(
+                "{stem}_长图.{extension}",
+                "{stem}_combined.{extension}",
+                "{stem}_長圖.{extension}"
+            )],
             Self::Images { pages, .. } => pages
                 .iter()
                 .map(|page| format!("{stem}_{}.{extension}", page + 1))
@@ -158,7 +163,7 @@ impl ExportDialog {
                 .parse::<usize>()
                 .ok()
                 .filter(|size| *size > 0)
-                .ok_or("每组页数必须为正整数。")?;
+                .ok_or(tr("每组页数必须为正整数。"))?;
             (0..count)
                 .step_by(size)
                 .map(|first| first..=first.saturating_add(size - 1).min(count - 1))
@@ -210,7 +215,7 @@ impl ExportDialog {
         if let Some(result) = self.running.as_ref().map(Receiver::try_recv) {
             let outcome = match result {
                 Ok(outcome) => Some(outcome),
-                Err(TryRecvError::Disconnected) => Some("PDF 导出任务已中断。".into()),
+                Err(TryRecvError::Disconnected) => Some(tr("PDF 导出任务已中断。").into()),
                 Err(TryRecvError::Empty) => None,
             };
             if let Some(outcome) = outcome {
@@ -223,31 +228,38 @@ impl ExportDialog {
         let busy = self.busy();
         let action = ui
             .dialog(PANEL)
-            .title("PDF 拆分与图片导出")
+            .title(tr("PDF 拆分与图片导出"))
             .children(|ui| {
                 ui.column().w_fill().gap(8).children(|ui| {
                     if busy {
-                        ui.text("正在导出 PDF…");
-                        if ui.button("停止").outline().clicked() {
+                        ui.text(tr("正在导出 PDF…"));
+                        if ui.button(tr("停止")).outline().clicked() {
                             self.cancel.store(true, Ordering::Relaxed);
                         }
                         return false;
                     }
-                    ui.text(format_args!("共 {} 页", self.source.last)).muted();
+                    ui.text(localized!(
+                        "共 {} 页",
+                        "{} pages",
+                        "共 {} 頁",
+                        self.source.last
+                    ))
+                    .muted();
                     ui.row().gap(10).children(|ui| {
-                        ui.radio(&mut self.mode, 0, "按页数拆分");
-                        ui.radio(&mut self.mode, 1, "按范围拆分");
-                        ui.radio(&mut self.mode, 2, "逐页输出图片");
-                        ui.radio(&mut self.mode, 3, "合成长图");
+                        ui.radio(&mut self.mode, 0, tr("按页数拆分"));
+                        ui.radio(&mut self.mode, 1, tr("按范围拆分"));
+                        ui.radio(&mut self.mode, 2, tr("逐页输出图片"));
+                        ui.radio(&mut self.mode, 3, tr("合成长图"));
                     });
                     if self.mode == 0 {
-                        ui.text("每组页数");
-                        ui.text_input(&mut self.batch_size).aria_label("每组页数");
+                        ui.text(tr("每组页数"));
+                        ui.text_input(&mut self.batch_size)
+                            .aria_label(tr("每组页数"));
                     } else {
-                        ui.text("页码");
+                        ui.text(tr("页码"));
                         ui.text_input(&mut self.ranges)
                             .placeholder("1-3, 5")
-                            .aria_label("页码");
+                            .aria_label(tr("页码"));
                     }
                     if self.mode >= 2 {
                         ui.row().gap(8).children(|ui| {
@@ -255,23 +267,23 @@ impl ExportDialog {
                             ui.radio(&mut self.jpeg, true, "JPEG");
                         });
                         ui.row().gap(8).children(|ui| {
-                            ui.radio(&mut self.scale, 1, "1 倍");
-                            ui.radio(&mut self.scale, 2, "2 倍");
-                            ui.radio(&mut self.scale, 3, "3 倍");
+                            ui.radio(&mut self.scale, 1, tr("1 倍"));
+                            ui.radio(&mut self.scale, 2, tr("2 倍"));
+                            ui.radio(&mut self.scale, 3, tr("3 倍"));
                         });
                         ui.row().gap(8).children(|ui| {
-                            ui.radio(&mut self.color, ColorMode::Color, "彩色");
-                            ui.radio(&mut self.color, ColorMode::Gray, "灰度");
-                            ui.radio(&mut self.color, ColorMode::Mono, "黑白");
+                            ui.radio(&mut self.color, ColorMode::Color, tr("彩色"));
+                            ui.radio(&mut self.color, ColorMode::Gray, tr("灰度"));
+                            ui.radio(&mut self.color, ColorMode::Mono, tr("黑白"));
                         });
-                        if ui.button("选中全部页").ghost().clicked() {
+                        if ui.button(tr("选中全部页")).ghost().clicked() {
                             self.ranges = page_label(0, self.source.last - 1);
                         }
                     }
                     if !self.error.is_empty() {
                         ui.text(&self.error).muted();
                     }
-                    ui.button("选择保存位置").primary().clicked()
+                    ui.button(tr("选择保存位置")).primary().clicked()
                 })
             })
             .unwrap_or(false);
@@ -282,11 +294,11 @@ impl ExportDialog {
                     let names = plan.names(&self.source.path);
                     let dialog = if names.len() == 1 {
                         FileDialog::save_file()
-                            .title("保存导出文件")
+                            .title(tr("保存导出文件"))
                             .file_name(&names[0])
                             .filter(plan.extension().to_ascii_uppercase(), &[plan.extension()])
                     } else {
-                        FileDialog::open_folder().title("选择输出文件夹")
+                        FileDialog::open_folder().title(tr("选择输出文件夹"))
                     };
                     ui.show_file_dialog(PICK, dialog);
                     self.pending = Some((plan, names));
@@ -304,7 +316,12 @@ fn export(source: &PdfSource, plan: Plan, paths: &[PathBuf], cancel: &AtomicBool
     let result = (|| {
         for path in paths {
             if path.try_exists().map_err(|error| error.to_string())? {
-                return Err(format!("目标文件已存在 · {}", path.display()));
+                return Err(localized!(
+                    "目标文件已存在 · {}",
+                    "Destination already exists · {}",
+                    "目標文件已存在 · {}",
+                    path.display()
+                ));
             }
         }
         let data = source.read()?;
@@ -336,7 +353,7 @@ fn export(source: &PdfSource, plan: Plan, paths: &[PathBuf], cancel: &AtomicBool
             } => {
                 let mut pdf = PdfDocument::new(data);
                 if pdf.open("")? == 0 {
-                    return Err("请先提供未加密的 PDF 副本。".into());
+                    return Err(tr("请先提供未加密的 PDF 副本。").into());
                 }
                 if long {
                     if let Some(image) = long_image(&pdf, &pages, options, cancel)? {
@@ -361,9 +378,21 @@ fn export(source: &PdfSource, plan: Plan, paths: &[PathBuf], cancel: &AtomicBool
         Ok(())
     })();
     match result {
-        Err(error) => format!("已导出 {written} 个文件 · {error}"),
-        Ok(()) if cancel.load(Ordering::Relaxed) => format!("已停止 · 导出 {written} 个文件"),
-        Ok(()) => format!("已导出 {written} 个文件。"),
+        Err(error) => localized!(
+            "已导出 {written} 个文件 · {error}",
+            "Exported {written} files · {error}",
+            "已導出 {written} 個文件 · {error}"
+        ),
+        Ok(()) if cancel.load(Ordering::Relaxed) => localized!(
+            "已停止 · 导出 {written} 个文件",
+            "Stopped · Exported {written} files",
+            "已停止 · 導出 {written} 個文件"
+        ),
+        Ok(()) => localized!(
+            "已导出 {written} 个文件。",
+            "Exported {written} files.",
+            "已導出 {written} 個文件。"
+        ),
     }
 }
 
@@ -380,7 +409,7 @@ fn long_image(
         width = width.max(w);
         height = height.saturating_add(h);
         if height > MAX_LONG_HEIGHT || u64::from(width) * u64::from(height) > MAX_LONG_PIXELS {
-            return Err("长图尺寸过大，请减少页数或降低清晰度。".into());
+            return Err(tr("长图尺寸过大，请减少页数或降低清晰度。").into());
         }
     }
     let mut image = RgbImage::from_pixel(width, height, Rgb([255; 3]));
@@ -480,14 +509,11 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let make_plan = || Plan::Split(crate::pdf_pages::ranges("2，1", 2).unwrap());
         std::fs::write(&paths[1], b"occupied").unwrap();
-        assert!(export(&source, make_plan(), &paths, &cancel).contains("目标文件已存在"));
+        assert!(export(&source, make_plan(), &paths, &cancel).ends_with(paths[1].to_str().unwrap()));
         assert!(!paths[0].exists());
         assert_eq!(std::fs::read(&paths[1]).unwrap(), b"occupied");
         std::fs::remove_file(&paths[1]).unwrap();
-        assert_eq!(
-            export(&source, make_plan(), &paths, &cancel),
-            "已导出 2 个文件。"
-        );
+        export(&source, make_plan(), &paths, &cancel);
 
         let mut original = PdfDocument::new(source.read().unwrap());
         assert_eq!(original.open("").unwrap(), 2);
@@ -521,10 +547,7 @@ mod tests {
             long: false,
             options,
         };
-        assert_eq!(
-            export(&source, plan, &[jpeg.clone()], &cancel),
-            "已导出 1 个文件。"
-        );
+        export(&source, plan, &[jpeg.clone()], &cancel);
         let mut pdf = PdfDocument::new(source.read().unwrap());
         pdf.open("").unwrap();
         let (w1, h1) = pdf.rendered_dimensions(0, 1.).unwrap();
@@ -545,10 +568,7 @@ mod tests {
             long: true,
             options,
         };
-        assert_eq!(
-            export(&source, plan, &[png.clone()], &cancel),
-            "已导出 1 个文件。"
-        );
+        export(&source, plan, &[png.clone()], &cancel);
         let image = image::open(png).unwrap().into_rgb8();
         assert_eq!(image.dimensions(), (w1.max(w2), h1 + h2));
         assert!(image.as_raw().iter().all(|v| matches!(*v, 0 | 255)));

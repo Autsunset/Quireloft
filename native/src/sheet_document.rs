@@ -1,10 +1,12 @@
 use crate::cell_editor::{self, CellEditor, Finish};
+use crate::document_controls::mode_button;
 use crate::files::{FileVersion, SaveTarget};
 use crate::grid::{CellInput, Content, Grid};
+use crate::locale::{localized, tr};
 use crate::session::WorkbookEdits;
 use crate::text_find::Find;
 use crate::workbook::{cell_label, column_label, Position, Range, RestoredBook, Workbook};
-use cpui::{Color, Frame, Key, Rect, Shortcut, Ui};
+use cpui::{Color, Frame, IconName, Key, Rect, Shortcut, Ui};
 use quireloft_office::Format;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -75,7 +77,7 @@ impl SheetDocument {
         let result = match loading.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("工作簿恢复任务已中断。".into()),
+            Err(TryRecvError::Disconnected) => Err(tr("工作簿恢复任务已中断。").into()),
         };
         self.loading = None;
         match result {
@@ -97,11 +99,11 @@ impl SheetDocument {
     fn reload_view(&mut self, ui: &mut Ui<'_>, version: &FileVersion) {
         let retry = ui.column().fill().center().gap(8).children(|ui| {
             if self.load_error.is_empty() {
-                ui.text("正在恢复工作簿…").muted();
+                ui.text(tr("正在恢复工作簿…")).muted();
                 false
             } else {
                 ui.text(&self.load_error).muted();
-                ui.button("重试").outline().clicked()
+                ui.button(tr("重试")).outline().clicked()
             }
         });
         if self.loading.is_none() && (self.load_error.is_empty() || retry) {
@@ -153,7 +155,7 @@ impl SheetDocument {
 
     pub fn restore(&mut self, edits: &WorkbookEdits) -> Result<(), String> {
         if !self.can_save() {
-            return Err("工作簿预览正在恢复。".into());
+            return Err(tr("工作簿预览正在恢复。").into());
         }
         self.find.invalidate();
         self.book.restore(edits);
@@ -236,7 +238,7 @@ impl SheetDocument {
     ) -> Result<bool, String> {
         let direction = self
             .find
-            .controls_with_label(ui, shortcut, "查找当前工作表");
+            .controls_with_label(ui, shortcut, tr("查找当前工作表"));
         let mut hit = self.find.poll();
         if let Some(forward) = direction {
             self.apply_edit();
@@ -276,64 +278,70 @@ impl SheetDocument {
         let mut history = None;
         ui.flow().w_fill().px(16).py(4).gap(6).children(|ui| {
             if ui
-                .button("撤销")
+                .button(tr("撤销"))
                 .ghost()
                 .small()
+                .icon(IconName::Undo)
+                .icon_only()
+                .tooltip(tr("撤销"))
                 .disabled(!self.book.can_undo() && self.input == self.original)
                 .clicked()
             {
                 history = Some(true);
             }
             if ui
-                .button("重做")
+                .button(tr("重做"))
                 .ghost()
                 .small()
+                .icon(IconName::Redo)
+                .icon_only()
+                .tooltip(tr("重做"))
                 .disabled(!self.book.can_redo() || self.input != self.original)
                 .clicked()
             {
                 history = Some(false);
             }
-            let mut bold = active.bold.unwrap_or(false);
-            let mut italic = active.italic.unwrap_or(false);
-            let mut underline = active.underline.unwrap_or(false);
-            if ui.checkbox(&mut bold, "加粗").changed() {
-                patch.bold = Some(bold);
+            let bold = active.bold.unwrap_or(false);
+            let italic = active.italic.unwrap_or(false);
+            let underline = active.underline.unwrap_or(false);
+            if mode_button(ui, tr("加粗"), IconName::Bold, bold) {
+                patch.bold = Some(!bold);
             }
-            if ui.checkbox(&mut italic, "斜体").changed() {
-                patch.italic = Some(italic);
+            if mode_button(ui, tr("斜体"), IconName::Italic, italic) {
+                patch.italic = Some(!italic);
             }
-            if ui.checkbox(&mut underline, "下划线").changed() {
-                patch.underline = Some(underline);
+            if mode_button(ui, tr("下划线"), IconName::Underline, underline) {
+                patch.underline = Some(!underline);
             }
 
             let prior_align = active.align.as_deref().unwrap_or("general");
             let mut align = prior_align;
             let alignments = [
-                ("general", "自动对齐"),
-                ("left", "左对齐"),
-                ("center", "居中"),
-                ("right", "右对齐"),
+                ("general", tr("自动对齐")),
+                ("left", tr("左对齐")),
+                ("center", tr("居中")),
+                ("right", tr("右对齐")),
             ];
             if ui
                 .select(&mut align, &alignments)
                 .w(104)
-                .aria_label("单元格对齐")
+                .aria_label(tr("单元格对齐"))
                 .changed()
             {
                 patch.align = Some(align.to_owned());
             }
             let mut number = active.number.unwrap_or(0);
             let numbers = [
-                (0, "常规"),
-                (2, "两位小数"),
-                (9, "百分比"),
-                (10, "百分比（两位）"),
-                (14, "日期"),
+                (0, tr("常规")),
+                (2, tr("两位小数")),
+                (9, tr("百分比")),
+                (10, tr("百分比（两位）")),
+                (14, tr("日期")),
             ];
             if ui
                 .select(&mut number, &numbers)
                 .w(132)
-                .aria_label("数字格式")
+                .aria_label(tr("数字格式"))
                 .changed()
             {
                 patch.number = Some(number);
@@ -344,14 +352,14 @@ impl SheetDocument {
                 .w(72)
                 .step(0.5)
                 .decimals(1)
-                .aria_label("字号（磅）")
+                .aria_label(tr("字号（磅）"))
                 .changed()
             {
                 patch.size = Some((size * 2.).round() / 2.);
             }
             let mut family = active.font.as_deref().unwrap_or("");
             let mut fonts = vec![
-                ("", "字体"),
+                ("", tr("字体")),
                 ("Calibri", "Calibri"),
                 ("Arial", "Arial"),
                 ("Times New Roman", "Times New Roman"),
@@ -369,15 +377,15 @@ impl SheetDocument {
             if ui
                 .select(&mut family, &fonts)
                 .w(112)
-                .aria_label("单元格字体")
+                .aria_label(tr("单元格字体"))
                 .changed()
                 && !family.is_empty()
             {
                 patch.font = Some(family.to_owned());
             }
             for (label, original, default, destination) in [
-                ("字色", &active.color, 0x000000, &mut patch.color),
-                ("填充", &active.fill, 0xffffff, &mut patch.fill),
+                (tr("字色"), &active.color, 0x000000, &mut patch.color),
+                (tr("填充"), &active.fill, 0xffffff, &mut patch.fill),
             ] {
                 let mut color = Color::hex(
                     original
@@ -403,12 +411,17 @@ impl SheetDocument {
 
     pub fn copy(&mut self, ui: &mut Ui<'_>) -> Result<String, String> {
         if !self.loaded() {
-            return Err("工作簿预览正在恢复。".into());
+            return Err(tr("工作簿预览正在恢复。").into());
         }
         self.apply_edit();
         let range = self.grid.selection;
         ui.copy_text(self.book.copy(range)?);
-        Ok(format!("已复制 {}", range_label(range)))
+        Ok(localized!(
+            "已复制 {}",
+            "Copied {}",
+            "已複製 {}",
+            range_label(range)
+        ))
     }
 
     pub fn ui(
@@ -461,7 +474,7 @@ impl SheetDocument {
             .map(|(i, entry)| (i, entry.name.as_str()))
             .collect::<Vec<_>>();
         ui.row().w_fill().px(16).py(8).gap(10).children(|ui| {
-            ui.text("工作表").muted();
+            ui.text(tr("工作表")).muted();
             ui.select(&mut sheet, &options)
                 .w(200)
                 .disabled(self.loading.is_some());
@@ -492,7 +505,12 @@ impl SheetDocument {
         let dimensions = self.grid.workbook_size(self.book.dimensions);
         let revision = self.book.revision();
         let mut grid_error = None;
-        let label = format!("单元格 {} 内容或公式", cell_label(self.grid.active));
+        let label = localized!(
+            "单元格 {} 内容或公式",
+            "Cell {} value or formula",
+            "單元格 {} 內容或公式",
+            cell_label(self.grid.active)
+        );
         let editor = if self.editor.open() {
             Some(CellInput {
                 editor: &mut self.editor,
@@ -523,7 +541,7 @@ impl SheetDocument {
         if !self.editor.open() {
             if let Some(replacement) = cell_editor::activation(ui, &grid, double_click) {
                 if self.grouped {
-                    *status = "该单元格属于数组公式或数据表，不能单独编辑。".into();
+                    *status = tr("该单元格属于数组公式或数据表，不能单独编辑。").into();
                 } else {
                     if let Some(value) = replacement {
                         self.input = value;
@@ -552,7 +570,11 @@ impl SheetDocument {
                     self.load_input(self.grid.active)?;
                     self.grid.selection = selection;
                     self.find.invalidate();
-                    *status = format!("已粘贴 {count} 个单元格。");
+                    *status = localized!(
+                        "已粘贴 {count} 个单元格。",
+                        "Pasted {count} cells.",
+                        "已粘貼 {count} 個單元格。"
+                    );
                 }
             } else if ui.key_pressed_on(&grid, Key::Delete)
                 || ui.key_pressed_on(&grid, Key::Backspace)
@@ -563,7 +585,11 @@ impl SheetDocument {
                 self.load_input(self.grid.active)?;
                 self.grid.selection = selection;
                 self.find.invalidate();
-                *status = format!("已清空 {count} 个单元格。");
+                *status = localized!(
+                    "已清空 {count} 个单元格。",
+                    "Cleared {count} cells.",
+                    "已清空 {count} 個單元格。"
+                );
             } else if let Some(patch) = [
                 (
                     'b',
@@ -600,11 +626,16 @@ impl SheetDocument {
         let left = self.grid.left;
         self.grid.left = self.grid.left.min(limit);
         ui.row().w_fill().px(16).py(6).gap(10).children(|ui| {
-            ui.text(format!("列 {}", column_label(self.grid.left)))
-                .w(80);
+            ui.text(localized!(
+                "列 {}",
+                "Column {}",
+                "列 {}",
+                column_label(self.grid.left)
+            ))
+            .w(80);
             ui.slider(&mut self.grid.left, 1..=limit)
                 .disabled(limit == 1)
-                .aria_label("横向滚动");
+                .aria_label(tr("横向滚动"));
         });
         if left != self.grid.left || revision != self.book.revision() {
             ui.request_repaint();

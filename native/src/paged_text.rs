@@ -1,6 +1,8 @@
 use crate::document_controls::{encoding_menu, ending_menu, EncodingAction};
 use crate::encoding::{normalize_lines, Encoding};
 use crate::files::{FileVersion, SaveTarget};
+use crate::locale::{localized, tr};
+use crate::source_code::SourceCode;
 use crate::text_document::Ending;
 use crate::text_find::{Find, Matches};
 use cpui::Ui;
@@ -48,6 +50,8 @@ pub struct PagedText {
     read_error: Option<String>,
     reload: Option<Receiver<Result<Box<Self>, String>>>,
     generation: u64,
+    code: Option<SourceCode>,
+    focus_editor: bool,
 }
 
 impl PagedText {
@@ -111,6 +115,8 @@ impl PagedText {
             read_error: None,
             reload: None,
             generation: 0,
+            code: (!csv).then(|| SourceCode::for_path(path)).flatten(),
+            focus_editor: false,
         };
         if let Err(error) = document.load_page(path, 0) {
             if csv {
@@ -122,7 +128,7 @@ impl PagedText {
     }
 
     fn read_page(&self, path: &Path, index: usize) -> Result<String, String> {
-        let page = self.pages.get(index).ok_or("文本页超出范围。")?;
+        let page = self.pages.get(index).ok_or(tr("文本页超出范围。"))?;
         let mut file = File::open(path).map_err(|e| e.to_string())?;
         self.decode_page(&mut file, page, index)
     }
@@ -225,7 +231,7 @@ impl PagedText {
 
     pub fn restore(&mut self, path: &Path, edits: &Edits) -> Result<(), String> {
         if edits.keys().any(|&index| index >= self.pages.len()) {
-            return Err("分页草稿的位置超出范围。".into());
+            return Err(tr("分页草稿的位置超出范围。").into());
         }
         let original = self.read_page(path, self.index)?;
         self.text
@@ -242,7 +248,7 @@ impl PagedText {
         version: &mut FileVersion,
     ) -> Result<(), String> {
         if !self.can_save() {
-            return Err("当前分块无法保存。请先选择可读取的编码。".into());
+            return Err(tr("当前分块无法保存。请先选择可读取的编码。").into());
         }
         self.apply();
         if !self.dirty() {
@@ -400,6 +406,19 @@ impl PagedText {
         self.status_controls_with_pending(ui, path, version, saving, false);
     }
 
+    pub fn view_controls(&mut self, ui: &mut Ui<'_>) {
+        if let Some(code) = &mut self.code {
+            if code.controls(ui) {
+                self.focus_editor = !code.reading;
+                ui.request_repaint();
+            }
+        }
+    }
+
+    pub fn release_hidden_preview(&mut self) -> bool {
+        self.code.as_mut().is_some_and(SourceCode::invalidate)
+    }
+
     pub fn status_controls_with_pending(
         &mut self,
         ui: &mut Ui<'_>,
@@ -452,7 +471,7 @@ impl PagedText {
         }
         if self.reload.is_some() {
             ui.column().fill().center().children(|ui| {
-                ui.text("正在按选定编码重新分块…").muted();
+                ui.text(tr("正在按选定编码重新分块…")).muted();
             });
             return;
         }
@@ -464,22 +483,32 @@ impl PagedText {
         }
         let mut page = self.index + 1;
         ui.row().w_fill().px(16).py(8).gap(8).children(|ui| {
-            if ui.button("上一段").outline().disabled(page == 1).clicked() {
+            if ui
+                .button(tr("上一段"))
+                .outline()
+                .disabled(page == 1)
+                .clicked()
+            {
                 page -= 1;
             }
             if ui
-                .button("下一段")
+                .button(tr("下一段"))
                 .outline()
                 .disabled(page == self.pages.len())
                 .clicked()
             {
                 page += 1;
             }
-            ui.text(format!("第 {} 行", self.pages[self.index].line))
-                .muted();
+            ui.text(localized!(
+                "第 {} 行",
+                "Line {}",
+                "第 {} 行",
+                self.pages[self.index].line
+            ))
+            .muted();
             ui.number_input(&mut page, 1..=self.pages.len())
                 .w(96)
-                .aria_label("文本块");
+                .aria_label(tr("文本块"));
             ui.text(format!("/ {}", self.pages.len())).muted();
         });
         if page != self.index + 1 {
@@ -514,8 +543,24 @@ impl PagedText {
             true,
         );
         ui.key((self.generation, self.index), |ui| {
-            if crate::text_document::edit(ui, &mut self.text, &mut false, zoom) {
+            if let Some(code) = self.code.as_mut().filter(|code| code.reading) {
+                let reveal = hit
+                    .filter(|hit| hit.page == self.index)
+                    .map(|hit| hit.offset);
+                code.show(
+                    ui,
+                    &self.text,
+                    self.generation,
+                    self.index,
+                    self.pages[self.index].line,
+                    zoom,
+                    reveal,
+                );
+            } else if crate::text_document::edit(ui, &mut self.text, &mut self.focus_editor, zoom) {
                 self.find.invalidate();
+                if let Some(code) = &mut self.code {
+                    code.invalidate();
+                }
             }
         });
     }
@@ -528,11 +573,14 @@ impl PagedText {
         let result = match self.reload.as_ref()?.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("编码重读任务已中断。".into()),
+            Err(TryRecvError::Disconnected) => Err(tr("编码重读任务已中断。").into()),
         };
         self.reload = None;
         Some(result.map(|mut document| {
             document.generation = self.generation.wrapping_add(1);
+            if let (Some(next), Some(previous)) = (&mut document.code, &self.code) {
+                next.reading = previous.reading;
+            }
             *self = *document;
         }))
     }
@@ -683,7 +731,12 @@ fn decode_page(
 }
 
 fn block_error(index: usize, error: String) -> io::Error {
-    io::Error::other(format!("第 {} 段 · {error}", index + 1))
+    io::Error::other(localized!(
+        "第 {} 段 · {error}",
+        "Section {} · {error}",
+        "第 {} 段 · {error}",
+        index + 1
+    ))
 }
 
 fn append_pages(pages: &mut Vec<Page>, data: &[f64]) {
@@ -833,10 +886,11 @@ mod tests {
         let mut version = FileVersion::read(&path).unwrap();
         let mut doc = PagedText::open(&path).unwrap();
         doc.target_encoding = Some(Encoding::Windows1252);
-        assert!(doc
+        let section = doc.page_count().to_string();
+        let error = doc
             .save(SaveTarget::in_place(&path), &mut version)
-            .unwrap_err()
-            .contains("第 "));
+            .unwrap_err();
+        assert!(error.split_once(" · ").unwrap().0.contains(&section));
         assert!(doc.dirty());
         assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
     }

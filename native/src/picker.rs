@@ -1,3 +1,4 @@
+use crate::locale::tr;
 use cpui::Ui;
 use std::path::{Path, PathBuf};
 
@@ -19,7 +20,7 @@ pub struct Picker {
 #[cfg(not(windows))]
 impl Picker {
     pub fn files(&mut self, ui: &mut Ui<'_>) {
-        ui.show_file_dialog("open", cpui::FileDialog::open_files().title("打开文件"));
+        ui.show_file_dialog("open", cpui::FileDialog::open_files().title(tr("打开文件")));
     }
 
     pub fn folder(&mut self, ui: &mut Ui<'_>, initial: Option<&Path>) {
@@ -40,39 +41,41 @@ impl Picker {
             return Some(Selection::Folder(path));
         }
         let mut selection = None;
-        ui.dialog("open-folder").title("打开文件夹").children(|ui| {
-            let path = ui
-                .text_input(&mut self.folder_path)
-                .placeholder("输入或粘贴文件夹路径")
-                .aria_label("文件夹路径")
-                .w_fill()
-                .response();
-            if std::mem::take(&mut self.focus_path) {
-                ui.focus(&path);
-            }
-            ui.row().w_fill().gap(6).children(|ui| {
-                if ui.button("浏览…").outline().clicked() {
-                    let mut dialog = cpui::FileDialog::open_folder().title("打开文件夹");
-                    if !self.folder_path.is_empty() {
-                        dialog = dialog.directory(&self.folder_path);
+        ui.dialog("open-folder")
+            .title(tr("打开文件夹"))
+            .children(|ui| {
+                let path = ui
+                    .text_input(&mut self.folder_path)
+                    .placeholder(tr("输入或粘贴文件夹路径"))
+                    .aria_label(tr("文件夹路径"))
+                    .w_fill()
+                    .response();
+                if std::mem::take(&mut self.focus_path) {
+                    ui.focus(&path);
+                }
+                ui.row().w_fill().gap(6).children(|ui| {
+                    if ui.button(tr("浏览…")).outline().clicked() {
+                        let mut dialog = cpui::FileDialog::open_folder().title(tr("打开文件夹"));
+                        if !self.folder_path.is_empty() {
+                            dialog = dialog.directory(&self.folder_path);
+                        }
+                        ui.show_file_dialog("browse-folders", dialog);
                     }
-                    ui.show_file_dialog("browse-folders", dialog);
-                }
-                ui.spacer();
-                if ui.button("取消").ghost().clicked() {
-                    ui.close_dialog("open-folder");
-                }
-                let open = ui
-                    .button("打开")
-                    .primary()
-                    .disabled(self.folder_path.is_empty())
-                    .clicked();
-                if !self.folder_path.is_empty() && (path.submitted() || open) {
-                    selection = Some(Selection::Folder(PathBuf::from(&self.folder_path)));
-                    ui.close_dialog("open-folder");
-                }
+                    ui.spacer();
+                    if ui.button(tr("取消")).ghost().clicked() {
+                        ui.close_dialog("open-folder");
+                    }
+                    let open = ui
+                        .button(tr("打开"))
+                        .primary()
+                        .disabled(self.folder_path.is_empty())
+                        .clicked();
+                    if !self.folder_path.is_empty() && (path.submitted() || open) {
+                        selection = Some(Selection::Folder(PathBuf::from(&self.folder_path)));
+                        ui.close_dialog("open-folder");
+                    }
+                });
             });
-        });
         selection
     }
 }
@@ -92,9 +95,9 @@ impl Picker {
             return;
         }
         let mut dialog = rfd::FileDialog::new().set_title(if folder {
-            "打开文件夹"
+            tr("打开文件夹")
         } else {
-            "打开文件"
+            tr("打开文件")
         });
         if let Some(path) = initial {
             dialog = dialog.set_directory(path);

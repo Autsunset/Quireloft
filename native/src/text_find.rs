@@ -1,3 +1,4 @@
+use crate::locale::{localized, tr};
 use cpui::{Key, Ui};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -80,7 +81,7 @@ impl<T: Copy + Send + 'static> Find<T> {
     }
 
     pub fn controls(&mut self, ui: &mut Ui<'_>, shortcut: bool) -> Option<bool> {
-        self.controls_with_label(ui, shortcut, "查找全文")
+        self.controls_with_label(ui, shortcut, tr("查找全文"))
     }
 
     pub fn controls_with_label(
@@ -112,7 +113,7 @@ impl<T: Copy + Send + 'static> Find<T> {
                 self.invalidate();
             }
             if ui
-                .button("上一处")
+                .button(tr("上一处"))
                 .outline()
                 .small()
                 .disabled(self.query.is_empty())
@@ -121,7 +122,7 @@ impl<T: Copy + Send + 'static> Find<T> {
                 direction = Some(false);
             }
             let next = ui
-                .button("下一处")
+                .button(tr("下一处"))
                 .outline()
                 .small()
                 .disabled(self.query.is_empty())
@@ -129,7 +130,7 @@ impl<T: Copy + Send + 'static> Find<T> {
             if !self.query.is_empty() && (input.submitted() || next) {
                 direction = Some(true);
             }
-            if ui.button("关闭查找").ghost().small().clicked()
+            if ui.button(tr("关闭查找")).ghost().small().clicked()
                 || input.focused() && ui.key_pressed(Key::Escape)
             {
                 self.open = false;
@@ -217,7 +218,7 @@ impl<T: Copy + Send + 'static> Find<T> {
         let result = match task.result.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => Err("查找任务中断。".into()),
+            Err(mpsc::TryRecvError::Disconnected) => Err(tr("查找任务中断。").into()),
         };
         let forward = task.forward;
         self.task = None;
@@ -233,7 +234,7 @@ impl<T: Copy + Send + 'static> Find<T> {
             return;
         }
         let label = if self.task.is_some() {
-            "正在查找…".into()
+            tr("正在查找…").into()
         } else if !self.message.is_empty() {
             self.message.clone()
         } else if let Some(matches) = &self.matches {
@@ -246,7 +247,7 @@ impl<T: Copy + Send + 'static> Find<T> {
                     location(hit)
                 )
             } else {
-                "未找到匹配项。".into()
+                tr("未找到匹配项。").into()
             }
         } else {
             return;
@@ -264,7 +265,7 @@ impl Find {
         }
         if self.task.is_some() || !self.message.is_empty() {
             let label = if self.task.is_some() {
-                "正在查找…"
+                tr("正在查找…")
             } else {
                 &self.message
             };
@@ -293,7 +294,9 @@ impl Find {
                         .count() as u64;
                 let suffix = if matches.capped { "+" } else { "" };
                 ui.row().w_fill().px(16).pb(6).gap(8).children(|ui| {
-                    ui.text(format!(
+                    ui.text(localized!(
+                        "{}/{}{suffix} · 第 {line} 行",
+                        "{}/{}{suffix} · Line {line}",
                         "{}/{}{suffix} · 第 {line} 行",
                         self.current + 1,
                         matches.hits.len()
@@ -308,9 +311,9 @@ impl Find {
                 });
             } else {
                 let message = if matches.hits.is_empty() {
-                    "未找到匹配项。"
+                    tr("未找到匹配项。")
                 } else {
-                    "可用上一处或下一处查看匹配项。"
+                    tr("可用上一处或下一处查看匹配项。")
                 };
                 ui.row().w_fill().px(16).pb(6).children(|ui| {
                     ui.text(message).muted();

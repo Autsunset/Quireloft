@@ -1,3 +1,4 @@
+use crate::locale::{localized, tr};
 use cpui::{Key, Ui, Waker};
 use quireloft_pdf::PdfDocument;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -142,7 +143,7 @@ impl PdfFind {
                         forward,
                     });
                 } else {
-                    self.error = "PDF 后台任务已中断。".into();
+                    self.error = tr("PDF 后台任务已中断。").into();
                 }
             }
         }
@@ -177,7 +178,7 @@ impl PdfFind {
         let result = match job.results.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return None,
-            Err(mpsc::TryRecvError::Disconnected) => Err("PDF 搜索任务已中断。".into()),
+            Err(mpsc::TryRecvError::Disconnected) => Err(tr("PDF 搜索任务已中断。").into()),
         };
         let forward = job.forward;
         self.scan = None;
@@ -216,8 +217,8 @@ impl PdfFind {
                 .text_input(&mut self.query)
                 .w_fill()
                 .max_length(1024)
-                .placeholder("查找 PDF 文字")
-                .aria_label("查找 PDF 文字")
+                .placeholder(tr("查找 PDF 文字"))
+                .aria_label(tr("查找 PDF 文字"))
                 .response();
             if std::mem::take(&mut self.focus) {
                 ui.focus(&input);
@@ -227,18 +228,18 @@ impl PdfFind {
             }
             let disabled = self.query.is_empty() || self.scan.is_some();
             let before = ui
-                .button("上一处")
+                .button(tr("上一处"))
                 .outline()
                 .small()
                 .disabled(disabled)
                 .clicked();
             let after = ui
-                .button("下一处")
+                .button(tr("下一处"))
                 .outline()
                 .small()
                 .disabled(disabled)
                 .clicked();
-            if ui.button("关闭查找").ghost().small().clicked()
+            if ui.button(tr("关闭查找")).ghost().small().clicked()
                 || input.focused() && ui.key_pressed(Key::Escape)
             {
                 self.open = false;
@@ -254,14 +255,16 @@ impl PdfFind {
         if self.open && (self.scan.is_some() || self.results.is_some() || !self.error.is_empty()) {
             ui.row().w_fill().px(16).pb(4).children(|ui| {
                 if self.scan.is_some() {
-                    ui.text("正在查找 PDF…").text_sm().muted();
+                    ui.text(tr("正在查找 PDF…")).text_sm().muted();
                 } else if !self.error.is_empty() {
                     ui.text(&self.error).text_sm().muted();
                 } else if let Some(results) = &self.results {
                     if let Some(hit) = results.hits.get(self.current) {
                         let suffix = if results.capped { "+" } else { "" };
-                        ui.text(format!(
+                        ui.text(localized!(
                             "{}/{}{suffix} · 第 {} 页",
+                            "{}/{}{suffix} · Page {}",
+                            "{}/{}{suffix} · 第 {} 頁",
                             self.current + 1,
                             results.hits.len(),
                             hit.page + 1
@@ -269,7 +272,7 @@ impl PdfFind {
                         .text_sm()
                         .muted();
                     } else {
-                        ui.text("未找到匹配文字。").text_sm().muted();
+                        ui.text(tr("未找到匹配文字。")).text_sm().muted();
                     }
                 }
             });

@@ -1,7 +1,9 @@
-use cpui::{IconName, Ui};
+use crate::locale::{localized, tr};
+use cpui::{Font, IconName, Response, Side, Ui};
 
-use crate::library_actions::{self, Actions, Event, Item};
+use crate::library_actions::{self, Actions, Command, Event, Item};
 use crate::picker::Picker;
+use crate::theme::{file_icon, icon_action};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
@@ -62,6 +64,8 @@ pub struct Library {
     directory: Option<Directory>,
     pending: Option<Scan>,
     filter: String,
+    filter_visible: bool,
+    breadcrumb: Option<BreadcrumbDirectory>,
     filtered: Vec<usize>,
     error: String,
     opening_file: Option<PathBuf>,
@@ -106,7 +110,170 @@ pub struct Sidebar {
     pub visible: bool,
 }
 
+pub enum BreadcrumbAction {
+    Open(PathBuf),
+    Browse(PathBuf),
+}
+
+struct BreadcrumbDirectory {
+    folder: PathBuf,
+    scan: Option<Scan>,
+    entries: Option<Directory>,
+    error: String,
+}
+
+impl BreadcrumbDirectory {
+    fn new(ui: &Ui<'_>, folder: PathBuf) -> Self {
+        let scan = start_scan(ui, folder.clone(), false);
+        Self {
+            folder,
+            scan: Some(scan),
+            entries: None,
+            error: String::new(),
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui<'_>, active: Option<&Path>) -> Option<BreadcrumbAction> {
+        if let Some(scan) = &self.scan {
+            match scan.result.try_recv() {
+                Ok(result) => {
+                    self.scan = None;
+                    match result {
+                        Ok(directory) => self.entries = Some(directory),
+                        Err(error) => self.error = error,
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.scan = None;
+                    self.error = tr("文件夹读取中断。").into();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let parent = self.folder.parent();
+        let (up, browse) = ui.row().w_fill().gap(4).children(|ui| {
+            let up = icon_action(ui, IconName::ArrowUp, tr("上一级"), parent.is_some()).clicked();
+            let label = ui
+                .text(display_path(&self.folder))
+                .text_sm()
+                .muted()
+                .truncate()
+                .w_fill()
+                .response();
+            if label.hovered() {
+                ui.tooltip(&label, display_path(&self.folder));
+            }
+            let browse = icon_action(
+                ui,
+                IconName::FolderOpen,
+                tr("在文件栏中打开此文件夹"),
+                self.entries.is_some(),
+            )
+            .clicked();
+            (up, browse)
+        });
+        if up {
+            if let Some(parent) = parent {
+                *self = Self::new(ui, parent.to_owned());
+                ui.request_repaint();
+                return None;
+            }
+        }
+        if browse {
+            ui.close_popover();
+            return Some(BreadcrumbAction::Browse(self.folder.clone()));
+        }
+        if self.scan.is_some() {
+            ui.text(tr("正在读取文件夹…")).text_sm().muted();
+        } else if !self.error.is_empty() {
+            ui.text(&self.error).w_fill().text_sm().muted();
+        }
+        let directory = self.entries.as_ref()?;
+        if directory.entries.is_empty() {
+            ui.text(tr("空文件夹")).text_sm().muted();
+            return None;
+        }
+        let mut clicked = None;
+        let max_height = (ui.window_size().1 - 140.0).clamp(96.0, 440.0);
+        let height = (directory.entries.len() as f32 * 28.0).min(max_height);
+        ui.key(&directory.path, |ui| {
+            ui.list(directory.entries.len())
+                .row_height(28)
+                .h(height)
+                .show(|ui, index| {
+                    let child = &directory.entries[index];
+                    let path = directory.path.join(&child.name);
+                    let current = active.is_some_and(|active| same_path(&path, active));
+                    if entry_button(ui, &path, child.folder, current).clicked() {
+                        clicked = Some((path, child.folder));
+                    }
+                });
+        });
+        match clicked {
+            Some((path, true)) => {
+                *self = Self::new(ui, path);
+                ui.request_repaint();
+                None
+            }
+            Some((path, false)) => {
+                ui.close_popover();
+                Some(BreadcrumbAction::Open(path))
+            }
+            None => None,
+        }
+    }
+}
+
 impl Library {
+    pub fn breadcrumbs(
+        &mut self,
+        ui: &mut Ui<'_>,
+        active: Option<&Path>,
+    ) -> Option<BreadcrumbAction> {
+        let folder = active
+            .and_then(Path::parent)
+            .filter(|path| !path.as_os_str().is_empty())
+            .or_else(|| self.folder());
+        let folder = folder.map(Path::to_owned);
+        let Some(folder) = folder else {
+            self.breadcrumb = None;
+            return None;
+        };
+        let action = ui.row().gap(1).children(|ui| {
+            let dir = crumb(ui, &folder, 106.0);
+            let mut action = self.crumb_menu(ui, &dir, &folder, active);
+            if let Some(path) = active {
+                let muted = ui.theme().muted_foreground;
+                ui.icon(IconName::ChevronRight).size(12).text_color(muted);
+                let file = crumb(ui, path, 180.0);
+                action = self.crumb_menu(ui, &file, &folder, active).or(action);
+            }
+            action
+        });
+        action
+    }
+
+    fn crumb_menu(
+        &mut self,
+        ui: &mut Ui<'_>,
+        trigger: &Response,
+        folder: &Path,
+        active: Option<&Path>,
+    ) -> Option<BreadcrumbAction> {
+        ui.popover(trigger)
+            .side(Side::Top)
+            .w(308)
+            .children(|ui| {
+                if trigger.clicked() || self.breadcrumb.is_none() {
+                    self.breadcrumb = Some(BreadcrumbDirectory::new(ui, folder.to_owned()));
+                }
+                self.breadcrumb
+                    .as_mut()
+                    .and_then(|menu| menu.show(ui, active))
+            })
+            .flatten()
+    }
+
     pub fn restore(&mut self, mut state: LibraryState) {
         let mut recent = Vec::<Recent>::new();
         for item in state.recent.drain(..) {
@@ -186,23 +353,7 @@ impl Library {
         self.mode = Mode::Folder;
         self.path_input = display_path(&path).to_string();
         self.error.clear();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
-        let (tx, result) = mpsc::channel();
-        let wake = ui.waker();
-        std::thread::spawn(move || {
-            let result = scan(&path, &worker_cancel)
-                .map_err(|error| format!("无法读取文件夹 {} · {error}", display_path(&path)));
-            if !worker_cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(result);
-                wake.wake();
-            }
-        });
-        self.pending = Some(Scan {
-            cancel,
-            result,
-            remember,
-        });
+        self.pending = Some(start_scan(ui, path, remember));
         ui.request_repaint();
     }
 
@@ -213,7 +364,7 @@ impl Library {
         let result = match pending.result.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err("文件夹读取中断。".into()),
+            Err(mpsc::TryRecvError::Disconnected) => Err(tr("文件夹读取中断。").into()),
         };
         let remember = pending.remember;
         self.pending = None;
@@ -358,32 +509,55 @@ impl Library {
         active: Option<&Path>,
         protected: &impl Fn(&Path) -> bool,
     ) -> Option<Action> {
-        let mode = ui.row().w_fill().gap(6).children(|ui| {
-            let changed = ui
-                .tabs(
-                    &mut self.mode,
-                    &[(Mode::Folder, "文件夹"), (Mode::Recent, "最近打开")],
-                )
-                .line()
-                .aria_label("文件栏视图")
-                .changed();
+        let theme = ui.theme();
+        let (mode, pick, filter) = ui.row().w_fill().gap(3).children(|ui| {
+            let mut mode = self.mode;
+            for (value, icon, label) in [
+                (Mode::Folder, IconName::Folders, tr("文件夹")),
+                (Mode::Recent, IconName::History, tr("最近打开")),
+            ] {
+                if ui
+                    .row()
+                    .rounded(6)
+                    .bg(if self.mode == value {
+                        theme.secondary
+                    } else {
+                        theme.muted
+                    })
+                    .children(|ui| icon_action(ui, icon, label, true).clicked())
+                {
+                    mode = value;
+                }
+            }
             ui.spacer();
-            let pick = ui
-                .button("打开文件夹")
-                .small()
-                .ghost()
-                .icon(IconName::FolderOpen)
-                .icon_only()
-                .tooltip("打开文件夹 (Ctrl+Shift+O)")
-                .clicked();
-            (changed, pick)
+            let filter = self.mode == Mode::Folder
+                && self.directory.is_some()
+                && icon_action(ui, IconName::Search, tr("筛选此文件夹"), true).clicked();
+            let pick = icon_action(
+                ui,
+                IconName::FolderOpen,
+                tr("打开文件夹 (Ctrl+Shift+O)"),
+                true,
+            )
+            .clicked();
+            (mode, pick, filter)
         });
-        if mode.0 {
+        if mode != self.mode {
+            self.mode = mode;
             self.error.clear();
             ui.request_repaint();
         }
-        if mode.1 {
+        if pick {
             return Some(Action::Pick);
+        }
+        if filter {
+            self.filter_visible = !self.filter_visible;
+            if !self.filter_visible {
+                self.filter.clear();
+                self.filtered.clear();
+                self.list_revision = self.list_revision.wrapping_add(1);
+            }
+            ui.request_repaint();
         }
         match self.mode {
             Mode::Folder => self.folders(ui, active, protected),
@@ -402,11 +576,11 @@ impl Library {
             let input = ui
                 .text_input(&mut self.path_input)
                 .w_fill()
-                .placeholder("文件夹路径")
-                .aria_label("文件夹路径")
+                .small()
+                .placeholder(tr("文件夹路径"))
+                .aria_label(tr("文件夹路径"))
                 .response();
-            let go = ui.button("前往").small().outline().clicked();
-            if (input.submitted() || go) && !self.path_input.is_empty() {
+            if input.submitted() && !self.path_input.is_empty() {
                 let path = PathBuf::from(&self.path_input);
                 let path = match directory {
                     Some(dir) if path.is_relative() => dir.path.join(path),
@@ -418,7 +592,7 @@ impl Library {
             }
         });
         if self.pending.is_some() {
-            ui.text("正在读取文件夹…").muted();
+            ui.text(tr("正在读取文件夹…")).muted();
             return action;
         }
         if !self.error.is_empty() {
@@ -426,26 +600,38 @@ impl Library {
         }
         let Some(directory) = directory else {
             if self.error.is_empty() {
-                ui.text("选择文件夹，或输入路径。").muted();
+                ui.text(tr("选择文件夹，或输入路径。")).muted();
             }
             return action;
         };
         let parent = directory.path.parent();
-        let (navigation, commands) = ui.row().w_fill().gap(6).children_with_response(|ui| {
-            let up = ui
-                .button("上一级")
-                .small()
-                .outline()
-                .disabled(parent.is_none())
-                .clicked();
-            let refresh = ui.button("刷新").small().ghost().clicked();
-            ui.text(format!("{} 项", directory.entries.len()))
-                .text_sm()
-                .muted();
+        let (navigation, commands) = ui.row().w_fill().gap(3).children_with_response(|ui| {
+            let up = icon_action(ui, IconName::ArrowUp, tr("上一级"), parent.is_some()).clicked();
+            let refresh = icon_action(ui, IconName::Refresh, tr("刷新"), true).clicked();
+            ui.spacer();
+            let idle = !self.actions.busy();
+            let new_file = icon_action(ui, IconName::FilePlus, tr("新建文件"), idle).clicked();
+            let new_folder =
+                icon_action(ui, IconName::FolderPlus, tr("新建文件夹"), idle).clicked();
             if up {
                 parent.map(|path| Action::Browse(path.to_owned(), false))
             } else if refresh {
                 Some(Action::Browse(directory.path.clone(), false))
+            } else if new_file || new_folder {
+                let root = directory.path.clone();
+                let command = if new_file {
+                    Command::NewFile
+                } else {
+                    Command::NewFolder
+                };
+                Some(Action::Manage(
+                    command,
+                    Item {
+                        path: root.clone(),
+                        folder: true,
+                    },
+                    root,
+                ))
             } else {
                 None
             }
@@ -467,11 +653,14 @@ impl Library {
                 root,
             ));
         }
-        if ui
-            .text_input(&mut self.filter)
-            .placeholder("筛选此文件夹")
-            .clearable()
-            .changed()
+        if self.filter_visible
+            && ui
+                .text_input(&mut self.filter)
+                .small()
+                .autofocus()
+                .placeholder(tr("筛选此文件夹"))
+                .clearable()
+                .changed()
         {
             self.filtered.clear();
             if !self.filter.is_empty() {
@@ -502,9 +691,9 @@ impl Library {
         };
         if count == 0 {
             ui.text(if unfiltered {
-                "空文件夹"
+                tr("空文件夹")
             } else {
-                "没有匹配的项目"
+                tr("没有匹配的项目")
             })
             .muted();
         }
@@ -523,12 +712,11 @@ impl Library {
                         path.parent() == Some(&directory.path)
                             && path.file_name() == Some(&child.name)
                     });
-                    let response =
-                        entry_button(ui, &child.name.to_string_lossy(), child.folder, current);
+                    let path = directory.path.join(&child.name);
+                    let response = entry_button(ui, &path, child.folder, current);
                     if response.clicked() {
                         selected = Some(index);
                     }
-                    let path = directory.path.join(&child.name);
                     if let Some(command) = self
                         .actions
                         .menu(ui, &response, true, true, &path, protected)
@@ -581,13 +769,15 @@ impl Library {
             ui.text(&self.error).w_fill().text_sm().muted();
         }
         if recent.is_empty() {
-            ui.text("暂无打开记录").muted();
+            ui.text(tr("暂无打开记录")).muted();
             return None;
         }
         let clear = ui.row().w_fill().children(|ui| {
-            ui.text(format!("{} 项", recent.len())).text_sm().muted();
+            ui.text(localized!("{} 项", "{} items", "{} 項", recent.len()))
+                .text_sm()
+                .muted();
             ui.spacer();
-            ui.button("清空记录").ghost().small().clicked()
+            icon_action(ui, IconName::Trash, tr("清空记录"), true).clicked()
         });
         let mut action = clear.then_some(Action::Clear);
         ui.key(self.list_revision, |ui| {
@@ -604,7 +794,7 @@ impl Library {
                         .to_string_lossy();
                     ui.row().w_fill().gap(4).children(|ui| {
                         ui.column().w_fill().children(|ui| {
-                            let response = entry_button(ui, &name, item.folder, current);
+                            let response = entry_button(ui, &item.path, item.folder, current);
                             if response.clicked() {
                                 action = Some(if item.folder {
                                     Action::Browse(item.path.clone(), true)
@@ -642,10 +832,17 @@ impl Library {
                             });
                         });
                         if ui
-                            .button("移除")
+                            .button(tr("移除"))
                             .small()
                             .ghost()
-                            .aria_label(format!("移除 {name} 的打开记录"))
+                            .icon(IconName::Close)
+                            .icon_only()
+                            .tooltip(tr("移除打开记录"))
+                            .aria_label(localized!(
+                                "移除 {name} 的打开记录",
+                                "Remove {name} from recent files",
+                                "移除 {name} 的打開記錄"
+                            ))
                             .clicked()
                         {
                             action = Some(Action::Forget(index));
@@ -657,12 +854,34 @@ impl Library {
     }
 }
 
-fn entry_button(ui: &mut Ui<'_>, name: &str, folder: bool, current: bool) -> cpui::Response {
-    let icon = if folder {
-        IconName::Folder
-    } else {
-        IconName::FileText
-    };
+fn crumb(ui: &mut Ui<'_>, path: &Path, max: f32) -> Response {
+    let theme = ui.theme();
+    let name = path_name(path);
+    let width = (ui
+        .font_system()
+        .measure(Font::ui(theme.font_size_sm), &name)
+        + 14.0)
+        .min(max);
+    ui.stack().w(width).h(26).children(|ui| {
+        let hit = ui
+            .button("")
+            .small()
+            .ghost()
+            .w_fill()
+            .aria_label(&*name)
+            .response();
+        ui.row().w_fill().h(26).px(7).children(|ui| {
+            ui.text(&*name).text_sm().truncate().w_fill();
+        });
+        if hit.hovered() {
+            ui.tooltip(&hit, display_path(path));
+        }
+        hit
+    })
+}
+
+fn entry_button(ui: &mut Ui<'_>, path: &Path, folder: bool, current: bool) -> Response {
+    let name = path_name(path);
     let theme = ui.theme();
     let mut row = ui.stack().w_fill().h(26).rounded(5);
     if current {
@@ -674,21 +893,49 @@ fn entry_button(ui: &mut Ui<'_>, name: &str, folder: bool, current: bool) -> cpu
             .w_fill()
             .small()
             .ghost()
-            .aria_label(name)
+            .aria_label(&*name)
             .response();
         ui.row().w_fill().h(26).px(8).gap(7).children(|ui| {
-            ui.icon(icon).size(15).text_color(if current {
-                theme.accent
-            } else {
-                theme.muted_foreground
-            });
-            let label = ui.text(name).w_fill().text_sm().truncate();
+            file_icon(ui, path, folder);
+            let label = ui.text(&*name).w_fill().text_sm().truncate();
             if current {
                 label.font_semibold();
+                ui.icon(IconName::Check).size(13).text_color(theme.accent);
             }
         });
         button
     })
+}
+
+fn path_name(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_name()
+        .map_or_else(|| display_path(path), |name| name.to_string_lossy())
+}
+
+fn start_scan(ui: &Ui<'_>, path: PathBuf, remember: bool) -> Scan {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
+    let (tx, result) = mpsc::channel();
+    let wake = ui.waker();
+    std::thread::spawn(move || {
+        let result = scan(&path, &worker_cancel).map_err(|error| {
+            localized!(
+                "无法读取文件夹 {} · {error}",
+                "Could not read folder {} · {error}",
+                "無法讀取資料夾 {} · {error}",
+                display_path(&path)
+            )
+        });
+        if !worker_cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(result);
+            wake.wake();
+        }
+    });
+    Scan {
+        cancel,
+        result,
+        remember,
+    }
 }
 
 fn scan(path: &Path, cancel: &AtomicBool) -> io::Result<Directory> {

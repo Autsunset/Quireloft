@@ -3,6 +3,7 @@ use crate::document_controls::mode_button;
 use crate::encoding::{normalize_lines, Encoding};
 use crate::files::FileVersion;
 use crate::grid::{CellInput, Content, Grid};
+use crate::locale::{localized, tr};
 use crate::paged_text::{Edits, PagedDraft, PagedText};
 use crate::workbook::{column_label, Position, Range, MAX_COLS, MAX_ROWS};
 use crate::{print, print_table};
@@ -138,10 +139,14 @@ impl CsvDocument {
             let mut pages = 0;
             for chunk in 0..doc.file.page_count() {
                 doc.restore_page(&path, chunk)?;
-                let index = doc
-                    .index
-                    .as_ref()
-                    .map_err(|error| format!("无法排版表格的第 {} 段 · {error}", chunk + 1))?;
+                let index = doc.index.as_ref().map_err(|error| {
+                    localized!(
+                        "无法排版表格的第 {} 段 · {error}",
+                        "Could not lay out section {} of the table · {error}",
+                        "無法排版表格的第 {} 段 · {error}",
+                        chunk + 1
+                    )
+                })?;
                 let plan = csv_print_plan(index, &doc.file.text);
                 pages += plan.len();
                 chunks.push(plan);
@@ -189,8 +194,8 @@ impl CsvDocument {
         if self.file.reloading() {
             return;
         }
-        let source = mode_button(ui, "编辑源码", IconName::Code, self.source_mode);
-        let table = mode_button(ui, "表格视图", IconName::Table, !self.source_mode);
+        let source = mode_button(ui, tr("编辑源码"), IconName::Code, self.source_mode);
+        let table = mode_button(ui, tr("表格视图"), IconName::Table, !self.source_mode);
         if (source && !self.source_mode) || (table && self.source_mode && self.index.is_ok()) {
             self.apply();
             self.source_mode = source;
@@ -262,11 +267,11 @@ impl CsvDocument {
 
     fn parse(&self) -> Result<CsvPage, String> {
         if self.file.current_record().is_none() {
-            return Err("本段包含跨块的长记录，可在源码中查看和编辑。".into());
+            return Err(tr("本段包含跨块的长记录，可在源码中查看和编辑。").into());
         }
         let index = CsvPage::parse(&self.file.text, self.delimiter)?;
         if index.row_count() > MAX_ROWS || index.columns > MAX_COLS {
-            return Err("本段超出表格可显示的行列范围。".into());
+            return Err(tr("本段超出表格可显示的行列范围。").into());
         }
         Ok(index)
     }
@@ -319,7 +324,7 @@ impl CsvDocument {
         let (top, left) = self.grid.selection.first;
         let (bottom, right) = self.grid.selection.last;
         if u64::from(bottom - top + 1) * u64::from(right - left + 1) > 250_000 {
-            return Err("单次最多复制 25 万个单元格。".into());
+            return Err(tr("单次最多复制 25 万个单元格。").into());
         }
         let mut result = String::new();
         for row in top..=bottom {
@@ -332,7 +337,7 @@ impl CsvDocument {
                 }
                 let value = index.value(&self.file.text, row - 1, col - 1);
                 if value.len() > MAX_COPY_BYTES.saturating_sub(result.len()) {
-                    return Err("所选内容超过 16 MiB，请缩小选区。".into());
+                    return Err(tr("所选内容超过 16 MiB，请缩小选区。").into());
                 }
                 if value.contains(['\t', '\r', '\n', '"']) {
                     result.push_str(&csv_edit(&value, u16::from(b'\t'), false, 0));
@@ -340,12 +345,17 @@ impl CsvDocument {
                     result.push_str(&value);
                 }
                 if result.len() > MAX_COPY_BYTES {
-                    return Err("所选内容超过 16 MiB，请缩小选区。".into());
+                    return Err(tr("所选内容超过 16 MiB，请缩小选区。").into());
                 }
             }
         }
         ui.copy_text(result);
-        Ok(format!("已复制 {}", self.selection_label()))
+        Ok(localized!(
+            "已复制 {}",
+            "Copied {}",
+            "已複製 {}",
+            self.selection_label()
+        ))
     }
 
     pub fn show(
@@ -371,7 +381,7 @@ impl CsvDocument {
         }
         if self.file.reloading() {
             ui.column().fill().center().children(|ui| {
-                ui.text("正在按选定编码重新读取表格…").muted();
+                ui.text(tr("正在按选定编码重新读取表格…")).muted();
             });
             return;
         }
@@ -379,11 +389,16 @@ impl CsvDocument {
         let mut page = self.current_page() + 1;
         if page_count > 1 {
             ui.row().w_fill().px(16).py(8).gap(8).children(|ui| {
-                if ui.button("上一段").outline().disabled(page == 1).clicked() {
+                if ui
+                    .button(tr("上一段"))
+                    .outline()
+                    .disabled(page == 1)
+                    .clicked()
+                {
                     page -= 1;
                 }
                 if ui
-                    .button("下一段")
+                    .button(tr("下一段"))
                     .outline()
                     .disabled(page == page_count)
                     .clicked()
@@ -392,7 +407,7 @@ impl CsvDocument {
                 }
                 ui.number_input(&mut page, 1..=page_count)
                     .w(90)
-                    .aria_label("CSV 段");
+                    .aria_label(tr("CSV 段"));
                 ui.text(format!("/ {page_count}")).muted();
             });
         }
@@ -439,7 +454,12 @@ impl CsvDocument {
         let dimensions = (index.row_count(), index.columns);
         self.grid.set_zoom(zoom);
         let point = self.grid.active;
-        let label = format!("单元格 {} 内容", self.label(point));
+        let label = localized!(
+            "单元格 {} 内容",
+            "Cell {} value",
+            "單元格 {} 內容",
+            self.label(point)
+        );
         let editor = self.editor.open().then_some(CellInput {
             editor: &mut self.editor,
             bounds: Range::between(point, point),
@@ -477,10 +497,15 @@ impl CsvDocument {
         self.grid.left = self.grid.left.min(limit);
         if limit > 1 {
             ui.row().w_fill().px(16).py(6).gap(10).children(|ui| {
-                ui.text(format!("列 {}", column_label(self.grid.left)))
-                    .w(72);
+                ui.text(localized!(
+                    "列 {}",
+                    "Column {}",
+                    "列 {}",
+                    column_label(self.grid.left)
+                ))
+                .w(72);
                 ui.slider(&mut self.grid.left, 1..=limit)
-                    .aria_label("横向滚动");
+                    .aria_label(tr("横向滚动"));
             });
         }
         if left != self.grid.left {

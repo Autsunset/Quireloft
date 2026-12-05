@@ -490,11 +490,17 @@ impl Publication {
                     .descendants()
                     .find(|n| tag(*n) == "body")
                     .unwrap_or(page.root_element());
-                let name = page
+                let name = body
                     .descendants()
-                    .filter(|n| matches!(tag(*n), "h1" | "h2" | "title"))
+                    .filter(|n| matches!(tag(*n), "h1" | "h2"))
                     .map(content)
-                    .find(|s| !s.is_empty());
+                    .find(|s| !s.is_empty())
+                    .or_else(|| {
+                        page.descendants()
+                            .filter(|n| tag(*n) == "title")
+                            .map(content)
+                            .find(|s| !s.is_empty())
+                    });
                 let name = page_title(name, "章节", book.pages.len());
                 book.page(name, body, part, &HashMap::new());
             }

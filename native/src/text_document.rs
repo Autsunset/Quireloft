@@ -2,7 +2,9 @@ use crate::document_controls::{encoding_menu, ending_menu, mode_button, Encoding
 use crate::encoding::{normalize_lines, Encoding};
 use crate::files::{FileVersion, SaveTarget};
 use crate::json_view::JsonView;
+use crate::locale::tr;
 use crate::markdown::{Markdown, Mode};
+use crate::source_code::SourceCode;
 use crate::svg_view::SvgView;
 use crate::text_find::{Find, Matches};
 use cpui::{IconName, Ui};
@@ -30,6 +32,7 @@ pub struct TextDocument {
     markdown: Option<Box<Markdown>>,
     json: Option<Box<JsonView>>,
     svg: Option<Box<SvgView>>,
+    code: Option<SourceCode>,
 }
 
 pub struct TextSave {
@@ -165,6 +168,9 @@ impl TextDocument {
         } else if crate::mermaid::supported(path) {
             document.svg = Some(Box::new(SvgView::mermaid()));
         }
+        if document.markdown.is_none() && document.svg.is_none() {
+            document.code = SourceCode::for_path(path);
+        }
         Ok(document)
     }
 
@@ -200,6 +206,7 @@ impl TextDocument {
             markdown: None,
             json: None,
             svg: None,
+            code: None,
         }
     }
 
@@ -210,6 +217,9 @@ impl TextDocument {
         {
             self.markdown = None;
         }
+        self.code = (self.markdown.is_none() && self.svg.is_none())
+            .then(|| SourceCode::for_path(path))
+            .flatten();
     }
 
     pub fn dirty(&self) -> bool {
@@ -227,7 +237,8 @@ impl TextDocument {
             .markdown
             .as_mut()
             .is_some_and(|view| view.release_previews());
-        svg || math
+        let code = self.code.as_mut().is_some_and(SourceCode::invalidate);
+        svg || math || code
     }
 
     pub fn source_encoding(&self) -> Encoding {
@@ -248,10 +259,13 @@ impl TextDocument {
 
     pub fn restore(&mut self, draft: &TextDraft) -> Result<(), String> {
         if !self.editable() {
-            return Err("原件无法按草稿的编码读取。".into());
+            return Err(tr("原件无法按草稿的编码读取。").into());
         }
         self.text.clone_from(&draft.text);
         self.format = draft.format;
+        if let Some(code) = &mut self.code {
+            code.invalidate();
+        }
         Ok(())
     }
 
@@ -280,7 +294,7 @@ impl TextDocument {
         let result = match receive.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("编码重读任务已中断。".into()),
+            Err(TryRecvError::Disconnected) => Err(tr("编码重读任务已中断。").into()),
         };
         self.reload = None;
         match result {
@@ -334,6 +348,7 @@ impl TextDocument {
         if !self.editable() {
             return;
         }
+        let mut reveal = None;
         if let Some(forward) = self.find.controls(ui, find_shortcut) {
             if self.find.needs_search() {
                 let mut matches = Matches::default();
@@ -342,15 +357,21 @@ impl TextDocument {
                         break;
                     }
                 }
-                self.find.accept(Ok(matches), forward);
+                reveal = self.find.accept(Ok(matches), forward).map(|hit| hit.offset);
             } else {
-                self.find.step(forward);
+                reveal = self.find.step(forward).map(|hit| hit.offset);
             }
         }
         self.find.summary(ui, &self.text, 1, 0, false);
         if let Some(json) = self.json.as_mut().filter(|view| view.visible) {
             ui.with_theme(crate::document_zoom::text_theme(ui.theme(), zoom), |ui| {
                 json.show(ui, &self.text)
+            });
+            return;
+        }
+        if let Some(code) = self.code.as_mut().filter(|code| code.reading) {
+            ui.key(self.generation, |ui| {
+                code.show(ui, &self.text, self.generation, 0, 1, zoom, reveal);
             });
             return;
         }
@@ -407,6 +428,9 @@ impl TextDocument {
         }
         if changed {
             self.find.invalidate();
+            if let Some(code) = &mut self.code {
+                code.invalidate();
+            }
             if let Some(json) = &mut self.json {
                 json.invalidate();
             }
@@ -424,7 +448,7 @@ impl TextDocument {
 
     pub fn status(&self) -> Option<&str> {
         if self.reload.is_some() {
-            Some("正在按选定编码重读…")
+            Some(tr("正在按选定编码重读…"))
         } else if !self.status.is_empty() {
             Some(&self.status)
         } else {
@@ -476,12 +500,40 @@ impl TextDocument {
             return;
         }
         if let Some(json) = &mut self.json {
-            if mode_button(ui, "编辑源码", IconName::Code, !json.visible) {
+            let reading = self.code.as_ref().is_some_and(|code| code.reading);
+            if mode_button(
+                ui,
+                tr("编辑源码"),
+                IconName::Code,
+                !json.visible && !reading,
+            ) {
                 json.visible = false;
+                if let Some(code) = &mut self.code {
+                    code.reading = false;
+                }
                 self.focus_editor = true;
             }
-            if mode_button(ui, "JSON 结构", IconName::ListTree, json.visible) {
+            if let Some(code) = &mut self.code {
+                if mode_button(
+                    ui,
+                    tr("带语法高亮的阅读模式"),
+                    IconName::Eye,
+                    !json.visible && reading,
+                ) {
+                    code.reading = true;
+                    json.visible = false;
+                    ui.request_repaint();
+                }
+            }
+            if mode_button(ui, tr("JSON 结构"), IconName::ListTree, json.visible) {
                 json.visible = true;
+            }
+            return;
+        }
+        if let Some(code) = &mut self.code {
+            if code.controls(ui) {
+                self.focus_editor = !code.reading;
+                ui.request_repaint();
             }
             return;
         }
@@ -491,16 +543,16 @@ impl TextDocument {
             }
         }
         let (mode, reading) = if let Some(markdown) = &self.markdown {
-            (markdown.mode, "阅读")
+            (markdown.mode, tr("阅读"))
         } else if let Some(svg) = &self.svg {
-            (svg.mode, "图像预览")
+            (svg.mode, tr("图像预览"))
         } else {
             return;
         };
         let mut next = mode;
         for (value, label, icon) in [
-            (Mode::Source, "编辑源码", IconName::Code),
-            (Mode::Split, "源码与预览分栏", IconName::SplitView),
+            (Mode::Source, tr("编辑源码"), IconName::Code),
+            (Mode::Split, tr("源码与预览分栏"), IconName::SplitView),
             (Mode::Read, reading, IconName::Eye),
         ] {
             if mode_button(ui, label, icon, mode == value) {
@@ -535,7 +587,7 @@ fn read_source(path: &Path) -> Result<Vec<u8>, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_EDIT_BYTES {
-        return Err("普通文本编辑器支持不超过 2 MiB 的原件。".into());
+        return Err(tr("普通文本编辑器支持不超过 2 MiB 的原件。").into());
     }
     Ok(bytes)
 }
@@ -584,7 +636,7 @@ pub(crate) fn edit(ui: &mut Ui<'_>, text: &mut String, focus: &mut bool, zoom: f
                 .textarea(text)
                 .multiline(rows)
                 .w_fill()
-                .aria_label("文档正文")
+                .aria_label(tr("文档正文"))
                 .response();
             if std::mem::take(focus) {
                 ui.focus(&input);

@@ -1,5 +1,6 @@
 use crate::files::{FileVersion, SaveTarget};
 use crate::grid::Content;
+use crate::locale::tr;
 use crate::session::WorkbookEdits;
 use crate::text_find::Matches;
 use crate::{print, print_table};
@@ -336,7 +337,7 @@ impl Workbook {
         let tile = if let Some(index) = self.tiles.iter().position(|tile| tile.origin == origin) {
             self.tiles.remove(index).unwrap()
         } else {
-            let file = self.file.as_deref_mut().ok_or("工作簿预览正在恢复。")?;
+            let file = self.file.as_deref_mut().ok_or(tr("工作簿预览正在恢复。"))?;
             let (tile, dimensions) = read_tile(file, self.sheet, origin, &self.edits)?;
             self.dimensions = dimensions;
             tile
@@ -647,7 +648,7 @@ impl Workbook {
         let snapshot = self
             .file
             .as_deref()
-            .ok_or_else(|| "工作簿预览正在恢复。".to_owned())
+            .ok_or_else(|| tr("工作簿预览正在恢复。").to_owned())
             .and_then(OfficeFile::sheet_snapshot);
         move |query, canceled| {
             let mut matches = Matches::default();
@@ -680,7 +681,7 @@ impl Workbook {
         let snapshot = self
             .file
             .as_deref()
-            .ok_or_else(|| "工作簿预览正在恢复。".to_owned())
+            .ok_or_else(|| tr("工作簿预览正在恢复。").to_owned())
             .and_then(OfficeFile::sheet_snapshot);
         Box::new(move || {
             version.check(&path)?;
@@ -738,7 +739,7 @@ impl Workbook {
         let bytes = self
             .file
             .as_deref_mut()
-            .ok_or("工作簿预览正在恢复。")?
+            .ok_or(tr("工作簿预览正在恢复。"))?
             .export_sheet(&self.edits.cells, &self.edits.formats)?;
         let extension = conversion.unwrap_or(&self.extension);
         let file = Box::new(OfficeFile::new(bytes.clone(), extension)?);
@@ -759,7 +760,7 @@ impl Workbook {
     pub fn copy(&mut self, range: Range) -> Result<String> {
         let ((top, left), (bottom, right)) = (range.first, range.last);
         if u64::from(bottom - top + 1) * u64::from(right - left + 1) > 250_000 {
-            return Err("单次最多复制 25 万个单元格。".into());
+            return Err(tr("单次最多复制 25 万个单元格。").into());
         }
         let mut text = String::new();
         let mut size = (bottom - top) as usize * 2;
@@ -782,7 +783,7 @@ impl Workbook {
                         };
                         size += value.len() + usize::from(col != left);
                         if size > MAX_COPY_BYTES {
-                            return Err("所选内容超过 16 MiB，请缩小选区。".into());
+                            return Err(tr("所选内容超过 16 MiB，请缩小选区。").into());
                         }
                         if col != left {
                             line.push('\t');

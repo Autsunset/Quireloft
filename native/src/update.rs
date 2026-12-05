@@ -1,3 +1,4 @@
+use crate::locale::{localized, tr};
 use cpui::Ui;
 use semver::Version;
 use serde::Deserialize;
@@ -77,14 +78,14 @@ fn available(
     delivery: Delivery,
 ) -> Result<Option<Available>, String> {
     let Some(tag) = release.tag_name.strip_prefix('v') else {
-        return Err("GitHub 发行标签格式无效。".into());
+        return Err(tr("GitHub 发行标签格式无效。").into());
     };
     let version = Version::parse(tag).map_err(|error| error.to_string())?;
     if release.draft || release.prerelease || !version.pre.is_empty() || version <= *current {
         return Ok(None);
     }
     if release.tag_name != format!("v{version}") || !version.build.is_empty() {
-        return Err("GitHub 发行标签格式无效。".into());
+        return Err(tr("GitHub 发行标签格式无效。").into());
     }
     let name = format!("Quireloft-{version}-{}", delivery.suffix());
     let legacy = format!("Quireloft-{version}-native-{}", delivery.suffix());
@@ -93,22 +94,22 @@ fn available(
         .into_iter()
         .filter(|asset| asset.name == name || asset.name == legacy)
         .max_by_key(|asset| asset.name == name)
-        .ok_or("该版本缺少当前平台的更新文件。")?;
+        .ok_or(tr("该版本缺少当前平台的更新文件。"))?;
     let hex = asset
         .digest
         .as_deref()
         .and_then(|value| value.strip_prefix("sha256:"))
-        .ok_or("GitHub 未提供更新文件的 SHA-256。")?;
+        .ok_or(tr("GitHub 未提供更新文件的 SHA-256。"))?;
     if hex.len() != 64
         || !hex.bytes().all(|byte| byte.is_ascii_hexdigit())
         || !(1..=MAX_PACKAGE).contains(&asset.size)
     {
-        return Err("更新文件的大小或 SHA-256 无效。".into());
+        return Err(tr("更新文件的大小或 SHA-256 无效。").into());
     }
     let mut digest = [0; 32];
     for (index, byte) in digest.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
-            .map_err(|_| "GitHub 提供的 SHA-256 无效。")?;
+            .map_err(|_| tr("GitHub 提供的 SHA-256 无效。"))?;
     }
     Ok(Some(Available {
         version,
@@ -165,7 +166,13 @@ fn lookup(delivery: Delivery) -> Result<Option<Available>, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("无法请求 GitHub · {error}"))?;
+        .map_err(|error| {
+            localized!(
+                "无法请求 GitHub · {error}",
+                "Could not reach GitHub · {error}",
+                "無法請求 GitHub · {error}"
+            )
+        })?;
     let mut bytes = Vec::new();
     let mut stream = request.stdout.take().expect("piped curl output");
     let read = (&mut stream).take(MAX_RELEASE + 1).read_to_end(&mut bytes);
@@ -173,11 +180,15 @@ fn lookup(delivery: Delivery) -> Result<Option<Available>, String> {
     if read.is_err() || bytes.len() as u64 > MAX_RELEASE {
         let _ = request.kill();
     }
-    let status = request
-        .wait()
-        .map_err(|error| format!("无法读取 GitHub 发行信息 · {error}"))?;
+    let status = request.wait().map_err(|error| {
+        localized!(
+            "无法读取 GitHub 发行信息 · {error}",
+            "Could not read GitHub release information · {error}",
+            "無法讀取 GitHub 發行信息 · {error}"
+        )
+    })?;
     if !status.success() || read.is_err() || bytes.len() as u64 > MAX_RELEASE {
-        return Err("暂时无法读取 GitHub 发行信息。".into());
+        return Err(tr("暂时无法读取 GitHub 发行信息。").into());
     }
     let release = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     available(
@@ -190,7 +201,7 @@ fn lookup(delivery: Delivery) -> Result<Option<Available>, String> {
 fn verify(path: &Path, length: u64, digest: &[u8; 32]) -> Result<(), String> {
     let mut file = File::open(path).map_err(|error| error.to_string())?;
     if file.metadata().map_err(|error| error.to_string())?.len() != length {
-        return Err("更新文件大小不匹配。".into());
+        return Err(tr("更新文件大小不匹配。").into());
     }
     let mut hash = Sha256::new();
     let mut stream = (&mut file).take(length + 1);
@@ -207,7 +218,7 @@ fn verify(path: &Path, length: u64, digest: &[u8; 32]) -> Result<(), String> {
         size += read as u64;
     }
     if size != length || hash.finalize().as_slice() != digest {
-        return Err("更新文件的 SHA-256 不匹配。".into());
+        return Err(tr("更新文件的 SHA-256 不匹配。").into());
     }
     Ok(())
 }
@@ -223,7 +234,13 @@ fn download(candidate: &Available, directory: &Path) -> Result<Staged, String> {
     let mut file = tempfile::Builder::new()
         .prefix(".quireloft-update-")
         .tempfile_in(directory)
-        .map_err(|error| format!("无法写入更新目录，请确认有写入权限 · {error}"))?;
+        .map_err(|error| {
+            localized!(
+                "无法写入更新目录，请确认有写入权限 · {error}",
+                "Could not write to the update folder. Check your permissions · {error}",
+                "無法寫入更新目錄，請確認有寫入權限 · {error}"
+            )
+        })?;
     let mut request = curl()
         .args([
             "--max-time",
@@ -235,7 +252,13 @@ fn download(candidate: &Available, directory: &Path) -> Result<Staged, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|error| format!("无法下载更新 · {error}"))?;
+        .map_err(|error| {
+            localized!(
+                "无法下载更新 · {error}",
+                "Could not download update · {error}",
+                "無法下載更新 · {error}"
+            )
+        })?;
     let mut stream = request.stdout.take().expect("piped curl output");
     let copied = io::copy(
         &mut (&mut stream).take(candidate.length + 1),
@@ -245,11 +268,15 @@ fn download(candidate: &Available, directory: &Path) -> Result<Staged, String> {
     if !matches!(copied, Ok(bytes) if bytes == candidate.length) {
         let _ = request.kill();
     }
-    let status = request
-        .wait()
-        .map_err(|error| format!("无法下载更新 · {error}"))?;
+    let status = request.wait().map_err(|error| {
+        localized!(
+            "无法下载更新 · {error}",
+            "Could not download update · {error}",
+            "無法下載更新 · {error}"
+        )
+    })?;
     if !status.success() || !matches!(copied, Ok(bytes) if bytes == candidate.length) {
-        return Err("从 GitHub 下载更新失败。".into());
+        return Err(tr("从 GitHub 下载更新失败。").into());
     }
     verify(file.path(), candidate.length, &candidate.digest)?;
     file.as_file()
@@ -283,7 +310,7 @@ fn ready<T>(task: &Background<T>) -> Option<Result<T, String>> {
     match task.try_recv() {
         Ok(result) => Some(result),
         Err(TryRecvError::Empty) => None,
-        Err(TryRecvError::Disconnected) => Some(Err("更新任务已中断。".into())),
+        Err(TryRecvError::Disconnected) => Some(Err(tr("更新任务已中断。").into())),
     }
 }
 
@@ -352,13 +379,18 @@ impl Updater {
 
     pub fn show(&mut self, ui: &mut Ui<'_>) -> Option<Pending> {
         let Some(delivery) = self.delivery else {
-            ui.text("当前构建未启用应用内更新。").muted();
+            ui.text(tr("当前构建未启用应用内更新。")).muted();
             return None;
         };
         match &self.state {
             State::Offered(candidate)
                 if ui
-                    .button(format!("下载更新 {}", candidate.version))
+                    .button(localized!(
+                        "下载更新 {}",
+                        "Download update {}",
+                        "下載更新 {}",
+                        candidate.version
+                    ))
                     .outline()
                     .clicked() =>
             {
@@ -375,11 +407,21 @@ impl Updater {
                 self.state = State::Downloading(task, version);
             }
             State::Downloading(_, version) => {
-                ui.text(format_args!("正在下载 {version}")).muted();
+                ui.text(localized!(
+                    "正在下载 {version}",
+                    "Downloading {version}",
+                    "正在下載 {version}"
+                ))
+                .muted();
             }
             State::Ready(staged)
                 if ui
-                    .button(format!("重启更新 {}", staged.version))
+                    .button(localized!(
+                        "重启更新 {}",
+                        "Restart to update to {}",
+                        "重啓更新 {}",
+                        staged.version
+                    ))
                     .outline()
                     .clicked() =>
             {
@@ -394,20 +436,25 @@ impl Updater {
             }
             State::Failed(error) => {
                 ui.text(error).muted();
-                if ui.button("重试更新").ghost().clicked() {
+                if ui.button(tr("重试更新")).ghost().clicked() {
                     self.check(ui, true, delivery);
                 }
             }
             State::Current | State::UpToDate => {
                 if matches!(self.state, State::UpToDate) {
-                    ui.text(format_args!("已是最新版 {VERSION}")).muted();
+                    ui.text(localized!(
+                        "已是最新版 {VERSION}",
+                        "Up to date · {VERSION}",
+                        "已是最新版 {VERSION}"
+                    ))
+                    .muted();
                 }
-                if ui.button("检查更新").ghost().clicked() {
+                if ui.button(tr("检查更新")).ghost().clicked() {
                     self.check(ui, true, delivery);
                 }
             }
             State::Checking(..) => {
-                ui.text("正在检查更新…").muted();
+                ui.text(tr("正在检查更新…")).muted();
             }
             _ => {}
         }
@@ -423,7 +470,11 @@ impl Updater {
     }
 
     pub fn report(&mut self, error: String) {
-        self.state = State::Failed(format!("自动更新失败 · {error}"));
+        self.state = State::Failed(localized!(
+            "自动更新失败 · {error}",
+            "Automatic update failed · {error}",
+            "自動更新失敗 · {error}"
+        ));
     }
 }
 

@@ -315,14 +315,30 @@ impl Grid {
         if visible.w <= 4.0 || visible.h <= 2.0 {
             return;
         }
-        let theme = crate::document_zoom::text_theme(ui.theme(), self.zoom);
-        // The editor sits in the scrolling content, clipped below the column headers.
-        let rows = input.value.lines().count().clamp(1, 4) as u32;
+        let mut theme = ui.theme().with_font_size(14.0 * self.zoom);
+        theme.surface = SURFACE;
+        theme.foreground = INK;
+        theme.accent = ACCENT;
+        theme.border = ACCENT;
+        theme.border_strong = ACCENT;
+        theme.selection = SELECTED;
+        theme.ring = ACCENT.alpha(0.0);
+        theme.radius = 0.0;
+        theme.motion = 0.0;
+        theme.spacing = 5.6 * self.zoom;
+        theme.control_height = self.row_height();
+        // Keep the editor aligned with the grid. Existing multiline values can
+        // expand into the rows below the cell while remaining inside the viewport.
+        let rows = input.value.split('\n').count().clamp(1, 4) as u32;
+        let height = (visible.h + rows.saturating_sub(1) as f32 * self.row_height())
+            .min(body.bottom() - visible.y);
         ui.column()
             .w(visible.w)
+            .h(height)
             .offset(visible.x - grid.x, visible.y - grid.y)
             .self_start()
             .justify_self_start()
+            .overflow_hidden()
             .children(|ui| {
                 ui.with_theme(theme, |ui| {
                     input

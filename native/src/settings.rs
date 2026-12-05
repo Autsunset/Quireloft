@@ -1,3 +1,5 @@
+use crate::locale::tr;
+use crate::locale::Language;
 use cpui::{FontKind, IconName, Key, Shortcut, Ui};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
@@ -25,10 +27,10 @@ impl SettingsPage {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::General => "通用",
-            Self::Appearance => "外观",
-            Self::Shortcuts => "快捷键",
-            Self::About => "关于",
+            Self::General => tr("通用"),
+            Self::Appearance => tr("外观"),
+            Self::Shortcuts => tr("快捷键"),
+            Self::About => tr("关于"),
         }
     }
 
@@ -43,12 +45,14 @@ impl SettingsPage {
 
     pub fn matches(self, query: &str) -> bool {
         let words = match self {
-            Self::General => "启动 工作区 文件栏 恢复",
-            Self::Appearance => "应用图标 减少动画 动效",
-            Self::Shortcuts => "键盘 打印 查找 Ctrl 缩放",
-            Self::About => "GitHub 开源许可 更新 版本",
+            Self::General => tr("启动 工作区 文件栏 恢复"),
+            Self::Appearance => tr("应用图标 减少动画 动效"),
+            Self::Shortcuts => tr("键盘 打印 查找 Ctrl 缩放"),
+            Self::About => tr("GitHub 开源许可 更新 版本"),
         };
-        query.is_empty() || self.label().contains(query) || words.to_lowercase().contains(query)
+        query.is_empty()
+            || self.label().to_lowercase().contains(query)
+            || words.to_lowercase().contains(query)
     }
 }
 
@@ -58,6 +62,7 @@ pub struct Preferences {
     pub restore_workspace: bool,
     pub show_library: bool,
     pub reduce_motion: bool,
+    pub language: Language,
 }
 
 impl Default for Preferences {
@@ -66,8 +71,36 @@ impl Default for Preferences {
             restore_workspace: true,
             show_library: false,
             reduce_motion: false,
+            language: Language::System,
         }
     }
+}
+
+pub fn language_row(ui: &mut Ui<'_>, language: &mut Language, writable: bool) -> bool {
+    let theme = ui.theme();
+    ui.row()
+        .w_fill()
+        .p(10)
+        .gap(8)
+        .rounded(8)
+        .bg(theme.muted)
+        .children(|ui| {
+            ui.text(tr("界面语言")).w_fill();
+            ui.select(
+                language,
+                &[
+                    (Language::System, tr("跟随系统")),
+                    (Language::SimplifiedChinese, "简体中文"),
+                    (Language::TraditionalChinese, "繁體中文"),
+                    (Language::English, "English"),
+                ],
+            )
+            .w(146)
+            .small()
+            .disabled(!writable)
+            .aria_label(tr("界面语言"))
+            .changed()
+        })
 }
 
 impl Preferences {
@@ -110,38 +143,46 @@ pub fn shortcuts(ui: &mut Ui<'_>) {
     let key = Shortcut::new;
     for (group, entries) in [
         (
-            "文件",
+            tr("文件"),
             vec![
-                ("新建文件", command('n').to_string()),
-                ("打开文件", command('o').to_string()),
-                ("打开文件夹", command('o').shift().to_string()),
-                ("保存", command('s').to_string()),
-                ("另存为", command('s').shift().to_string()),
-                ("打印", command('p').to_string()),
+                (tr("新建文件"), command('n').to_string()),
+                (tr("打开文件"), command('o').to_string()),
+                (tr("打开文件夹"), command('o').shift().to_string()),
+                (tr("保存"), command('s').to_string()),
+                (tr("另存为"), command('s').shift().to_string()),
+                (tr("打印"), command('p').to_string()),
             ],
         ),
         (
-            "工作区",
+            tr("工作区"),
             vec![
-                ("设置", command(',').to_string()),
-                ("查找", command('f').to_string()),
-                ("切换下一标签", Shortcut::command(Key::Tab).to_string()),
+                (tr("设置"), command(',').to_string()),
+                (tr("查找"), command('f').to_string()),
+                (tr("切换下一标签"), Shortcut::command(Key::Tab).to_string()),
                 (
-                    "切换上一标签",
+                    tr("切换上一标签"),
                     Shortcut::command(Key::Tab).shift().to_string(),
                 ),
-                ("关闭标签", command('w').to_string()),
-                ("缩放文档", "Ctrl+鼠标滚轮".into()),
-                ("恢复 100%", command('0').to_string()),
+                (tr("关闭标签"), command('w').to_string()),
+                (tr("缩放文档"), tr("Ctrl+鼠标滚轮").into()),
+                (tr("恢复 100%"), command('0').to_string()),
             ],
         ),
         (
-            "单元格",
+            tr("单元格"),
             vec![
-                ("编辑当前单元格", key(Key::F2).to_string()),
-                ("提交并移动", "Enter / Tab".into()),
-                ("单元格内换行", key(Key::Enter).alt().to_string()),
-                ("取消编辑", key(Key::Escape).to_string()),
+                (tr("编辑当前单元格"), key(Key::F2).to_string()),
+                (tr("提交并移动"), "Enter / Tab".into()),
+                (tr("单元格内换行"), key(Key::Enter).alt().to_string()),
+                (tr("取消编辑"), key(Key::Escape).to_string()),
+            ],
+        ),
+        (
+            "EPUB",
+            vec![
+                (tr("上一章 / 下一章"), "A / D · ← / →".into()),
+                (tr("向上 / 向下滚动"), "W / S · ↑ / ↓".into()),
+                (tr("向上 / 向下翻页"), "PgUp / PgDn".into()),
             ],
         ),
     ] {
@@ -168,11 +209,9 @@ pub fn shortcuts(ui: &mut Ui<'_>) {
 
 pub fn license(ui: &mut Ui<'_>) {
     let height = ui.window_size().1;
-    let h = (height - 166.).clamp(168., 600.);
+    let h = (height - 166.).clamp(168., 400.);
     let close = ui
-        .sheet("license")
-        .side(cpui::Side::Bottom)
-        .size(height - 32.)
+        .dialog("license")
         .title("GNU General Public License v3.0 or later")
         .children(|ui| {
             ui.scroll().w_fill().h(h).children(|ui| {
@@ -181,7 +220,7 @@ pub fn license(ui: &mut Ui<'_>) {
             ui.row()
                 .w_fill()
                 .justify_end()
-                .children(|ui| ui.button("关闭").ghost().clicked())
+                .children(|ui| ui.button(tr("关闭")).ghost().clicked())
         });
     if close == Some(true) {
         ui.close_dialog("license");

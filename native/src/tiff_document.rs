@@ -1,5 +1,6 @@
 use crate::document_zoom::ZoomAction;
 use crate::files::{write_new, write_new_with, FileVersion};
+use crate::locale::{localized, tr};
 use crate::preview::Pixels;
 use cpui::{Color, Frame, Key, Rect, Sizing, Ui, Waker};
 use quireloft_raster::{
@@ -223,7 +224,7 @@ impl ScientificTiff {
             let result = match receiver.try_recv() {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err("TIFF 解码任务已中断。".into())),
+                Err(TryRecvError::Disconnected) => Some(Err(tr("TIFF 解码任务已中断。").into())),
             };
             if let Some(result) = result {
                 self.pending = None;
@@ -265,7 +266,7 @@ impl ScientificTiff {
         if self.worker.send(request).is_ok() {
             self.pending = Some(receive);
         } else {
-            self.error = "TIFF 解码任务已中断。".into();
+            self.error = tr("TIFF 解码任务已中断。").into();
         }
     }
 
@@ -318,7 +319,7 @@ impl ScientificTiff {
             .custom_area(tag, Sizing::FILL, Sizing::FILL)
             .opaque()
             .keys(&[Key::Escape])
-            .aria_label("TIFF 测量区域")
+            .aria_label(tr("TIFF 测量区域"))
             .revision(self.revision)
             .response();
         if let Some(action) = zoom {
@@ -360,7 +361,7 @@ impl ScientificTiff {
                 ui.select(&mut next.series, &options)
                     .w(160)
                     .disabled(busy)
-                    .aria_label("图像序列");
+                    .aria_label(tr("图像序列"));
             }
             if next.series != self.position.series {
                 next.c = 0;
@@ -395,18 +396,22 @@ impl ScientificTiff {
                 ui.select(&mut next.c, &options)
                     .w(108)
                     .disabled(busy)
-                    .aria_label("通道");
+                    .aria_label(tr("通道"));
             }
             axis(
                 ui,
-                if self.format == "TIFF" { "页" } else { "Z" },
+                if self.format == "TIFF" {
+                    tr("页")
+                } else {
+                    "Z"
+                },
                 &mut next.z,
                 series.z,
                 busy,
             );
             axis(ui, "T", &mut next.t, series.t, busy);
             if busy {
-                ui.text("正在读取 TIFF…").muted();
+                ui.text(tr("正在读取 TIFF…")).muted();
             } else if !self.error.is_empty() {
                 ui.text(&self.error);
             }
@@ -445,13 +450,13 @@ impl ScientificTiff {
         let mut do_copy = false;
         let previous = (self.zoom, self.pan);
         ui.flow().w_fill().px(12).py(5).gap(7).children(|ui| {
-            if ui.button("缩小").outline().small().clicked() {
+            if ui.button(tr("缩小")).outline().small().clicked() {
                 self.zoom = (self.zoom / 1.25).max(0.1);
             }
-            if ui.button("放大").outline().small().clicked() {
+            if ui.button(tr("放大")).outline().small().clicked() {
                 self.zoom = (self.zoom * 1.25).min(32.);
             }
-            if ui.button("适合窗口").outline().small().clicked() {
+            if ui.button(tr("适合窗口")).outline().small().clicked() {
                 self.zoom = 1.;
                 self.pan = (0., 0.);
             }
@@ -459,24 +464,24 @@ impl ScientificTiff {
                 let low = ui
                     .text_input(&mut self.limits[0])
                     .w(85)
-                    .aria_label("显示下限")
+                    .aria_label(tr("显示下限"))
                     .response();
                 let high = ui
                     .text_input(&mut self.limits[1])
                     .w(85)
-                    .aria_label("显示上限")
+                    .aria_label(tr("显示上限"))
                     .response();
-                apply = ui.button("应用范围").outline().small().clicked()
+                apply = ui.button(tr("应用范围")).outline().small().clicked()
                     || low.submitted()
                     || high.submitted();
-                reset = ui.button("自动对比度").outline().small().clicked();
+                reset = ui.button(tr("自动对比度")).outline().small().clicked();
             }
             if self.series[self.position.series].c > 1 && (scalar || self.composite) {
                 toggle_composite = ui
                     .button(if self.composite {
-                        "单通道"
+                        tr("单通道")
                     } else {
-                        "通道叠加"
+                        tr("通道叠加")
                     })
                     .outline()
                     .small()
@@ -486,9 +491,9 @@ impl ScientificTiff {
             if scalar {
                 if ui
                     .button(if self.roi_mode {
-                        "结束框选"
+                        tr("结束框选")
                     } else {
-                        "矩形 ROI"
+                        tr("矩形 ROI")
                     })
                     .outline()
                     .small()
@@ -497,16 +502,16 @@ impl ScientificTiff {
                     self.roi_mode = !self.roi_mode;
                 }
                 do_copy = ui
-                    .button("另存副本")
+                    .button(tr("另存副本"))
                     .outline()
                     .small()
                     .disabled(self.copying.is_some())
                     .clicked();
                 if self.roi.is_some() {
-                    if ui.button("清除选区").ghost().small().clicked() {
+                    if ui.button(tr("清除选区")).ghost().small().clicked() {
                         self.clear_roi();
                     }
-                    do_export = ui.button("导出 ROI").outline().small().clicked();
+                    do_export = ui.button(tr("导出 ROI")).outline().small().clicked();
                 }
             }
         });
@@ -537,7 +542,7 @@ impl ScientificTiff {
                         .insert((self.position.series, self.position.c), [low, high]);
                     reload = true;
                 }
-                _ => *status = "请输入有效的显示范围，下限须小于上限。".into(),
+                _ => *status = tr("请输入有效的显示范围，下限须小于上限。").into(),
             }
         }
         if reload {
@@ -555,7 +560,7 @@ impl ScientificTiff {
             ui.show_file_dialog(
                 ("tiff-roi", path),
                 cpui::FileDialog::save_file()
-                    .title("导出 ImageJ ROI")
+                    .title(tr("导出 ImageJ ROI"))
                     .file_name(format!("{name}.roi"))
                     .filter("ImageJ ROI", &["roi"]),
             );
@@ -563,8 +568,14 @@ impl ScientificTiff {
         if let Some([path]) = ui.file_dialog_result(("tiff-roi", path)) {
             if let Some(bytes) = self.roi_export.take() {
                 *status = write_new(path, &bytes).map_or_else(
-                    |e| format!("无法导出 ROI · {e}"),
-                    |()| "已导出 ROI。".into(),
+                    |e| {
+                        localized!(
+                            "无法导出 ROI · {e}",
+                            "Could not export ROI · {e}",
+                            "無法導出 ROI · {e}"
+                        )
+                    },
+                    |()| tr("已导出 ROI。").into(),
                 );
             }
         }
@@ -574,7 +585,7 @@ impl ScientificTiff {
             ui.show_file_dialog(
                 ("tiff-copy", path),
                 cpui::FileDialog::save_file()
-                    .title("另存原始 TIFF")
+                    .title(tr("另存原始 TIFF"))
                     .file_name(format!("{stem}-copy.{ext}")),
             );
         }
@@ -594,20 +605,26 @@ impl ScientificTiff {
                 wake.wake();
             });
             self.copying = Some(rx);
-            *status = "正在复制原始文件…".into();
+            *status = tr("正在复制原始文件…").into();
         }
         if let Some(receiver) = &self.copying {
             match receiver.try_recv() {
                 Ok(result) => {
                     self.copying = None;
                     *status = result.map_or_else(
-                        |e| format!("无法保存 TIFF 副本 · {e}"),
-                        |()| "已保存原始 TIFF 副本。".into(),
+                        |e| {
+                            localized!(
+                                "无法保存 TIFF 副本 · {e}",
+                                "Could not save TIFF copy · {e}",
+                                "無法保存 TIFF 副本 · {e}"
+                            )
+                        },
+                        |()| tr("已保存原始 TIFF 副本。").into(),
                     );
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.copying = None;
-                    *status = "复制任务已中断。".into();
+                    *status = tr("复制任务已中断。").into();
                 }
                 Err(TryRecvError::Empty) => {}
             }
@@ -718,8 +735,12 @@ impl ScientificTiff {
                 if let Some((x, y)) = self.pixel {
                     if let Some(value) = plane.value(x, y) {
                         let (x, y) = plane.source_point(x, y);
-                        ui.text(format!("X {x} · Y {y} · 原始灰度 {value}"));
-                        if ui.button("复制原值").ghost().small().clicked() {
+                        ui.text(localized!(
+                            "X {x} · Y {y} · 原始灰度 {value}",
+                            "X {x} · Y {y} · Raw value {value}",
+                            "X {x} · Y {y} · 原始灰度 {value}"
+                        ));
+                        if ui.button(tr("复制原值")).ghost().small().clicked() {
                             ui.copy_text(value.to_string());
                         }
                     }
@@ -734,15 +755,20 @@ impl ScientificTiff {
             .children(|ui| {
                 if let Some(roi) = self.roi {
                     let (area, unit) = plane.calibrated_area(roi, calibration);
-                    ui.text(format!(
+                    ui.text(localized!(
                         "ROI {} × {} · 面积 {area} {unit}",
-                        roi.width, roi.height
+                        "ROI {} × {} · Area {area} {unit}",
+                        "ROI {} × {} · 面積 {area} {unit}",
+                        roi.width,
+                        roi.height
                     ));
                     if let Some(stats) = &self.stats {
                         let show = |value: Option<f64>| {
                             value.map_or_else(|| "—".into(), |v| format!("{v:.6}"))
                         };
-                        ui.text(format!(
+                        ui.text(localized!(
+                            "有效像素 {}/{} · 均值 {} · 最小值 {} · 最大值 {}",
+                            "Valid pixels {}/{} · Mean {} · Min {} · Max {}",
                             "有效像素 {}/{} · 均值 {} · 最小值 {} · 最大值 {}",
                             stats.count,
                             roi.pixels(),
@@ -897,7 +923,7 @@ fn render(
         for c in (0..s.c).filter(|&c| c != position.c) {
             let channel = document.scientific_plane(Position { c, ..position })?;
             if !channel.is_scalar() || channel.size() != (w, h) {
-                return Err("叠加通道的像素格式或尺寸不一致。".into());
+                return Err(tr("叠加通道的像素格式或尺寸不一致。").into());
             }
             channel.paint(
                 full,

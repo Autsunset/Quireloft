@@ -1,3 +1,4 @@
+use crate::locale::{localized, tr};
 use cpui::{Color, Ui};
 use serde::{de::IgnoredAny, Deserialize};
 use std::ops::Range;
@@ -73,7 +74,7 @@ impl JsonView {
 
     pub fn show(&mut self, ui: &mut Ui<'_>, source: &str) {
         if source.len() as u64 > crate::text_document::MAX_EDIT_BYTES {
-            ui.text("结构视图支持最多 2 MiB 的 JSON。").muted();
+            ui.text(tr("结构视图支持最多 2 MiB 的 JSON。")).muted();
             return;
         }
         if let Some(task) = &self.task {
@@ -85,7 +86,7 @@ impl JsonView {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.parsed = Some(Err(Problem {
-                        message: "结构解析中断。".into(),
+                        message: tr("结构解析中断。").into(),
                         line: 0,
                         column: 0,
                     }));
@@ -105,7 +106,7 @@ impl JsonView {
             });
         }
         let Some(parsed) = self.parsed.as_mut() else {
-            ui.text("正在解析 JSON…").muted();
+            ui.text(tr("正在解析 JSON…")).muted();
             return;
         };
         let tree = match parsed {
@@ -114,8 +115,14 @@ impl JsonView {
                 ui.column().p(16).gap(8).children(|ui| {
                     ui.text(&error.message).w_fill();
                     if error.line > 0 {
-                        ui.text(format!("第 {} 行，第 {} 字节列", error.line, error.column))
-                            .muted();
+                        ui.text(localized!(
+                            "第 {} 行，第 {} 字节列",
+                            "Line {}, byte column {}",
+                            "第 {} 行，第 {} 字節列",
+                            error.line,
+                            error.column
+                        ))
+                        .muted();
                         let line = source.split('\n').nth(error.line - 1).unwrap_or("");
                         let column = error.column.saturating_sub(1).min(line.len());
                         let start = line.floor_char_boundary(column.saturating_sub(48));
@@ -134,7 +141,7 @@ impl JsonView {
         let mut toggle = None;
         let split = ui.resizable(&mut self.split).min(140).first(|ui| {
             ui.column().fill().p(12).gap(6).children(|ui| {
-                ui.text("结构").muted();
+                ui.text(tr("结构")).muted();
                 ui.list(tree.visible.len())
                     .row_height(30)
                     .fill()
@@ -153,9 +160,9 @@ impl JsonView {
                                         .ghost()
                                         .w(25)
                                         .aria_label(if node.expanded {
-                                            "折叠节点"
+                                            tr("折叠节点")
                                         } else {
-                                            "展开节点"
+                                            tr("展开节点")
                                         })
                                         .clicked()
                                 {
@@ -194,10 +201,16 @@ impl JsonView {
                     .as_ref()
                     .map(|range| tree.line_column(source, range.start));
                 if let Some((line, column)) = location {
-                    ui.text(format!("源码 · 第 {} 行，第 {} 列", line + 1, column + 1))
-                        .muted();
+                    ui.text(localized!(
+                        "源码 · 第 {} 行，第 {} 列",
+                        "Source · Line {}, column {}",
+                        "源碼 · 第 {} 行，第 {} 列",
+                        line + 1,
+                        column + 1
+                    ))
+                    .muted();
                 } else {
-                    ui.text("源码 · 选中节点以定位").muted();
+                    ui.text(tr("源码 · 选中节点以定位")).muted();
                 }
                 let accent = ui.theme().accent;
                 let list = ui
@@ -287,7 +300,11 @@ fn parse(text: &str) -> ParseResult {
         .map_err(|error| Problem {
             line: error.line(),
             column: error.column(),
-            message: format!("JSON 格式错误 · {error}"),
+            message: localized!(
+                "JSON 格式错误 · {error}",
+                "Invalid JSON · {error}",
+                "JSON 格式錯誤 · {error}"
+            ),
         })?;
     let mut scanner = Scanner {
         bytes: text.as_bytes(),
@@ -341,7 +358,7 @@ impl Scanner<'_> {
 
     fn scan(&mut self, label: Label, depth: usize) -> Result<(), &'static str> {
         if depth >= 128 || self.nodes.len() >= 150_000 {
-            return Err("JSON 结构超过可展开的深度或节点数量。");
+            return Err(tr("JSON 结构超过可展开的深度或节点数量。"));
         }
         let kind = match self.peek() {
             Some(b'{') => Kind::Object,
