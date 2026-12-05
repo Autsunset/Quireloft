@@ -21,6 +21,8 @@ SetCompressor /SOLID lzma
 !define LEGACY_UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Quireloft"
 !define PROGID "Quireloft.Native.Document"
 !define CLASSES "Software\Classes"
+!define START_MENU_LINK "$SMPROGRAMS\Quireloft.lnk"
+!define DESKTOP_LINK "$DESKTOP\Quireloft.lnk"
 
 Var NativeDir
 Var NativeVersion
@@ -38,12 +40,24 @@ Page custom PreviousVersionPage
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "TradChinese"
 
-LangString AssociationsTitle ${LANG_ENGLISH} "Add Quireloft to Open with"
-LangString AssociationsTitle ${LANG_SIMPCHINESE} "文件关联（添加到「打开方式」）"
-LangString AssociationsTitle ${LANG_TRADCHINESE} "檔案關聯（加入「開啟方式」）"
-LangString AssociationsDescription ${LANG_ENGLISH} "Add Quireloft to Open with for supported files and keep your current default apps."
-LangString AssociationsDescription ${LANG_SIMPCHINESE} "在支持格式的「打开方式」中添加页间，保留现有默认应用。"
-LangString AssociationsDescription ${LANG_TRADCHINESE} "將頁間加入支援格式的「開啟方式」，保留現有預設應用程式。"
+LangString AssociationsTitle ${LANG_ENGLISH} "File associations"
+LangString AssociationsTitle ${LANG_SIMPCHINESE} "文件关联"
+LangString AssociationsTitle ${LANG_TRADCHINESE} "檔案關聯"
+LangString AssociationsDescription ${LANG_ENGLISH} "Add Quireloft to Open with and keep your default apps."
+LangString AssociationsDescription ${LANG_SIMPCHINESE} "将页间添加到 Windows 的「打开方式」，保留现有默认应用。"
+LangString AssociationsDescription ${LANG_TRADCHINESE} "將頁間加入 Windows 的「開啟方式」，保留現有預設應用程式。"
+LangString StartMenuTitle ${LANG_ENGLISH} "Start menu shortcut"
+LangString StartMenuTitle ${LANG_SIMPCHINESE} "开始菜单快捷方式"
+LangString StartMenuTitle ${LANG_TRADCHINESE} "開始功能表捷徑"
+LangString StartMenuDescription ${LANG_ENGLISH} "Add Quireloft to the Windows Start menu."
+LangString StartMenuDescription ${LANG_SIMPCHINESE} "在 Windows 开始菜单中添加页间。"
+LangString StartMenuDescription ${LANG_TRADCHINESE} "在 Windows 開始功能表中加入頁間。"
+LangString DesktopTitle ${LANG_ENGLISH} "Desktop shortcut"
+LangString DesktopTitle ${LANG_SIMPCHINESE} "桌面快捷方式"
+LangString DesktopTitle ${LANG_TRADCHINESE} "桌面捷徑"
+LangString DesktopDescription ${LANG_ENGLISH} "Create a Quireloft shortcut on your desktop."
+LangString DesktopDescription ${LANG_SIMPCHINESE} "在桌面上创建页间快捷方式。"
+LangString DesktopDescription ${LANG_TRADCHINESE} "在桌面上建立頁間捷徑。"
 LangString PreviousHeader ${LANG_ENGLISH} "Existing installations"
 LangString PreviousHeader ${LANG_SIMPCHINESE} "检测到已安装的版本"
 LangString PreviousHeader ${LANG_TRADCHINESE} "偵測到已安裝的版本"
@@ -275,8 +289,9 @@ Section "Quireloft" CORE
     SetErrorLevel 1603
     Abort
   ${EndIf}
-  CreateShortCut "$SMPROGRAMS\Quireloft Native.lnk" "$INSTDIR\quireloft-native.exe"
   WriteRegStr HKCU "${NATIVE_KEY}" "InstallDir" "$INSTDIR"
+  WriteRegDWORD HKCU "${NATIVE_KEY}" "StartMenuShortcut" 0
+  WriteRegDWORD HKCU "${NATIVE_KEY}" "DesktopShortcut" 0
   WriteRegDWORD HKCU "${NATIVE_KEY}" "FileAssociations" 0
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Quireloft"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
@@ -285,6 +300,22 @@ Section "Quireloft" CORE
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+SectionEnd
+
+Section "$(StartMenuTitle)" START_MENU
+  ClearErrors
+  CreateShortCut "${START_MENU_LINK}" "$INSTDIR\quireloft-native.exe"
+  ${IfNot} ${Errors}
+    WriteRegDWORD HKCU "${NATIVE_KEY}" "StartMenuShortcut" 1
+  ${EndIf}
+SectionEnd
+
+Section /o "$(DesktopTitle)" DESKTOP_SHORTCUT
+  ClearErrors
+  CreateShortCut "${DESKTOP_LINK}" "$INSTDIR\quireloft-native.exe"
+  ${IfNot} ${Errors}
+    WriteRegDWORD HKCU "${NATIVE_KEY}" "DesktopShortcut" 1
+  ${EndIf}
 SectionEnd
 
 Section /o "$(AssociationsTitle)" ASSOCIATIONS
@@ -300,8 +331,26 @@ Section /o "$(AssociationsTitle)" ASSOCIATIONS
 SectionEnd
 
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+  !insertmacro MUI_DESCRIPTION_TEXT ${START_MENU} "$(StartMenuDescription)"
+  !insertmacro MUI_DESCRIPTION_TEXT ${DESKTOP_SHORTCUT} "$(DesktopDescription)"
   !insertmacro MUI_DESCRIPTION_TEXT ${ASSOCIATIONS} "$(AssociationsDescription)"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+!macro SelectIfEnabled VALUE SECTION
+  ${If} ${VALUE} == 1
+    !insertmacro SelectSection ${SECTION}
+  ${ElseIf} ${VALUE} == 0
+    !insertmacro UnselectSection ${SECTION}
+  ${EndIf}
+!macroend
+
+!macro ReadSilentOption OPTION SECTION
+  ClearErrors
+  ${GetOptions} $0 "${OPTION}=" $1
+  ${IfNot} ${Errors}
+    !insertmacro SelectIfEnabled $1 ${SECTION}
+  ${EndIf}
+!macroend
 
 Function .onInit
   !insertmacro SelectSystemLanguage
@@ -312,6 +361,20 @@ Function .onInit
   SetShellVarContext current
   !insertmacro ReadInstall "${UNINSTALL_KEY}" $NativeDir $NativeVersion
   !insertmacro ReadInstall "${LEGACY_UNINSTALL_KEY}" $LegacyDir $LegacyVersion
+
+  ClearErrors
+  ReadRegDWORD $0 HKCU "${NATIVE_KEY}" "StartMenuShortcut"
+  ${IfNot} ${Errors}
+    !insertmacro SelectIfEnabled $0 ${START_MENU}
+  ${EndIf}
+  ClearErrors
+  ReadRegDWORD $0 HKCU "${NATIVE_KEY}" "DesktopShortcut"
+  ${IfNot} ${Errors}
+    !insertmacro SelectIfEnabled $0 ${DESKTOP_SHORTCUT}
+  ${ElseIf} ${FileExists} "$DESKTOP\Quireloft.lnk"
+  ${AndIf} $LegacyDir != ""
+    !insertmacro SelectSection ${DESKTOP_SHORTCUT}
+  ${EndIf}
 
   ClearErrors
   ReadRegDWORD $0 HKCU "${NATIVE_KEY}" "FileAssociations"
@@ -326,15 +389,9 @@ Function .onInit
   ${EndIf}
   ${If} ${Silent}
     ${GetParameters} $0
-    ClearErrors
-    ${GetOptions} $0 "/ASSOCIATE=" $1
-    ${IfNot} ${Errors}
-      ${If} $1 == 1
-        !insertmacro SelectSection ${ASSOCIATIONS}
-      ${ElseIf} $1 == 0
-        !insertmacro UnselectSection ${ASSOCIATIONS}
-      ${EndIf}
-    ${EndIf}
+    !insertmacro ReadSilentOption "/STARTMENU" ${START_MENU}
+    !insertmacro ReadSilentOption "/DESKTOP" ${DESKTOP_SHORTCUT}
+    !insertmacro ReadSilentOption "/ASSOCIATE" ${ASSOCIATIONS}
   ${EndIf}
 FunctionEnd
 
@@ -344,7 +401,14 @@ Section "Uninstall"
   DeleteRegKey HKCU "${CLASSES}\${PROGID}"
   DeleteRegKey HKCU "${CLASSES}\Applications\quireloft-native.exe"
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
-  Delete "$SMPROGRAMS\Quireloft Native.lnk"
+  ReadRegDWORD $0 HKCU "${NATIVE_KEY}" "StartMenuShortcut"
+  ${If} $0 == 1
+    Delete "${START_MENU_LINK}"
+  ${EndIf}
+  ReadRegDWORD $0 HKCU "${NATIVE_KEY}" "DesktopShortcut"
+  ${If} $0 == 1
+    Delete "${DESKTOP_LINK}"
+  ${EndIf}
   Delete "$INSTDIR\quireloft-native.exe"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"

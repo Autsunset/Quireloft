@@ -28,6 +28,6 @@ python3 scripts/package-windows.py --platform linux --max-glibc 2.39
 
 在对应平台构建后运行该平台的打包命令。Linux 命令适用于 Ubuntu 24.04 发行构建。输出位于 `交付/原生/`，包含便携包、原生源码包和 SHA-256 清单。Windows 另生成安装程序。
 
-安装程序支持 `/S /ACCEPTLICENSE=1` 静默安装。可用 `/ASSOCIATE=1` 添加 Windows「打开方式」选项，或用 `/ASSOCIATE=0` 移除它。省略时沿用当前安装的选择。安装程序检测到正在使用的旧版本时会中止，关闭应用后可重试。
+安装程序支持 `/S /ACCEPTLICENSE=1` 静默安装。可用 `/STARTMENU=1`、`/DESKTOP=1` 和 `/ASSOCIATE=1` 启用开始菜单快捷方式、桌面快捷方式和文件关联，传 `0` 关闭对应选项。升级时省略参数会沿用当前安装的选择。安装程序检测到正在使用的旧版本时会中止，关闭应用后可重试。
 
 发布新版时先更新 `native/Cargo.toml` 和 `native/Cargo.lock`，然后推送同版本的 `v<版本号>` 标签。GitHub Actions 会在两端完成测试和打包后发布 Release。`*-app` 或 `*-app.exe` 用于升级已有便携版，新用户下载相应便携包或安装程序。

@@ -94,6 +94,9 @@ def notices(target):
     for text, labels in sorted(texts.items(), key=lambda item: (sorted(item[1]), item[0])):
         lines.extend(["", "=" * 64, ", ".join(sorted(labels)), "", text])
     lines.extend(["", (ROOT / "pdf/assets/NOTICES.txt").read_text(encoding="utf-8")])
+    for name in ("Geist", "JetBrainsMono"):
+        license_file = NATIVE / "assets/fonts" / f"OFL-{name}.txt"
+        lines.extend(["", "=" * 64, name, "", license_file.read_text(encoding="utf-8").strip()])
     return "\n".join(lines)
 
 
@@ -135,15 +138,14 @@ def platform_package(args, work, payload, binary):
             if archive.testzip():
                 raise ValueError("Windows 便携包校验失败")
         installer = work / f"{RELEASE}-windows-x64-setup.exe"
-        flag = "/D" if os.name == "nt" else "-D"
-        include = "/X" if os.name == "nt" else "-X"
+        flag = "/" if os.name == "nt" else "-"
         definitions = {
             "PAYLOAD": payload, "PATH_SEP": os.sep, "INSTALLER": installer,
             "ICON": NATIVE / "assets/icon.ico", "VERSION": VERSION,
         }
         subprocess.run([
-            args.makensis, f'{include}!addincludedir "{NATIVE}"',
-            *(f"{flag}{key}={value}" for key, value in definitions.items()),
+            args.makensis, f"{flag}INPUTCHARSET", "UTF8", f'{flag}X!addincludedir "{NATIVE}"',
+            *(f"{flag}D{key}={value}" for key, value in definitions.items()),
             str(NATIVE / "installer.nsi"),
         ], check=True)
         app = work / f"{RELEASE}-windows-x64-app.exe"

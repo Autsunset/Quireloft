@@ -40,6 +40,9 @@ function Test-OpenWith([string]$Extension) {
 $root = Join-Path ([IO.Path]::GetTempPath()) "Quireloft install test $([guid]::NewGuid())"
 $original = Join-Path $root 'Previous native build'
 $destination = Join-Path $root 'New native build'
+$startMenuShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Quireloft.lnk'
+$desktopShortcut = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Quireloft.lnk'
+$oldStartMenuShortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Quireloft Native.lnk'
 $state = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Quireloft'
 $workspace = Join-Path $state "test-$([guid]::NewGuid()).txt"
 $before = (Get-Item $pdf -ErrorAction SilentlyContinue)?.GetValue('')
@@ -53,7 +56,11 @@ try {
     if ((Test-OpenWith '.pdf') -or (Get-ItemPropertyValue $preferences FileAssociations) -ne 0) {
         throw 'File registration must be opt-in on a fresh installation.'
     }
+    if (!(Test-Path -LiteralPath $startMenuShortcut) -or (Test-Path -LiteralPath $desktopShortcut)) {
+        throw 'A fresh install must enable only the Start menu shortcut by default.'
+    }
     Invoke-Installer (Join-Path $destination 'uninstall.exe') "/S _?=$destination"
+    if (Test-Path -LiteralPath $startMenuShortcut) { throw 'Uninstall left the Start menu shortcut.' }
 
     Invoke-Installer $PreviousSetup "/S /ACCEPTLICENSE=1 /D=$original"
     if (!(Test-OpenWith '.pdf')) { throw 'The previous installer did not register PDFs.' }
@@ -76,20 +83,40 @@ try {
     if ((Get-ItemPropertyValue $uninstallKey InstallLocation) -ne $destination) {
         throw 'The upgrade registered the wrong installation directory.'
     }
+    if ((Test-Path -LiteralPath $oldStartMenuShortcut) -or !(Test-Path -LiteralPath $startMenuShortcut)) {
+        throw 'The upgrade did not replace the previous Start menu shortcut.'
+    }
 
-    Invoke-Installer $Setup "/S /ACCEPTLICENSE=1 /ASSOCIATE=0 /D=$destination"
+    Invoke-Installer $Setup "/S /ACCEPTLICENSE=1 /ASSOCIATE=0 /STARTMENU=0 /DESKTOP=1 /D=$destination"
     Invoke-Installer $Setup "/S /ACCEPTLICENSE=1 /D=$destination"
     if ((Test-OpenWith '.pdf') -or (Test-OpenWith '.dwg')) {
         throw 'File registration was retained after opting out.'
     }
-    Invoke-Installer $Setup "/S /ACCEPTLICENSE=1 /ASSOCIATE=1 /D=$destination"
+    if ((Test-Path -LiteralPath $startMenuShortcut) -or !(Test-Path -LiteralPath $desktopShortcut)) {
+        throw 'The upgrade did not retain the shortcut choices.'
+    }
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($desktopShortcut)
+    if ($link.TargetPath -ne (Join-Path $destination 'quireloft-native.exe')) {
+        throw 'The desktop shortcut does not point to the installed executable.'
+    }
+    Invoke-Installer $Setup "/S /ACCEPTLICENSE=1 /ASSOCIATE=1 /STARTMENU=1 /DESKTOP=0 /D=$destination"
     if (!(Test-OpenWith '.pdf') -or !(Test-OpenWith '.dwg')) {
         throw 'The installer could not enable file registration again.'
+    }
+    $registeredApp = 'HKCU:\Software\Classes\Applications\quireloft-native.exe'
+    if ((Get-ItemPropertyValue $registeredApp FriendlyAppName) -cne '页间 · Quireloft') {
+        throw 'NSIS did not preserve the UTF-8 text in the installer script.'
+    }
+    if (!(Test-Path -LiteralPath $startMenuShortcut) -or (Test-Path -LiteralPath $desktopShortcut)) {
+        throw 'Setup did not apply the revised shortcut choices.'
     }
     Invoke-Installer (Join-Path $destination 'uninstall.exe') "/S _?=$destination"
     $after = (Get-Item $pdf -ErrorAction SilentlyContinue)?.GetValue('')
     if ($before -ne $after -or (Test-OpenWith '.pdf') -or (Test-Path $uninstallKey)) {
         throw 'Installation changed the Windows default app or uninstallation left registrations.'
+    }
+    if ((Test-Path -LiteralPath $startMenuShortcut) -or (Test-Path -LiteralPath $desktopShortcut)) {
+        throw 'Uninstallation left a shortcut.'
     }
     if ((Get-Content -LiteralPath $workspace) -ne 'Retain this workspace file') {
         throw 'The workspace file changed during maintenance.'

@@ -8,27 +8,22 @@ pub struct FormatBadge {
 }
 
 pub fn apply_fonts(mut options: Options) -> Options {
+    options = options
+        .font(FontSpec::Bytes(include_bytes!("../assets/fonts/Geist.ttf")))
+        .mono_font(FontSpec::Bytes(include_bytes!(
+            "../assets/fonts/JetBrainsMono-Variable.ttf"
+        )));
     for name in [
-        "Inter",
-        "Segoe UI Variable Text",
-        "Segoe UI",
         "Microsoft YaHei UI",
+        "Microsoft YaHei",
         "PingFang SC",
         "Noto Sans CJK SC",
         "Source Han Sans SC",
         "Noto Sans CJK TC",
-        "WenQuanYi Micro Hei",
     ] {
         options = options.font(FontSpec::Name(name.into()));
     }
-    for name in [
-        "IBM Plex Mono",
-        "Cascadia Mono",
-        "JetBrains Mono",
-        "Consolas",
-        "Noto Sans Mono CJK SC",
-        "Microsoft YaHei UI",
-    ] {
+    for name in ["Noto Sans Mono CJK SC", "Microsoft YaHei UI"] {
         options = options.mono_font(FontSpec::Name(name.into()));
     }
     options
