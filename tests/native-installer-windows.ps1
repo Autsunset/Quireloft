@@ -1,0 +1,107 @@
+param(
+    [Parameter(Mandatory)][string]$Setup,
+    [Parameter(Mandatory)][string]$PreviousSetup
+)
+
+$ErrorActionPreference = 'Stop'
+$Setup = (Resolve-Path -LiteralPath $Setup).Path
+$PreviousSetup = (Resolve-Path -LiteralPath $PreviousSetup).Path
+$uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\QuireloftNative'
+$preferences = 'HKCU:\Software\Quireloft\Native'
+$progId = 'Quireloft.Native.Document'
+$pdf = 'HKCU:\Software\Classes\.pdf'
+
+if ((Test-Path $uninstallKey) -or (Test-Path $preferences)) {
+    throw 'Run the installer tests from a Windows account without Quireloft installed.'
+}
+
+function Invoke-Installer([string]$File, [string]$Arguments, [bool]$ShouldSucceed = $true) {
+    $start = [Diagnostics.ProcessStartInfo]::new($File, $Arguments)
+    $start.UseShellExecute = $false
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        if (!$process.WaitForExit(90000)) {
+            $process.Kill($true)
+            throw "Installer did not finish: $File"
+        }
+        if (($process.ExitCode -eq 0) -ne $ShouldSucceed) {
+            throw "$File returned $($process.ExitCode) for $Arguments"
+        }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Test-OpenWith([string]$Extension) {
+    $key = Get-Item "HKCU:\Software\Classes\$Extension\OpenWithProgids" -ErrorAction SilentlyContinue
+    return $null -ne $key -and $progId -in $key.GetValueNames()
+}
+
+$root = Join-Path ([IO.Path]::GetTempPath()) "Quireloft install test $([guid]::NewGuid())"
+$original = Join-Path $root 'Previous native build'
+$destination = Join-Path $root 'New native build'
+$state = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Quireloft'
+$workspace = Join-Path $state "test-$([guid]::NewGuid()).txt"
+$before = (Get-Item $pdf -ErrorAction SilentlyContinue)?.GetValue('')
+New-Item -ItemType Directory -Path $root, $state -Force | Out-Null
+Set-Content -LiteralPath $workspace -Value 'Retain this workspace file'
+try {
+    Invoke-Installer $Setup "/S /D=$destination" $false
+    if (Test-Path $destination) { throw 'Installation without license consent changed the destination.' }
+
+    Invoke-Installer $Setup "/S /ACCEPTLICENSE=1 /D=$destination"
+    if ((Test-OpenWith '.pdf') -or (Get-ItemPropertyValue $preferences FileAssociations) -ne 0) {
+        throw 'File registration must be opt-in on a fresh installation.'
+    }
+    Invoke-Installer (Join-Path $destination 'uninstall.exe') "/S _?=$destination"
+
+    Invoke-Installer $PreviousSetup "/S /ACCEPTLICENSE=1 /D=$original"
+    if (!(Test-OpenWith '.pdf')) { throw 'The previous installer did not register PDFs.' }
+    $oldExe = Join-Path $original 'quireloft-native.exe'
+    $opened = [IO.File]::Open($oldExe, 'Open', 'Read', 'Read')
+    try {
+        Invoke-Installer $Setup "/S /ACCEPTLICENSE=1 /D=$destination" $false
+        if (!(Test-Path $oldExe)) { throw 'The installer removed a locked installation.' }
+    } finally {
+        $opened.Dispose()
+    }
+
+    Invoke-Installer $Setup "/S /ACCEPTLICENSE=1 /D=$destination"
+    if ((Test-Path $oldExe) -or (Test-Path (Join-Path $original 'uninstall.exe'))) {
+        throw 'The upgrade left behind the old executable or uninstaller.'
+    }
+    if (!(Test-OpenWith '.pdf') -or !(Test-OpenWith '.dwg')) {
+        throw 'The upgrade lost the association selection from the previous version.'
+    }
+    if ((Get-ItemPropertyValue $uninstallKey InstallLocation) -ne $destination) {
+        throw 'The upgrade registered the wrong installation directory.'
+    }
+
+    Invoke-Installer $Setup "/S /ACCEPTLICENSE=1 /ASSOCIATE=0 /D=$destination"
+    Invoke-Installer $Setup "/S /ACCEPTLICENSE=1 /D=$destination"
+    if ((Test-OpenWith '.pdf') -or (Test-OpenWith '.dwg')) {
+        throw 'File registration was retained after opting out.'
+    }
+    Invoke-Installer $Setup "/S /ACCEPTLICENSE=1 /ASSOCIATE=1 /D=$destination"
+    if (!(Test-OpenWith '.pdf') -or !(Test-OpenWith '.dwg')) {
+        throw 'The installer could not enable file registration again.'
+    }
+    Invoke-Installer (Join-Path $destination 'uninstall.exe') "/S _?=$destination"
+    $after = (Get-Item $pdf -ErrorAction SilentlyContinue)?.GetValue('')
+    if ($before -ne $after -or (Test-OpenWith '.pdf') -or (Test-Path $uninstallKey)) {
+        throw 'Installation changed the Windows default app or uninstallation left registrations.'
+    }
+    if ((Get-Content -LiteralPath $workspace) -ne 'Retain this workspace file') {
+        throw 'The workspace file changed during maintenance.'
+    }
+    Write-Output 'Windows install, upgrade, file registration and workspace retention passed.'
+} finally {
+    foreach ($dir in @($destination, $original)) {
+        $uninstaller = Join-Path $dir 'uninstall.exe'
+        if ((Test-Path $uninstaller) -and (Test-Path (Join-Path $dir 'quireloft-native.exe'))) {
+            Invoke-Installer $uninstaller "/S _?=$dir"
+        }
+    }
+    Remove-Item -LiteralPath $workspace -Force
+    Remove-Item -LiteralPath $root -Recurse -Force
+}

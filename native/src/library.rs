@@ -1,4 +1,6 @@
-use cpui::{FileDialog, IconName, Ui};
+use cpui::{IconName, Ui};
+
+use crate::picker::Picker;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs;
@@ -7,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
-const PICK_FOLDER: &str = "library-folder";
+pub const SIDEBAR_WIDTH: f32 = 244.0;
 const MAX_RECENT: usize = 30;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -40,7 +42,7 @@ impl LibraryState {
     }
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Mode {
     Folder,
     #[default]
@@ -90,7 +92,6 @@ enum Action {
     Open(PathBuf),
     Forget(usize),
     Clear,
-    Close,
 }
 
 impl Library {
@@ -162,12 +163,11 @@ impl Library {
         }
     }
 
-    pub fn choose_folder(&self, ui: &mut Ui<'_>) {
-        let mut dialog = FileDialog::open_folder().title("打开文件夹");
-        if let Some(path) = &self.state.folder {
-            dialog = dialog.directory(path);
-        }
-        ui.show_file_dialog(PICK_FOLDER, dialog);
+    pub fn folder(&self) -> Option<&Path> {
+        self.directory
+            .as_ref()
+            .map(|dir| dir.path.as_path())
+            .or(self.state.folder.as_deref())
     }
 
     fn load(&mut self, ui: &mut Ui<'_>, path: PathBuf, remember: bool) {
@@ -230,10 +230,8 @@ impl Library {
         ui: &mut Ui<'_>,
         active: Option<&Path>,
         open: bool,
+        picker: &mut Picker,
     ) -> Option<PathBuf> {
-        if let Some([path]) = ui.file_dialog_result(PICK_FOLDER) {
-            self.browse_folder(ui, path.clone());
-        }
         self.poll();
         if !open {
             return None;
@@ -247,17 +245,22 @@ impl Library {
                 self.load(ui, path, false);
             }
         }
+        let theme = ui.theme();
         let action = ui
             .column()
-            .w(256)
+            .w(SIDEBAR_WIDTH)
             .h_fill()
-            .bg(crate::theme::SIDEBAR)
+            .bg(theme.muted)
             .children(|ui| {
-                ui.column().fill().p(10).gap(8).children(|ui| self.panel(ui, active))
+                ui.column()
+                    .fill()
+                    .p(10)
+                    .gap(8)
+                    .children(|ui| self.panel(ui, active))
             });
         if let Some(action) = action {
             match action {
-                Action::Pick => self.choose_folder(ui),
+                Action::Pick => picker.folder(ui, self.folder()),
                 Action::Browse(path, remember) => self.load(ui, path, remember),
                 Action::Open(path) => {
                     self.error.clear();
@@ -272,7 +275,6 @@ impl Library {
                     self.state.recent.clear();
                     self.list_revision = self.list_revision.wrapping_add(1);
                 }
-                Action::Close => {}
             }
             ui.request_repaint();
         }
@@ -280,55 +282,37 @@ impl Library {
     }
 
     fn panel(&mut self, ui: &mut Ui<'_>, active: Option<&Path>) -> Option<Action> {
-        // Segmented switch matching classic JS .library-views
-        ui.row()
-            .w_fill()
-            .bg(crate::theme::SURFACE)
-            .rounded(7)
-            .border(1, crate::theme::LINE)
-            .p(2)
-            .gap(2)
-            .children(|ui| {
-                for (mode, label) in [(Mode::Folder, "文件夹"), (Mode::Recent, "最近打开")] {
-                    let selected = self.mode == mode;
-                    let clicked = ui
-                        .row()
-                        .w_fill()
-                        .h(26)
-                        .center()
-                        .rounded(5)
-                        .bg(if selected {
-                            crate::theme::PAPER
-                        } else {
-                            cpui::Color::hex(0x000000).alpha(0.0)
-                        })
-                        .children(|ui| {
-                            let resp = ui.button(label).small().ghost().w_fill().response();
-                            resp.clicked()
-                        });
-                    if clicked {
-                        self.mode = mode;
-                        self.error.clear();
-                        ui.request_repaint();
-                    }
-                }
-            });
-        let pick = ui
-            .row()
-            .w_fill()
-            .gap(6)
-            .children(|ui| {
-                if ui.button("打开文件夹…").small().outline().w_fill().clicked() {
-                    Some(Action::Pick)
-                } else {
-                    None
-                }
-            });
-        let next = pick.or_else(|| match self.mode {
+        let mode = ui.row().w_fill().gap(6).children(|ui| {
+            let changed = ui
+                .tabs(
+                    &mut self.mode,
+                    &[(Mode::Folder, "文件夹"), (Mode::Recent, "最近打开")],
+                )
+                .line()
+                .aria_label("文件栏视图")
+                .changed();
+            ui.spacer();
+            let pick = ui
+                .button("打开文件夹")
+                .small()
+                .ghost()
+                .icon(IconName::FolderOpen)
+                .icon_only()
+                .tooltip("打开文件夹 (Ctrl+Shift+O)")
+                .clicked();
+            (changed, pick)
+        });
+        if mode.0 {
+            self.error.clear();
+            ui.request_repaint();
+        }
+        if mode.1 {
+            return Some(Action::Pick);
+        }
+        match self.mode {
             Mode::Folder => self.folders(ui, active),
             Mode::Recent => self.recents(ui, active),
-        });
-        next
+        }
     }
 
     fn folders(&mut self, ui: &mut Ui<'_>, active: Option<&Path>) -> Option<Action> {
@@ -431,7 +415,7 @@ impl Library {
         }
         let row = ui.key(self.list_revision, |ui| {
             let mut selected = None;
-            ui.list(count).row_height(36).fill().show(|ui, index| {
+            ui.list(count).row_height(30).fill().show(|ui, index| {
                 let index = if unfiltered {
                     index
                 } else {
@@ -501,11 +485,13 @@ impl Library {
                                 ui.tooltip(&response, display_path(&item.path));
                             }
                             let location = item.path.parent().unwrap_or(&item.path);
-                            ui.text(display_path(location))
-                                .w_fill()
-                                .truncate()
-                                .text_sm()
-                                .muted();
+                            ui.row().w_fill().pl(30).children(|ui| {
+                                ui.text(display_path(location))
+                                    .w_fill()
+                                    .truncate()
+                                    .text_sm()
+                                    .muted();
+                            });
                         });
                         if ui
                             .button("移除")
@@ -529,13 +515,32 @@ fn entry_button(ui: &mut Ui<'_>, name: &str, folder: bool, current: bool) -> cpu
     } else {
         IconName::FileText
     };
-    let mut row = ui.row().w_fill().rounded(5);
+    let theme = ui.theme();
+    let mut row = ui.stack().w_fill().h(26).rounded(5);
     if current {
-        row = row
-            .bg(crate::theme::SELECTED_ROW)
-            .text_color(crate::theme::SELECTED_INK);
+        row = row.bg(theme.selection);
     }
-    row.children(|ui| ui.button(name).w_fill().small().icon(icon).ghost().response())
+    row.children(|ui| {
+        let button = ui
+            .button("")
+            .w_fill()
+            .small()
+            .ghost()
+            .aria_label(name)
+            .response();
+        ui.row().w_fill().h(26).px(8).gap(7).children(|ui| {
+            ui.icon(icon).size(15).text_color(if current {
+                theme.accent
+            } else {
+                theme.muted_foreground
+            });
+            let label = ui.text(name).w_fill().text_sm().truncate();
+            if current {
+                label.font_semibold();
+            }
+        });
+        button
+    })
 }
 
 fn scan(path: &Path, cancel: &AtomicBool) -> io::Result<Directory> {

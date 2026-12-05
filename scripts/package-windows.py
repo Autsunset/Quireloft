@@ -23,6 +23,7 @@ SOURCE_DIRS = ("native", "cad", "office", "pdf", "raster", "text", "验收样本
 SOURCE_FILES = (
     "LICENSE",
     "scripts/package-windows.py",
+    "tests/native-installer-windows.ps1",
     "tests/native-linux.py",
     "tests/native-update-windows.ps1",
     "tests/native-windows.ps1",
@@ -74,6 +75,9 @@ def notices(target):
         label = f'{package["name"]} {package["version"]}'
         components.append(f'{label}  {package["license"] or ""}  {package["repository"] or ""}')
         directory = Path(package["manifest_path"]).parent
+        if package["source"].startswith("git+https://github.com/DEEIX-AI/cpui?"):
+            # Git for Windows may check out the workspace's LICENSE/NOTICE links as text.
+            directory = directory.parents[1]
         candidates = [p for p in directory.iterdir() if p.is_file() and NOTICE_NAME.match(p.name)]
         if package["name"] == "latex-rust":
             candidates.append(directory / "fonts/stix-two-math/OFL.txt")

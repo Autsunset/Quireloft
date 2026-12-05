@@ -56,7 +56,13 @@ impl AppIcon {
         if !self.taskbar_icon_set {
             self.taskbar_icon_set = set_taskbar_icon();
         }
-        if ui.button("应用图标").ghost().clicked() {
+        if ui
+            .button("应用图标")
+            .small()
+            .ghost()
+            .icon(cpui::IconName::Settings)
+            .clicked()
+        {
             if self.previews.is_empty() {
                 self.previews = PRESETS.iter().map(|(_, bytes)| bitmap(bytes)).collect();
             }
@@ -326,41 +332,16 @@ fn sync_launcher(_png: &[u8]) -> io::Result<()> {
 
 #[cfg(windows)]
 fn set_taskbar_icon() -> bool {
-    use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM};
-    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumThreadWindows, GetWindowTextW, SendMessageW, ICON_BIG, ICON_SMALL, WM_GETICON,
-        WM_SETICON,
+        SendMessageW, ICON_BIG, ICON_SMALL, WM_GETICON, WM_SETICON,
     };
 
-    unsafe extern "system" fn find_main(window: HWND, result: LPARAM) -> i32 {
-        let mut title = [0; 64];
-        let length = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) };
-        if !title[..length.max(0) as usize]
-            .iter()
-            .copied()
-            .eq(crate::WINDOW_TITLE.encode_utf16())
-        {
-            return 1;
-        }
-        // EnumThreadWindows calls this function synchronously with the pointer below.
-        unsafe { *(result as *mut HWND) = window };
-        0
+    let window = crate::windows_window::main_window();
+    if window.is_null() {
+        return false;
     }
-
-    let mut window: HWND = null_mut();
-    // CPUI owns the small icon handle for the window's lifetime. Share it with
-    // the large icon slot that the Windows taskbar requests.
+    // CPUI owns the small icon for the window's lifetime. Share it with the taskbar's icon slot.
     unsafe {
-        EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(find_main),
-            (&mut window as *mut HWND) as LPARAM,
-        );
-        if window.is_null() {
-            return false;
-        }
         let icon = SendMessageW(window, WM_GETICON, ICON_SMALL as usize, 0);
         if icon == 0 {
             return false;

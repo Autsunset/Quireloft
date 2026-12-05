@@ -415,13 +415,20 @@ impl Preview {
                 }
             }
             let mut index = (layout.current() + 1) as u32;
-            ui.row().w_fill().px(16).py(8).gap(8).children(|ui| {
+            ui.flow().w_fill().px(12).py(6).gap(6).children(|ui| {
                 if count > 1 {
-                    if ui.button("上一页").outline().disabled(index == 1).clicked() {
+                    if ui
+                        .button("上一页")
+                        .small()
+                        .outline()
+                        .disabled(index == 1)
+                        .clicked()
+                    {
                         index -= 1;
                     }
                     if ui
                         .button("下一页")
+                        .small()
                         .outline()
                         .disabled(index as usize == count)
                         .clicked()
@@ -434,13 +441,13 @@ impl Preview {
                         .w(128)
                         .aria_label("页码");
                 }
-                if ui.button("缩小").outline().clicked() {
+                if ui.button("缩小").small().outline().clicked() {
                     layout.zoom(0.8);
                 }
-                if ui.button("放大").outline().clicked() {
+                if ui.button("放大").small().outline().clicked() {
                     layout.zoom(1.25);
                 }
-                if ui.button("适合窗口").outline().clicked() {
+                if ui.button("适合窗口").small().outline().clicked() {
                     layout.fit();
                 }
                 if !self.error.is_empty() {
@@ -494,15 +501,15 @@ impl Preview {
         let fit_zoom = ((area_w - 36.) / w)
             .min((area_h - 190.) / h)
             .clamp(0.01, 1.0);
-        ui.row().w_fill().px(16).py(8).gap(8).children(|ui| {
+        ui.flow().w_fill().px(12).py(6).gap(6).children(|ui| {
             for (label, factor) in [("缩小", 0.8), ("放大", 1.25)] {
-                if ui.button(label).outline().clicked() {
+                if ui.button(label).small().outline().clicked() {
                     self.zoom =
                         ((if self.fit { fit_zoom } else { self.zoom }) * factor).clamp(0.01, 4.0);
                     self.fit = false;
                 }
             }
-            if ui.button("适合窗口").outline().clicked() {
+            if ui.button("适合窗口").small().outline().clicked() {
                 self.fit = true;
             }
         });

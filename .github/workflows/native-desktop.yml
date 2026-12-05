@@ -97,6 +97,17 @@ jobs:
         shell: pwsh
         run: |
           ./tests/native-update-windows.ps1
+      - name: Verify Windows installer and upgrade
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.1.22 --repo "$env:GITHUB_REPOSITORY" --pattern '*-windows-x64-setup.exe' --dir "$env:RUNNER_TEMP/previous"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the Windows upgrade fixture.' }
+          $setup = Get-ChildItem -LiteralPath native/target/delivery -Filter '*-windows-x64-setup.exe'
+          $previous = Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/previous" -Filter '*-windows-x64-setup.exe'
+          ./tests/native-installer-windows.ps1 -Setup $setup.FullName -PreviousSetup $previous.FullName
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: quireloft-native-${{ matrix.platform }}-x64

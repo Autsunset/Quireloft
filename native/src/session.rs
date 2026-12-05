@@ -83,8 +83,11 @@ impl Entry {
 }
 
 #[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Layout {
     pub active: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panes: Option<crate::workspace::Pane<PathBuf>>,
     pub right: Option<PathBuf>,
     pub width: f32,
     pub focus_right: bool,

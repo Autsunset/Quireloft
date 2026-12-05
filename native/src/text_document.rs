@@ -332,23 +332,25 @@ impl TextDocument {
         let ready = self.editable();
         let mut read_as = self.source_encoding;
         let options = Encoding::OPTIONS.map(|encoding| (encoding, encoding.label()));
-        let (re_read, format_changed) = ui.row().w_fill().px(16).py(5).gap(6).children(|ui| {
-            ui.text("重读编码").text_sm().muted();
-            let re_read = ui
-                .select(&mut read_as, &options)
-                .small()
-                .w(125)
-                .disabled(path.is_none() || saving || self.reload.is_some() || self.dirty())
-                .aria_label("重读编码")
-                .changed();
-            ui.text("保存编码").text_sm().muted();
-            let encoding = ui
-                .select(&mut self.format.encoding, &options)
-                .small()
-                .w(125)
-                .disabled(!ready)
-                .aria_label("保存编码")
-                .changed();
+        let (re_read, format_changed) = ui.flow().w_fill().px(12).py(5).gap(6).children(|ui| {
+            let re_read = ui.row().gap(5).children(|ui| {
+                ui.text("重读编码").text_sm().muted();
+                ui.select(&mut read_as, &options)
+                    .small()
+                    .w(104)
+                    .disabled(path.is_none() || saving || self.reload.is_some() || self.dirty())
+                    .aria_label("重读编码")
+                    .changed()
+            });
+            let encoding = ui.row().gap(5).children(|ui| {
+                ui.text("保存编码").text_sm().muted();
+                ui.select(&mut self.format.encoding, &options)
+                    .small()
+                    .w(104)
+                    .disabled(!ready)
+                    .aria_label("保存编码")
+                    .changed()
+            });
             let ending = ui
                 .select(
                     &mut self.format.ending,

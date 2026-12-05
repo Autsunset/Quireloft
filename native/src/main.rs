@@ -20,6 +20,7 @@ mod pdf_merge;
 mod pdf_pages;
 mod pdf_source;
 mod pdf_view;
+mod picker;
 mod preview;
 mod print;
 mod print_settings;
@@ -31,11 +32,15 @@ mod text_find;
 mod theme;
 mod tiff_document;
 mod update;
+#[cfg(windows)]
+mod windows_window;
 mod word_layout;
 mod workbook;
+mod workspace;
+mod workspace_view;
 
 use cad_document::CadDocument;
-use cpui::{App, Bitmap, Color, FileDialog, Frame, IconName, Options, Rect, Shortcut, Ui, Window};
+use cpui::{App, Bitmap, FileDialog, Frame, IconName, Key, Options, Rect, Shortcut, Ui, Window};
 use csv_document::CsvDocument;
 use files::{FileVersion, SaveTarget};
 use library::Library;
@@ -51,6 +56,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
 use text_document::TextDocument;
 use tiff_document::ScientificTiff;
+use workspace::{Axis, Pane, Side, Workspace};
+use workspace_view::Docking;
 
 const WINDOW_TITLE: &str = "页间 · Quireloft Native";
 
@@ -533,7 +540,10 @@ fn open_entry(entry: &Entry, open_paths: &[PathBuf]) -> Result<Opened, String> {
 #[derive(Default)]
 struct Quireloft {
     documents: Vec<OpenDocument>,
-    current: usize,
+    panes: Workspace,
+    docking: Docking,
+    picker: picker::Picker,
+    reveal_tab: bool,
     workspace_loaded: bool,
     loading_workspace: Option<Receiver<std::io::Result<(Session, Vec<String>)>>>,
     loading: Option<Receiver<(Entry, Result<Opened, String>)>>,
@@ -551,9 +561,6 @@ struct Quireloft {
     pdf_merge: Option<pdf_merge::MergeDialog>,
     pdf_export: Option<pdf_export::ExportDialog>,
     queued: VecDeque<PathBuf>,
-    split: Option<usize>,
-    split_width: f32,
-    split_focus: bool,
     close: Option<Close>,
     open_confirmation: bool,
     session_write_failed: bool,
@@ -580,9 +587,9 @@ impl Quireloft {
         };
         match OpenDocument::new_note(path, None) {
             Ok(doc) => {
-                self.current = self.documents.len();
+                self.panes.add(self.documents.len());
                 self.documents.push(doc);
-                self.split_focus = false;
+                self.reveal_tab = true;
                 self.status.clear();
                 self.checkpoints.expedite();
                 ui.request_repaint();
@@ -665,19 +672,19 @@ impl Quireloft {
     }
 
     fn session_snapshot(&self) -> Session {
-        let active = self.documents.get(self.current).map(|doc| doc.path.clone());
-        let right = self
-            .split
-            .and_then(|index| self.documents.get(index))
-            .map(|doc| doc.path.clone());
+        let path = |index: usize| self.documents[index].path.clone();
         Session {
-            tabs: self.documents.iter().map(OpenDocument::snapshot).collect(),
+            tabs: self
+                .panes
+                .tabs
+                .iter()
+                .map(|&index| self.documents[index].snapshot())
+                .collect(),
             recovery: self.recovery.clone(),
             layout: Layout {
-                active,
-                right,
-                width: self.split_width,
-                focus_right: self.split_focus,
+                active: self.panes.active.map(path),
+                panes: self.panes.snapshot(path),
+                ..Layout::default()
             },
             library: Some(self.library.snapshot()),
         }
@@ -820,17 +827,15 @@ impl Quireloft {
             return;
         };
         let index = |path: PathBuf| self.documents.iter().position(|doc| doc.path == path);
-        self.current = layout.active.and_then(index).unwrap_or(self.current);
-        self.split = layout
-            .right
-            .and_then(index)
-            .filter(|&right| right != self.current);
-        self.split_width = if layout.width.is_finite() {
-            layout.width.max(0.0)
-        } else {
-            0.0
-        };
-        self.split_focus = self.split.is_some() && layout.focus_right;
+        self.panes.restore(
+            layout.panes,
+            layout.active.and_then(index),
+            layout.right.and_then(index),
+            layout.width,
+            layout.focus_right,
+            index,
+        );
+        self.reveal_tab = true;
         self.status = std::mem::take(&mut self.restore_errors).join("；");
     }
 
@@ -884,8 +889,8 @@ impl Quireloft {
                         )),
                     }
                 }
-                self.current = self.documents.len();
-                self.split_focus = false;
+                self.panes.add(self.documents.len());
+                self.reveal_tab = true;
                 if self.restore_layout.is_none() && !doc.untitled {
                     self.library.remember_file(&doc.path);
                 }
@@ -918,212 +923,190 @@ impl Quireloft {
             self.checkpoints.expedite();
         }
         self.documents.remove(index);
-        self.current -= usize::from(index < self.current);
-        self.current = self.current.min(self.documents.len().saturating_sub(1));
-        self.split = self
-            .split
-            .filter(|&side| side != index)
-            .map(|side| side - usize::from(side > index))
-            .filter(|&side| side != self.current);
-        self.split_focus = false;
+        self.panes.close_tab(index);
+        self.docking.cancelled();
+        self.reveal_tab = true;
         self.status.clear();
         ui.request_repaint();
     }
 
     fn select_tab(&mut self, index: usize) {
-        if self.split == Some(index) {
-            self.split = Some(self.current);
-        }
-        self.current = index;
-        self.split_focus = false;
+        self.panes.select(index);
+        self.reveal_tab = true;
         self.status.clear();
     }
 
-    fn app_bar(&mut self, ui: &mut Ui<'_>) {
-        let active_index = if self.split_focus {
-            self.split.unwrap_or(self.current)
-        } else {
-            self.current
-        };
+    fn toolbar(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
         let restoring = self.workspace_pending() || self.restore_layout.is_some();
-        let workspace_pending = self.workspace_pending();
         let can_save = self
-            .documents
-            .get(active_index)
+            .panes
+            .active
+            .and_then(|index| self.documents.get(index))
             .is_some_and(|doc| doc.saving.is_none() && doc.can_save());
-
-        let mut toggle_library = false;
-        let mut select_tab = None;
-        let mut close_tab = None;
-        let (open, save, save_as, new_note) = ui
+        let compact = ui.window_size().0 < 830.0;
+        let (new_note, open, folder, save, save_as, close) = ui
             .row()
             .w_fill()
-            .h(44)
-            .px(12)
-            .gap(8)
-            .bg(theme::SURFACE)
+            .h(45)
+            .px(10)
+            .gap(4)
+            .bg(theme.muted)
             .children(|ui| {
-                // Brand block (.brand)
-                ui.row().gap(6).pr(10).children(|ui| {
+                ui.row().h_fill().pr(8).gap(7).drag_window().children(|ui| {
                     if let Some(icon) = &self.brand_icon {
-                        ui.image(icon).size(20, 20);
+                        ui.image(icon).size(22, 22);
                     }
-                    ui.text("页间").font_semibold().text_color(theme::INK);
-                    ui.text("Quireloft").text_sm().muted();
+                    ui.text("页间").font_semibold();
+                    if !compact {
+                        ui.text("Quireloft").text_sm().muted();
+                    }
                 });
-                ui.row().w(1).h(18).bg(theme::LINE).children(|_| {});
-
-                // File library toggle (#library-toggle)
-                toggle_library = ui
-                    .row()
-                    .rounded(6)
-                    .bg(if self.library_open {
-                        theme::HOVER
-                    } else {
-                        Color::hex(0x000000).alpha(0.0)
-                    })
-                    .children(|ui| {
-                        ui.button("文件栏")
-                            .small()
-                            .ghost()
-                            .icon(IconName::Folder)
-                            .disabled(workspace_pending)
-                            .clicked()
-                    });
-
-                // Scrollable pill tab strip (.tab-strip)
-                ui.scroll()
-                    .flex_row()
-                    .w_fill()
-                    .h(34)
-                    .gap(4)
-                    .children(|ui| {
-                        for (index, doc) in self.documents.iter().enumerate() {
-                            let is_active = index == self.current;
-                            let is_split = self.split == Some(index);
-                            let badge = theme::format_badge(&doc.path, doc.untitled);
-                            let name = doc.filename().to_string_lossy();
-                            let dirty = doc.dirty() || doc.saving.is_some();
-
-                            let mut holder = ui.row().h(30).px(8).gap(6).rounded(7);
-                            if is_active {
-                                holder = holder
-                                    .bg(theme::PAPER)
-                                    .border(1, theme::LINE)
-                                    .shadow(4, 1, Color::hex(0x191816).alpha(0.06))
-                                    .text_color(theme::INK);
-                            } else if is_split {
-                                holder = holder
-                                    .bg(theme::SIDEBAR)
-                                    .border(1, theme::LINE)
-                                    .text_color(theme::MUTED);
-                            } else {
-                                holder = holder.text_color(theme::MUTED);
-                            }
-
-                            holder.children(|ui| {
-                                if dirty {
-                                    ui.row()
-                                        .w(7)
-                                        .h(7)
-                                        .rounded(4)
-                                        .bg(theme::WARNING_DOT)
-                                        .children(|_| {});
-                                } else {
-                                    ui.row()
-                                        .w(8)
-                                        .h(10)
-                                        .rounded(2)
-                                        .border(1.3, badge.dot)
-                                        .children(|_| {});
-                                }
-                                let tab_btn = ui
-                                    .row()
-                                    .max_w(160)
-                                    .children(|ui| ui.button(&*name).small().ghost().clicked());
-                                if tab_btn {
-                                    select_tab = Some(index);
-                                }
-                                if ui
-                                    .button("×")
-                                    .small()
-                                    .ghost()
-                                    .disabled(doc.saving.is_some())
-                                    .aria_label(format!("关闭 {name}"))
-                                    .clicked()
-                                {
-                                    close_tab = Some(index);
-                                }
-                            });
-                        }
-                    });
-
-                // File actions (.file-actions)
-                let new_note = ui.button("新建").small().ghost().disabled(restoring).clicked();
+                let sidebar_label = if self.library_open {
+                    "收起文件栏"
+                } else {
+                    "显示文件栏"
+                };
+                let sidebar_icon = if self.library_open {
+                    IconName::Sidebar
+                } else {
+                    IconName::SidebarCollapsed
+                };
+                if ui
+                    .button(sidebar_label)
+                    .small()
+                    .ghost()
+                    .icon(sidebar_icon)
+                    .icon_only()
+                    .tooltip(sidebar_label)
+                    .disabled(self.workspace_pending())
+                    .clicked()
+                {
+                    self.library_open = !self.library_open;
+                    ui.request_repaint();
+                }
+                ui.row().w(1).h(19).bg(theme.border).children(|_| {});
+                let new_note = ui
+                    .button("新建")
+                    .small()
+                    .ghost()
+                    .icon(IconName::FilePlus)
+                    .tooltip("新建文档 (Ctrl+N)")
+                    .disabled(restoring)
+                    .clicked();
                 let open = ui
-                    .row()
-                    .bg(theme::PAPER)
-                    .border(1, theme::LINE)
-                    .rounded(6)
-                    .shadow(2, 1, Color::hex(0x191816).alpha(0.05))
-                    .children(|ui| ui.button("打开文件").small().ghost().clicked());
+                    .button("打开文件")
+                    .small()
+                    .outline()
+                    .icon(IconName::FolderOpen)
+                    .tooltip("打开文件 (Ctrl+O)")
+                    .clicked();
+                let folder = ui
+                    .button("打开文件夹")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Folder)
+                    .tooltip("打开文件夹 (Ctrl+Shift+O)")
+                    .disabled(self.workspace_pending());
+                let folder = if compact { folder.icon_only() } else { folder }.clicked();
                 let save = ui
                     .button("保存")
                     .small()
                     .ghost()
+                    .icon(IconName::Save)
+                    .tooltip("保存 (Ctrl+S)")
                     .disabled(!can_save)
                     .clicked();
                 let save_as = ui
                     .button("另存为")
                     .small()
                     .ghost()
+                    .tooltip("另存为 (Ctrl+Shift+S)")
                     .disabled(!can_save)
                     .clicked();
-                if !self.recovery.is_empty() && ui.button("待恢复草稿").small().outline().clicked() {
+                if !self.recovery.is_empty() && ui.button("待恢复草稿").small().outline().clicked()
+                {
                     ui.open_dialog("recovery");
                 }
-                (open, save, save_as, new_note)
+                ui.row().w_fill().h_fill().drag_window().children(|_| {});
+                if ui
+                    .button("最小化窗口")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Minus)
+                    .icon_only()
+                    .tooltip("最小化窗口")
+                    .clicked()
+                {
+                    ui.minimize_window();
+                }
+                let maximized = ui.window_maximized();
+                let (label, icon) = if maximized {
+                    ("还原窗口", IconName::WindowRestore)
+                } else {
+                    ("最大化窗口", IconName::WindowMaximize)
+                };
+                if ui
+                    .button(label)
+                    .small()
+                    .ghost()
+                    .icon(icon)
+                    .icon_only()
+                    .tooltip(label)
+                    .clicked()
+                {
+                    ui.set_window_maximized(!maximized);
+                }
+                let close = ui
+                    .button("关闭窗口")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .icon_only()
+                    .tooltip("关闭窗口")
+                    .clicked();
+                (new_note, open, folder, save, save_as, close)
             });
+        ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
 
-        ui.row().w_fill().h(1).bg(theme::LINE).children(|_| {});
+        if close {
+            if self.close_requested(ui.window()) {
+                ui.close_window();
+            }
+            ui.request_repaint();
+            return;
+        }
+        self.tab_strip(ui);
 
-        if toggle_library {
-            self.library_open = !self.library_open;
-            ui.request_repaint();
-        }
-        if let Some(index) = select_tab {
-            self.select_tab(index);
-            ui.request_repaint();
-        }
-        if let Some(index) = close_tab {
-            if self.documents[index].dirty() {
-                self.close = Some(Close::Tab(index));
-                ui.open_dialog("discard");
-            } else {
-                self.close_tab(index, ui);
+        let previous = ui.shortcut_pressed(Shortcut::command(Key::Tab).shift());
+        if previous || ui.shortcut_pressed(Shortcut::command(Key::Tab)) {
+            let tabs = &self.panes.tabs;
+            if let Some(current) = tabs.iter().position(|&tab| Some(tab) == self.panes.active) {
+                let step = if previous { tabs.len() - 1 } else { 1 };
+                self.select_tab(tabs[(current + step) % tabs.len()]);
+                ui.request_repaint();
             }
         }
 
-        let active_index = if self.split_focus {
-            self.split.unwrap_or(self.current)
-        } else {
-            self.current
+        let Some(active_index) = self.panes.active else {
+            if !restoring && (new_note || ui.shortcut_pressed(Shortcut::command('n'))) {
+                self.new_note(ui);
+            }
+            self.open_shortcuts(ui, open, folder);
+            return;
         };
-        let active = self.documents.get(active_index);
-
         if !restoring && (new_note || ui.shortcut_pressed(Shortcut::command('n'))) {
             self.new_note(ui);
             return;
         }
         let save_as = save_as || ui.shortcut_pressed(Shortcut::command('s').shift());
         let save = !save_as && (save || ui.shortcut_pressed(Shortcut::command('s')));
-        if open || ui.shortcut_pressed(Shortcut::command('o')) {
-            ui.show_file_dialog("open", FileDialog::open_files().title("打开文件"));
-        }
-        if !self.workspace_pending() && ui.shortcut_pressed(Shortcut::command('o').shift()) {
-            self.library.choose_folder(ui);
-        }
-        if let Some(doc) = active.filter(|doc| doc.saving.is_none() && doc.can_save()) {
+        self.open_shortcuts(ui, open, folder);
+        if let Some(doc) = self
+            .documents
+            .get(active_index)
+            .filter(|doc| doc.saving.is_none() && doc.can_save())
+        {
             let conversion = doc.conversion_extension();
             if save_as || (save && (doc.untitled || conversion.is_some())) {
                 let mut name = doc
@@ -1172,14 +1155,147 @@ impl Quireloft {
                 self.status = format!("正在保存 {}…", doc.filename().to_string_lossy());
                 ui.request_repaint();
             }
-            if doc.saving.is_none() && ui.shortcut_pressed(Shortcut::command('w')) {
-                if doc.dirty() {
-                    self.close = Some(Close::Tab(active_index));
-                    ui.open_dialog("discard");
-                } else {
-                    self.close_tab(active_index, ui);
+        }
+        if ui.shortcut_pressed(Shortcut::command('w')) {
+            self.request_tab_close(active_index, ui);
+        }
+    }
+
+    fn open_shortcuts(&mut self, ui: &mut Ui<'_>, open: bool, folder: bool) {
+        if !self.workspace_pending()
+            && (folder || ui.shortcut_pressed(Shortcut::command('o').shift()))
+        {
+            self.picker.folder(ui, self.library.folder());
+        } else if open || ui.shortcut_pressed(Shortcut::command('o')) {
+            self.picker.files(ui);
+        }
+    }
+
+    fn request_tab_close(&mut self, index: usize, ui: &mut Ui<'_>) {
+        if self.documents[index].saving.is_some() {
+            return;
+        }
+        if self.documents[index].dirty() {
+            self.close = Some(Close::Tab(index));
+            ui.open_dialog("discard");
+        } else {
+            self.close_tab(index, ui);
+        }
+    }
+
+    fn tab_strip(&mut self, ui: &mut Ui<'_>) {
+        self.docking.tabs.clear();
+        self.docking.strip = Rect::default();
+        if self.documents.is_empty() {
+            return;
+        }
+        let theme = ui.theme();
+        let visible = self.panes.visible();
+        let reveal = std::mem::take(&mut self.reveal_tab);
+        let mut select = None;
+        let mut close = None;
+        let (_, strip) = ui
+            .scroll()
+            .flex_row()
+            .w_fill()
+            .h(36)
+            .px(8)
+            .gap(3)
+            .bg(theme.muted)
+            .children_with_response(|ui| {
+                for &index in &self.panes.tabs {
+                    let doc = &self.documents[index];
+                    let active = self.panes.active == Some(index);
+                    let badge = theme::format_badge(&doc.path, doc.untitled, &theme);
+                    let name = doc.filename().to_string_lossy();
+                    let bg = if active {
+                        theme.surface
+                    } else if visible.contains(&index) {
+                        theme.muted.mix(theme.accent, 0.10)
+                    } else {
+                        theme.muted
+                    };
+                    ui.key(&doc.path, |ui| {
+                        let (_, holder) = ui
+                            .row()
+                            .h(32)
+                            .gap(1)
+                            .rounded(6)
+                            .bg(bg)
+                            .border(1, if active { theme.border } else { bg })
+                            .children_with_response(|ui| {
+                                let response = ui.stack().w(142).h(26).children(|ui| {
+                                    let button = ui
+                                        .button("")
+                                        .small()
+                                        .ghost()
+                                        .w_fill()
+                                        .aria_label(&*name)
+                                        .response();
+                                    ui.row().h(26).w_fill().px(8).gap(6).children(|ui| {
+                                        if doc.dirty() || doc.saving.is_some() {
+                                            ui.row()
+                                                .w(7)
+                                                .h(7)
+                                                .rounded(4)
+                                                .bg(theme.warning)
+                                                .children(|_| {});
+                                        } else {
+                                            ui.icon(IconName::FileText)
+                                                .size(14)
+                                                .text_color(badge.fg);
+                                        }
+                                        let label = ui.text(&*name).text_sm().w_fill().truncate();
+                                        if active {
+                                            label.font_semibold();
+                                        } else {
+                                            label.muted();
+                                        }
+                                    });
+                                    button
+                                });
+                                self.docking.begin(ui, &response, index, false);
+                                if reveal && active && !self.docking.moving(ui) {
+                                    ui.scroll_into_view(&response);
+                                }
+                                if response.hovered() && !ui.input().down {
+                                    ui.tooltip(&response, doc.path.display());
+                                }
+                                if response.clicked() && !self.docking.moving(ui) {
+                                    select = Some(index);
+                                }
+                                let label = format!("关闭 {name}");
+                                let dismiss = ui
+                                    .button(&label)
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::Close)
+                                    .icon_only()
+                                    .tooltip(&label)
+                                    .disabled(doc.saving.is_some())
+                                    .response();
+                                if response.middle_clicked()
+                                    || dismiss.middle_clicked()
+                                    || dismiss.clicked()
+                                {
+                                    close = Some(index);
+                                }
+                            });
+                        self.docking.tabs.push((index, holder.rect()));
+                        if holder.middle_clicked() {
+                            close = Some(index);
+                        }
+                    });
                 }
-            }
+            });
+        self.docking.strip = strip.rect();
+        ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
+        if let Some(index) = select {
+            self.select_tab(index);
+            ui.request_repaint();
+        }
+        if let Some(index) = close {
+            self.request_tab_close(index, ui);
         }
     }
 
@@ -1303,284 +1419,404 @@ impl Quireloft {
         if std::mem::take(&mut self.library.sidebar_requested) {
             self.library_open = true;
         }
-        let active_index = if self.split_focus {
-            self.split.unwrap_or(self.current)
+        let active_path = self
+            .panes
+            .active
+            .map(|index| self.documents[index].path.clone());
+        let theme = ui.theme();
+        let width = ui.window_size().0;
+        let work_width = if self.library_open {
+            width - library::SIDEBAR_WIDTH - 1.0
         } else {
-            self.current
+            width
         };
-        let active_path = self.documents.get(active_index).map(|doc| doc.path.clone());
-        let mut opened_from_sidebar = None;
-
+        let mut opened = None;
         ui.row().fill().children(|ui| {
-            if let Some(path) = self.library.show_sidebar(
+            opened = self.library.show_sidebar(
                 ui,
                 active_path.as_deref(),
                 self.library_open,
-            ) {
-                opened_from_sidebar = Some(path);
-            }
+                &mut self.picker,
+            );
             if self.library_open {
-                ui.row().w(1).h_fill().bg(theme::LINE).children(|_| {});
+                ui.row().w(1).h_fill().bg(theme.border).children(|_| {});
             }
-            ui.column().fill().bg(theme::PAPER).children(|ui| {
-                self.main_area(ui, active_index);
-            });
+            ui.column()
+                .w(work_width)
+                .h_fill()
+                .bg(theme.background)
+                .overflow_hidden()
+                .children(|ui| {
+                    if let Some(active) = self.panes.active {
+                        self.document_toolbar(ui, active);
+                    } else {
+                        self.docking.panes.clear();
+                        self.empty_workspace(ui);
+                    }
+                });
         });
-
-        if let Some(path) = opened_from_sidebar {
+        if let Some(path) = opened {
             self.queued.push_back(path);
+            ui.request_repaint();
+        }
+        if self.docking.finish(ui, &mut self.panes) {
+            self.reveal_tab = true;
             ui.request_repaint();
         }
     }
 
-    fn main_area(&mut self, ui: &mut Ui<'_>, active_index: usize) {
-        if self.documents.is_empty() {
-            let restoring = self.workspace_pending() || self.restore_layout.is_some();
-            ui.column().fill().center().p(24).children(|ui| {
-                // Emblem (.empty-emblem)
-                ui.row()
-                    .w(68)
-                    .h(68)
-                    .center()
-                    .rounded(12)
-                    .bg(theme::SURFACE)
-                    .border(1, theme::LINE)
-                    .shadow(8, 2, Color::hex(0x191816).alpha(0.06))
-                    .children(|ui| {
-                        ui.icon(IconName::FileText)
-                            .size(30)
-                            .text_color(theme::ACCENT);
-                    });
-                ui.row().h(16).children(|_| {});
-                ui.heading("暂无打开的文档").text_color(theme::INK);
-                ui.row().h(6).children(|_| {});
-                ui.text("把文件拖到这里，或按 Ctrl + O 打开文件。")
-                    .muted();
-                ui.row().h(20).children(|_| {});
-                ui.row().gap(8).children(|ui| {
-                    if ui.button("选择本地文件…").primary().clicked() {
-                        ui.show_file_dialog("open", FileDialog::open_files().title("打开文件"));
-                    }
+    fn empty_workspace(&mut self, ui: &mut Ui<'_>) {
+        let restoring = self.workspace_pending() || self.restore_layout.is_some();
+        let theme = ui.theme();
+        ui.column().fill().center().p(16).gap(12).children(|ui| {
+            ui.row()
+                .w(54)
+                .h(54)
+                .center()
+                .rounded(10)
+                .bg(theme.muted)
+                .border(1, theme.border)
+                .children(|ui| {
+                    ui.icon(IconName::FileText)
+                        .size(25)
+                        .text_color(theme.accent);
+                });
+            ui.heading(if restoring {
+                "正在恢复工作区…"
+            } else {
+                "暂无打开的文档"
+            });
+            if !restoring {
+                ui.text("拖入文件，或按 Ctrl+O 打开。").muted();
+                ui.row().gap(6).children(|ui| {
                     if ui
-                        .button("打开文件夹…")
-                        .outline()
-                        .disabled(self.workspace_pending())
+                        .button("打开文件")
+                        .primary()
+                        .icon(IconName::FolderOpen)
                         .clicked()
                     {
-                        self.library_open = true;
-                        self.library.choose_folder(ui);
+                        self.picker.files(ui);
                     }
-                    if ui.button("新建随笔").ghost().disabled(restoring).clicked() {
-                        self.new_note(ui);
-                    }
-                });
-                ui.row().h(24).children(|_| {});
-                ui.row().gap(6).children(|ui| {
-                    for label in ["Markdown", "Office", "PDF", "CAD", "TIFF", "CSV / JSON"] {
-                        ui.row()
-                            .px(9)
-                            .py(3)
-                            .rounded(99)
-                            .bg(theme::SIDEBAR)
-                            .border(1, theme::LINE)
-                            .children(|ui| {
-                                ui.text(label).text_sm().muted();
-                            });
+                    if ui.button("打开文件夹").outline().clicked() {
+                        self.picker.folder(ui, self.library.folder());
                     }
                 });
-            });
-            return;
-        }
+            }
+        });
+    }
 
-        // Document bar (.document-bar)
-        let mut do_copy = false;
-        let mut do_print = false;
-        let mut do_merge = false;
-        let mut do_export = false;
-        if let Some(doc) = self.documents.get(active_index) {
-            let badge = theme::format_badge(&doc.path, doc.untitled);
-            let name = doc.filename().to_string_lossy();
-            let dirty = if doc.saving.is_some() {
-                " · 正在保存"
-            } else if doc.dirty() {
-                " · 未保存"
-            } else {
-                ""
-            };
-            let pdf = doc.can_export_pdf();
-            let can_print = matches!(doc.content, Document::Preview(_) | Document::Tiff(_));
-            let workbook_loaded = match &doc.content {
-                Document::Workbook(book) => Some(book.loaded()),
-                _ => None,
-            };
-
-            ui.row()
-                .w_fill()
-                .h(42)
-                .px(16)
-                .gap(8)
-                .bg(theme::PAPER)
-                .children(|ui| {
-                    ui.row()
-                        .px(7)
-                        .py(2)
-                        .rounded(5)
-                        .bg(badge.bg)
-                        .children(|ui| {
-                            ui.text(&badge.label)
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(badge.fg);
-                        });
-                    ui.text(format_args!("{name}{dirty}"))
+    fn document_toolbar(&mut self, ui: &mut Ui<'_>, active: usize) {
+        let theme = ui.theme();
+        let doc = &self.documents[active];
+        let name = doc.filename().to_string_lossy();
+        let badge = theme::format_badge(&doc.path, doc.untitled, &theme);
+        let pdf = doc.can_export_pdf();
+        let can_print = matches!(doc.content, Document::Preview(_) | Document::Tiff(_));
+        let workbook_loaded = match &doc.content {
+            Document::Workbook(book) => Some(book.loaded()),
+            _ => None,
+        };
+        let candidate = self.panes.split_candidate(active);
+        let (copy, print, merge, export, split) = ui
+            .row()
+            .w_fill()
+            .h(40)
+            .px(9)
+            .gap(5)
+            .bg(theme.surface)
+            .children(|ui| {
+                ui.row().px(6).py(2).rounded(4).bg(badge.bg).children(|ui| {
+                    ui.text(&badge.label)
+                        .text_sm()
                         .font_semibold()
-                        .text_color(theme::INK)
-                        .truncate()
-                        .w_fill();
-
-                    if let Some(loaded) = workbook_loaded {
-                        do_copy = ui
-                            .button("复制选区")
-                            .small()
-                            .outline()
-                            .disabled(!loaded)
-                            .clicked();
-                    }
-                    if can_print {
-                        do_print = ui
-                            .button("打印")
-                            .small()
-                            .outline()
-                            .disabled(self.printing.is_some())
-                            .clicked();
-                    }
-                    if pdf {
-                        do_merge = ui
-                            .button("合并 PDF")
-                            .small()
-                            .outline()
-                            .disabled(self.pdf_merge.is_some())
-                            .clicked();
-                        do_export = ui
-                            .button("PDF 导出")
-                            .small()
-                            .outline()
-                            .disabled(self.pdf_export.is_some())
-                            .clicked();
-                    }
-                    if self.documents.len() > 1 {
-                        let label = if self.split.is_some() {
-                            "关闭分屏"
-                        } else {
-                            "并排查看"
-                        };
-                        if ui.button(label).ghost().small().clicked() {
-                            self.split = if self.split.is_some() {
-                                None
-                            } else {
-                                (0..self.documents.len()).find(|&index| index != self.current)
-                            };
-                        }
-                        if let Some(index) = &mut self.split {
-                            let names = self
-                                .documents
-                                .iter()
-                                .enumerate()
-                                .filter(|(i, _)| *i != self.current)
-                                .map(|(i, doc)| (i, doc.filename().to_string_lossy()))
-                                .collect::<Vec<_>>();
-                            ui.select(index, &names)
-                                .small()
-                                .w(170)
-                                .aria_label("右侧文档");
-                        }
-                    }
+                        .text_color(badge.fg);
                 });
-            ui.row().w_fill().h(1).bg(theme::LINE).children(|_| {});
-        }
+                let state = if doc.saving.is_some() {
+                    " · 正在保存"
+                } else if doc.dirty() {
+                    " · 未保存"
+                } else {
+                    ""
+                };
+                ui.text(format_args!("{name}{state}"))
+                    .font_semibold()
+                    .truncate()
+                    .w_fill();
+                let copy = workbook_loaded.is_some_and(|loaded| {
+                    ui.button("复制选区")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Copy)
+                        .icon_only()
+                        .tooltip("复制选区")
+                        .disabled(!loaded)
+                        .clicked()
+                });
+                let print = can_print
+                    && ui
+                        .button("打印")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Printer)
+                        .icon_only()
+                        .tooltip("打印 (Ctrl+P)")
+                        .disabled(self.printing.is_some())
+                        .clicked();
+                let merge = pdf
+                    && ui
+                        .button("合并 PDF")
+                        .small()
+                        .ghost()
+                        .disabled(self.pdf_merge.is_some())
+                        .clicked();
+                let export = pdf
+                    && ui
+                        .button("PDF 导出")
+                        .small()
+                        .ghost()
+                        .disabled(self.pdf_export.is_some())
+                        .clicked();
+                let mut split = None;
+                if self.documents.len() > 1 {
+                    let horizontal = ui
+                        .button("左右分屏")
+                        .small()
+                        .ghost()
+                        .icon(IconName::SplitView)
+                        .icon_only()
+                        .tooltip("左右分屏 · 也可拖动标签到窗格边缘")
+                        .disabled(candidate.is_none())
+                        .clicked();
+                    let vertical = ui
+                        .button("上下分屏")
+                        .small()
+                        .ghost()
+                        .icon(IconName::SingleColumn)
+                        .icon_only()
+                        .tooltip("上下分屏 · 也可拖动标签到窗格边缘")
+                        .disabled(candidate.is_none())
+                        .clicked();
+                    if horizontal || vertical {
+                        split = Some(if horizontal {
+                            Side::Right
+                        } else {
+                            Side::Bottom
+                        });
+                    }
+                }
+                (copy, print, merge, export, split)
+            });
+        ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
 
-        if do_merge {
-            if let Some(source) = self.documents.get(active_index).and_then(OpenDocument::print_pdf) {
+        if let Some(side) = split {
+            if let (Some(tab), Some((_, rect))) = (
+                candidate,
+                self.docking.panes.iter().find(|&&(tab, _)| tab == active),
+            ) {
+                self.panes.dock(tab, active, side, *rect, false);
+                self.reveal_tab = true;
+                ui.request_repaint();
+            }
+        }
+        if merge {
+            if let Some(source) = self.documents[active].print_pdf() {
                 self.pdf_merge = Some(pdf_merge::MergeDialog::open(ui, source));
             }
         }
-        if do_export {
-            if let Some(source) = self.documents.get(active_index).and_then(OpenDocument::print_pdf) {
+        if export {
+            if let Some(source) = self.documents[active].print_pdf() {
                 self.pdf_export = Some(pdf_export::ExportDialog::open(ui, source));
             }
         }
-        if do_print && self.printing.is_none() {
-            self.trigger_print(ui, active_index);
+        if print {
+            self.trigger_print(ui, active);
         }
-        if do_copy {
-            if let Some(doc) = self.documents.get_mut(active_index) {
-                if let Document::Workbook(book) = &mut doc.content {
-                    self.status = book.copy(ui).unwrap_or_else(|e| e);
-                }
+        if copy {
+            if let Document::Workbook(book) = &mut self.documents[active].content {
+                self.status = book.copy(ui).unwrap_or_else(|e| e);
                 ui.request_repaint();
             }
         }
-
-        let left = self.current;
-        let find_shortcut = ui.shortcut_pressed(Shortcut::command('f'));
-        if let Some(right) = self.split {
-            let mut left_pressed = false;
-            let mut right_pressed = false;
-            let mut width = if self.split_width > 0.0 {
-                self.split_width
-            } else {
-                ui.window_size().0 / 2.0
-            };
-            ui.resizable(&mut width)
-                .min(270)
-                .first(|ui| {
-                    left_pressed = split_document(
-                        ui,
-                        left,
-                        &mut self.documents[left],
-                        &mut self.status,
-                        find_shortcut && !self.split_focus,
-                    )
-                })
-                .second(|ui| {
-                    right_pressed = split_document(
-                        ui,
-                        right,
-                        &mut self.documents[right],
-                        &mut self.status,
-                        find_shortcut && self.split_focus,
-                    )
-                });
-            self.split_width = width;
-            if (left_pressed || right_pressed) && self.split_focus != right_pressed {
-                self.split_focus = right_pressed;
+        let mut view = PaneView {
+            documents: &mut self.documents,
+            status: &mut self.status,
+            docking: &mut self.docking,
+            focus: self.panes.active.unwrap_or(active),
+            find: ui.shortcut_pressed(Shortcut::command('f')),
+            zoomed: self.panes.zoomed,
+            multiple: matches!(self.panes.root, Some(Pane::Split { .. })),
+            action: None,
+        };
+        let width = ui.available_width();
+        let (_, height) = ui.window_size();
+        view.docking.panes.clear();
+        if view.zoomed {
+            view.leaf(ui, view.focus, width);
+        } else if let Some(root) = &mut self.panes.root {
+            view.show(ui, root, width, height - 154.0);
+        }
+        match view.action {
+            Some(PaneAction::Focus(index)) if self.panes.active != Some(index) => {
+                self.select_tab(index);
                 ui.request_repaint();
             }
-        } else {
-            self.split_focus = false;
-            document_ui(
-                ui,
-                left,
-                &mut self.documents[left],
-                &mut self.status,
-                find_shortcut,
-            );
+            Some(PaneAction::Zoom(index)) => {
+                self.select_tab(index);
+                self.panes.zoomed = !self.panes.zoomed;
+                ui.request_repaint();
+            }
+            Some(PaneAction::Close(index)) => {
+                self.panes.close_pane(index);
+                self.reveal_tab = true;
+                ui.request_repaint();
+            }
+            _ => {}
         }
     }
 }
 
-fn split_document(
-    ui: &mut Ui<'_>,
-    index: usize,
-    doc: &mut OpenDocument,
-    status: &mut String,
-    find_shortcut: bool,
-) -> bool {
-    let (_, pane) = ui
-        .column()
-        .fill()
-        .children_with_response(|ui| document_ui(ui, index, doc, status, find_shortcut));
-    pane.pressed()
+enum PaneAction {
+    Focus(usize),
+    Zoom(usize),
+    Close(usize),
+}
+
+struct PaneView<'a> {
+    documents: &'a mut [OpenDocument],
+    status: &'a mut String,
+    docking: &'a mut Docking,
+    focus: usize,
+    find: bool,
+    zoomed: bool,
+    multiple: bool,
+    action: Option<PaneAction>,
+}
+
+impl PaneView<'_> {
+    fn show(&mut self, ui: &mut Ui<'_>, pane: &mut Pane<usize>, width: f32, height: f32) {
+        match pane {
+            Pane::Tabs { active, .. } => self.leaf(ui, *active, width),
+            Pane::Split {
+                axis,
+                size,
+                first,
+                second,
+            } => {
+                let vertical = matches!(axis, Axis::Vertical);
+                let extent = if vertical { height } else { width };
+                let min = (extent / 2.0 - 4.0).clamp(0.0, 132.0);
+                if *size <= 0.0 {
+                    *size = extent / 2.0;
+                }
+                let max = (extent - min - 5.0).max(min);
+                let shown = size.clamp(min, max);
+                let handle = ui.resizable(size).min(min).max(max);
+                if vertical {
+                    handle
+                        .vertical()
+                        .first(|ui| self.show(ui, first, width, shown))
+                        .second(|ui| self.show(ui, second, width, height - shown - 5.0));
+                } else {
+                    handle
+                        .first(|ui| self.show(ui, first, shown, height))
+                        .second(|ui| self.show(ui, second, width - shown - 5.0, height));
+                }
+            }
+        }
+    }
+
+    fn leaf(&mut self, ui: &mut Ui<'_>, index: usize, width: f32) {
+        let focused = index == self.focus;
+        let theme = ui.theme();
+        let (_, pane) = ui
+            .column()
+            .w(width.max(0.0))
+            .h_fill()
+            .overflow_hidden()
+            .children_with_response(|ui| {
+                if self.multiple {
+                    let name = self.documents[index].filename().to_string_lossy();
+                    let action = ui
+                        .row()
+                        .w_fill()
+                        .h(30)
+                        .px(6)
+                        .gap(4)
+                        .bg(if focused {
+                            theme.muted.mix(theme.accent, 0.10)
+                        } else {
+                            theme.muted
+                        })
+                        .children(|ui| {
+                            if !self.zoomed {
+                                let grip = ui
+                                    .button("移动窗格")
+                                    .small()
+                                    .ghost()
+                                    .icon(IconName::GripVertical)
+                                    .icon_only()
+                                    .tooltip("拖动窗格到中央交换，或拖到边缘分屏")
+                                    .response();
+                                self.docking.begin(ui, &grip, index, true);
+                            }
+                            let title = ui.text(&*name).text_sm().w_fill().truncate();
+                            if focused {
+                                title.font_semibold();
+                            } else {
+                                title.muted();
+                            }
+                            let (label, icon) = if self.zoomed {
+                                ("还原窗格", IconName::WindowRestore)
+                            } else {
+                                ("放大窗格", IconName::WindowMaximize)
+                            };
+                            if ui
+                                .button(label)
+                                .small()
+                                .ghost()
+                                .icon(icon)
+                                .icon_only()
+                                .tooltip(label)
+                                .clicked()
+                            {
+                                Some(PaneAction::Zoom(index))
+                            } else if ui
+                                .button("收起窗格")
+                                .small()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .icon_only()
+                                .tooltip("收起窗格，保留标签")
+                                .clicked()
+                            {
+                                Some(PaneAction::Close(index))
+                            } else {
+                                None
+                            }
+                        });
+                    if action.is_some() {
+                        self.action = action;
+                    }
+                    let line = if focused {
+                        theme.accent.alpha(0.6)
+                    } else {
+                        theme.border
+                    };
+                    ui.row().w_fill().h(1).bg(line).children(|_| {});
+                }
+                document_ui(
+                    ui,
+                    index,
+                    &mut self.documents[index],
+                    self.status,
+                    self.find && focused,
+                );
+            });
+        self.docking.panes.push((index, pane.rect()));
+        if self.action.is_none() && ui.input().pressed && pane.pressed() && !focused {
+            self.action = Some(PaneAction::Focus(index));
+        }
+    }
 }
 
 fn document_ui(
@@ -1674,8 +1910,10 @@ impl App for Quireloft {
         self.print_dialog(ui);
         self.recover(ui);
         self.receive_save_as(ui);
-        if let Some(paths) = ui.file_dialog_result("open") {
-            self.queued.extend(paths.iter().cloned());
+        match self.picker.receive(ui) {
+            Some(picker::Selection::Files(paths)) => self.queued.extend(paths),
+            Some(picker::Selection::Folder(path)) => self.library.browse_folder(ui, path),
+            None => {}
         }
         self.queued.extend(ui.dropped_files().iter().cloned());
         self.open_next(ui);
@@ -1702,11 +1940,12 @@ impl App for Quireloft {
 
         let mut update = None;
         ui.column().fill().children(|ui| {
-            self.app_bar(ui);
+            self.toolbar(ui);
             self.workspace(ui);
+            let visible = self.panes.visible();
             let mut released = false;
             for (index, document) in self.documents.iter_mut().enumerate() {
-                if index != self.current && Some(index) != self.split {
+                if !visible.contains(&index) {
                     match &mut document.content {
                         Document::Workbook(workbook) => {
                             released |= workbook.release_hidden(&document.version)
@@ -1724,14 +1963,16 @@ impl App for Quireloft {
             if released {
                 ui.request_repaint();
             }
-            ui.row().w_fill().h(1).bg(theme::LINE).children(|_| {});
+            let theme = ui.theme();
+            ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
             ui.row()
                 .w_fill()
                 .h(30)
-                .px(14)
-                .bg(theme::SURFACE)
+                .px(10)
+                .gap(5)
+                .bg(theme.muted)
                 .children(|ui| {
-                    ui.text(&self.status).text_sm().muted().w_fill();
+                    ui.text(&self.status).text_sm().muted().truncate().w_fill();
                     self.app_icon.toolbar(ui);
                     update = self.updater.show(ui);
                 });
@@ -1891,6 +2132,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Options::new(WINDOW_TITLE)
                 .size(1100, 760)
                 .min_size(600, 440)
+                .decorations(false)
                 .themes(theme::light(), theme::dark())
                 .icon(app.app_icon.startup_bitmap()),
         ),

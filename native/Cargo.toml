@@ -1,12 +1,12 @@
 [package]
 name = "quireloft-native"
-version = "0.1.22"
+version = "0.1.23"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
-cpui = "0.1.3"
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "d227d9cc3168675e782e445782ed139298387e5f" }
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 latex-rust = "=2.1.1"
@@ -32,12 +32,15 @@ embed-resource = "3.0.12"
 zip = { version = "9.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+rfd = { version = "0.18", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Storage_Xps",
     "Win32_Foundation",
     "Win32_System_Threading",
     "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
