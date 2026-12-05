@@ -1,3 +1,4 @@
+use crate::document_zoom::ZoomAction;
 use crate::files::FileVersion;
 use crate::pdf_find::{PdfFind, Scan};
 use crate::pdf_source::PdfSource;
@@ -359,7 +360,17 @@ impl Preview {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui<'_>, tag: u32, find_shortcut: bool) {
+    pub fn zoom_level(&self) -> f32 {
+        self.layout.as_ref().map_or(self.zoom, PdfView::zoom_level)
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        tag: u32,
+        find_shortcut: bool,
+        zoom: Option<ZoomAction>,
+    ) {
         self.poll_resume();
         self.poll_pdf();
         if self.suspended {
@@ -400,6 +411,9 @@ impl Preview {
             return;
         }
         if let Some(layout) = &mut self.layout {
+            if let Some(action) = zoom {
+                layout.zoom_by(action);
+            }
             let count = self.page.count;
             let current = layout.current();
             if let Some(worker) = &self.worker {
@@ -479,7 +493,7 @@ impl Preview {
                 }
             }
         } else {
-            self.show_image(ui);
+            self.show_image(ui, zoom);
         }
     }
 
@@ -489,7 +503,7 @@ impl Preview {
         }
     }
 
-    fn show_image(&mut self, ui: &mut Ui<'_>) {
+    fn show_image(&mut self, ui: &mut Ui<'_>, zoom: Option<ZoomAction>) {
         let Some(image) = &self.page.bitmap else {
             return;
         };
@@ -501,6 +515,10 @@ impl Preview {
         let fit_zoom = ((area_w - 36.) / w)
             .min((area_h - 190.) / h)
             .clamp(0.01, 1.0);
+        if let Some(action) = zoom {
+            self.zoom = action.scale(if self.fit { fit_zoom } else { self.zoom }, 0.01, 4.0);
+            self.fit = false;
+        }
         ui.flow().w_fill().px(12).py(6).gap(6).children(|ui| {
             for (label, factor) in [("缩小", 0.8), ("放大", 1.25)] {
                 if ui.button(label).small().outline().clicked() {
@@ -513,7 +531,10 @@ impl Preview {
                 self.fit = true;
             }
         });
-        let scale = if self.fit { fit_zoom } else { self.zoom };
+        if self.fit {
+            self.zoom = fit_zoom;
+        }
+        let scale = self.zoom;
         let (width, height) = (w * scale, h * scale);
         ui.scroll().w_fill().h_fill().p(12).children(|ui| {
             ui.scroll().flex_row().w_fill().h(height).children(|ui| {

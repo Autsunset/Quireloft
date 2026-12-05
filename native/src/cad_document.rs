@@ -1,3 +1,4 @@
+use crate::document_zoom::ZoomAction;
 use cpui::{Color, Font, Frame, Rect, Sizing, Stroke, Ui};
 use serde::Deserialize;
 use std::fs;
@@ -216,7 +217,11 @@ impl CadDocument {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui<'_>, tag: u32) {
+    pub fn zoom_level(&self) -> f32 {
+        self.zoom
+    }
+
+    pub fn show(&mut self, ui: &mut Ui<'_>, tag: u32, zoom: Option<ZoomAction>) {
         let before = (self.zoom, self.pan);
         ui.row().w_fill().px(16).py(8).gap(8).children(|ui| {
             if ui.button("缩小").outline().clicked() {
@@ -236,6 +241,16 @@ impl CadDocument {
             .opaque()
             .revision(self.revision)
             .response();
+        if let Some(action) = zoom {
+            let area = view.rect();
+            let next = action.scale(self.zoom, 0.1, 64.0);
+            self.pan = action.pan(
+                self.pan,
+                (area.x + area.w / 2.0, area.y + area.h / 2.0),
+                next / self.zoom,
+            );
+            self.zoom = next;
+        }
         ui.grab(&view);
         if view.pressed() {
             if let Some(at) = ui.pointer() {

@@ -1,4 +1,4 @@
-use cpui::Bitmap;
+use crate::svg_view::{RasterTarget, SvgImage};
 use std::path::Path;
 
 const MAX_BYTES: usize = 32 * 1024;
@@ -9,7 +9,7 @@ pub fn supported(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("mmd") || ext.eq_ignore_ascii_case("mermaid"))
 }
 
-pub fn render(source: &str) -> Result<Bitmap, String> {
+pub fn render(source: &str, target: RasterTarget) -> Result<SvgImage, String> {
     if source.len() > MAX_BYTES || source.lines().take(MAX_LINES + 1).count() > MAX_LINES {
         return Err("Mermaid 预览最多支持 32 KiB 和 400 行。".into());
     }
@@ -36,7 +36,7 @@ pub fn render(source: &str) -> Result<Bitmap, String> {
         ))
     })
     .map_err(|_| "Mermaid 渲染任务已中断。".to_owned())??;
-    crate::svg_view::render(&svg)
+    crate::svg_view::render(&svg, target)
 }
 
 #[cfg(test)]
@@ -49,16 +49,19 @@ mod tests {
             "flowchart LR\nA[开始] --> B{继续}\nB --> C[完成]",
             "sequenceDiagram\nparticipant A\nparticipant B\nA->>B: Hello\nB-->>A: OK",
         ] {
-            let bitmap = render(input).unwrap();
+            let bitmap = render(input, RasterTarget::fit(640.0, 480.0, 1.0))
+                .unwrap()
+                .bitmap;
             assert!(bitmap.size().0 > 30 && bitmap.size().1 > 20);
         }
     }
 
     #[test]
     fn rejects_empty_unknown_and_oversized_diagrams() {
-        assert!(render("").is_err());
-        assert!(render("unrecognized header\nplain text").is_err());
-        assert!(render("flowchart LR\n--> B").is_err());
-        assert!(render(&"A".repeat(MAX_BYTES + 1)).is_err());
+        let target = RasterTarget::fit(640.0, 480.0, 1.0);
+        assert!(render("", target).is_err());
+        assert!(render("unrecognized header\nplain text", target).is_err());
+        assert!(render("flowchart LR\n--> B", target).is_err());
+        assert!(render(&"A".repeat(MAX_BYTES + 1), target).is_err());
     }
 }

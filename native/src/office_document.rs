@@ -1,17 +1,21 @@
+use crate::document_controls::mode_button;
 use crate::files::{FileVersion, SaveTarget};
 use crate::preview::decode_thumbnail;
 use crate::session::WordChanges;
 use crate::text_find::{Find, Matches};
+use crate::word_editor::{self, Page as EditPage, Position, Selection};
 use crate::word_layout::{self, Paper, Slice, Unit};
-use cpui::{Align, Bitmap, Color, Shortcut, Ui};
+use cpui::{Bitmap, Color, CursorIcon, Font, FontKind, IconName, Key, Response, Shortcut, Ui};
 use quireloft_office::{Format, OfficeFile, Segment};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Cursor;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use unicode_segmentation::UnicodeSegmentation;
 
 const LARGE_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
 const LARGE_DOCUMENT_BLOCKS: usize = 8_192;
@@ -90,12 +94,29 @@ fn one() -> usize {
 struct Run {
     #[serde(rename = "type")]
     kind: Option<String>,
+    #[serde(rename = "editId")]
+    edit_id: Option<usize>,
     id: Option<serde_json::Value>,
     text: Option<String>,
     alt: Option<String>,
     style: Option<RunStyle>,
     width: Option<f32>,
     height: Option<f32>,
+}
+
+impl Run {
+    fn text_slot(&self) -> Option<(usize, &str)> {
+        if let Some(id) = self.edit_id {
+            let text = match self.kind.as_deref() {
+                Some("break") => "\n",
+                Some("tab") => "\t",
+                _ => return None,
+            };
+            Some((id, text))
+        } else {
+            Some((self.id.as_ref()?.as_u64()? as usize, self.text.as_deref()?))
+        }
+    }
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -164,7 +185,7 @@ struct PublicationPage {
 
 enum Block {
     Text(String),
-    Paragraph(Vec<(String, RunStyle)>, Option<String>, Option<usize>),
+    Paragraph(Vec<WordSpan>, Option<String>),
     Heading(String),
     Table {
         rows: Vec<Vec<Cell>>,
@@ -182,17 +203,35 @@ struct Cell {
     fill: Option<Color>,
 }
 
-struct Edit {
-    id: usize,
+struct WordSpan {
     text: String,
+    style: RunStyle,
+    position: Option<Position>,
+}
+
+#[derive(Default)]
+struct Editor {
+    writable: bool,
+    selection: Option<Selection>,
+    dragging: bool,
+    preferred_x: Option<f32>,
+    typing: Format,
+    focus: bool,
+    reveal: bool,
 }
 
 struct Command {
-    id: usize,
-    paragraph: usize,
+    changes: Vec<RunChange>,
     page: usize,
     anchor: Option<Unit>,
     section: usize,
+    before_selection: Option<Selection>,
+    after_selection: Option<Selection>,
+}
+
+struct RunChange {
+    id: usize,
+    paragraph: usize,
     before: Change,
     after: Change,
 }
@@ -223,12 +262,10 @@ pub struct OfficeDocument {
     images: HashMap<String, Option<PageImage>>,
     edits: WordChanges,
     runs: Vec<EditableRun>,
-    edit: Option<Edit>,
+    editor: Option<Editor>,
+    pagination_pending: bool,
     undo: VecDeque<Command>,
     redo: Vec<Command>,
-    partial: bool,
-    from: usize,
-    to: usize,
     error: String,
     find: Find<TextPosition>,
     awaiting_find_focus: bool,
@@ -264,6 +301,7 @@ impl OfficeDocument {
     ) -> Result<Self, String> {
         let info: Info = serde_json::from_str(&file.info()).map_err(|e| e.to_string())?;
         let pages = info.count.max(1);
+        let editor = (info.kind == "word").then(Editor::default);
         let mut doc = Self {
             file: Some(file),
             reload: None,
@@ -278,12 +316,10 @@ impl OfficeDocument {
             images: HashMap::new(),
             edits,
             runs: Vec::new(),
-            edit: None,
+            editor,
+            pagination_pending: false,
             undo: VecDeque::new(),
             redo: Vec::new(),
-            partial: false,
-            from: 1,
-            to: 1,
             error: String::new(),
             find: Find::default(),
             awaiting_find_focus: false,
@@ -330,11 +366,10 @@ impl OfficeDocument {
         self.layout = Vec::new();
         self.blocks = Vec::new();
         self.images = HashMap::new();
-        self.runs = self
-            .edit
-            .as_ref()
-            .and_then(|edit| self.runs.iter().position(|run| run.id == edit.id))
-            .map_or_else(Vec::new, |index| vec![self.runs.swap_remove(index)]);
+        self.runs.clear();
+        if let Some(editor) = &mut self.editor {
+            editor.dragging = false;
+        }
         true
     }
 
@@ -363,6 +398,8 @@ impl OfficeDocument {
         self.blocks = doc.blocks;
         self.runs = doc.runs;
         self.images = doc.images;
+        self.pagination_pending = false;
+        self.validate_selection();
     }
 
     fn show_reload(&mut self, ui: &mut Ui<'_>, path: &Path, version: &FileVersion) {
@@ -407,27 +444,10 @@ impl OfficeDocument {
         !self.edits.text.is_empty()
             || !self.edits.formats.is_empty()
             || !self.edits.paragraphs.is_empty()
-            || self.pending_text().is_some()
-    }
-
-    fn pending_text(&self) -> Option<(&EditableRun, &str)> {
-        let edit = self.edit.as_ref()?;
-        let run = self.runs.iter().find(|run| run.id == edit.id)?;
-        (run.text != edit.text).then_some((run, &edit.text))
     }
 
     pub fn draft(&self) -> WordChanges {
-        let mut edits = self.edits.clone();
-        if let Some((run, text)) = self.pending_text() {
-            edits.text.insert(run.id, text.to_owned());
-            if let Some(formats) = edits.formats.get_mut(&run.id) {
-                *formats = remap_formats(formats, &run.text, text);
-                if formats.is_empty() {
-                    edits.formats.remove(&run.id);
-                }
-            }
-        }
-        edits
+        self.edits.clone()
     }
 
     pub fn restore(&mut self, edits: &WordChanges) -> Result<(), String> {
@@ -467,6 +487,9 @@ impl OfficeDocument {
                 self.section,
             )?;
             target.write(&bytes, version)?;
+            if let (Some(source), Some(editor)) = (&self.editor, &mut saved.editor) {
+                editor.writable = source.writable;
+            }
             saved.find = std::mem::take(&mut self.find);
             saved.find.invalidate();
             *self = saved;
@@ -481,6 +504,7 @@ impl OfficeDocument {
     }
 
     fn repaginate(&mut self) {
+        self.pagination_pending = false;
         if self.info.kind != "word" {
             return;
         }
@@ -633,7 +657,11 @@ impl OfficeDocument {
                 let mut blocks = Vec::new();
                 let mut paragraph = Vec::new();
                 if let Some(marker) = style.marker.as_ref().filter(|_| edit_id == paragraph_id) {
-                    paragraph.push((format!("{marker} "), style.clone()));
+                    paragraph.push(WordSpan {
+                        text: format!("{marker} "),
+                        style: style.clone(),
+                        position: None,
+                    });
                 }
                 for run in spans {
                     match run.kind.as_deref() {
@@ -642,7 +670,6 @@ impl OfficeDocument {
                                 blocks.push(Block::Paragraph(
                                     std::mem::take(&mut paragraph),
                                     align.clone(),
-                                    edit_id,
                                 ));
                             }
                             let alt = run.alt.unwrap_or_else(|| "文档图片".into());
@@ -652,18 +679,35 @@ impl OfficeDocument {
                                 blocks.push(Block::Text(alt));
                             }
                         }
-                        Some("tab") => paragraph.push(("\t".into(), style.clone())),
-                        Some("break" | "page") => paragraph.push(("\n".into(), style.clone())),
+                        Some("page") => paragraph.push(WordSpan {
+                            text: "\n".into(),
+                            style: style.clone(),
+                            position: None,
+                        }),
                         _ => {
-                            let id = run.id.and_then(|id| id.as_u64()).map(|id| id as usize);
-                            let text = id
-                                .and_then(|id| self.edits.text.get(&id))
-                                .map(String::as_str)
-                                .or(run.text.as_deref());
+                            let (id, text) = run.text_slot().map_or_else(
+                                || {
+                                    (
+                                        None,
+                                        match run.kind.as_deref() {
+                                            Some("tab") => "\t",
+                                            Some("break") => "\n",
+                                            _ => run.text.as_deref().unwrap_or_default(),
+                                        },
+                                    )
+                                },
+                                |(id, text)| {
+                                    (
+                                        Some(id),
+                                        self.edits.text.get(&id).map_or(text, String::as_str),
+                                    )
+                                },
+                            );
                             let ranges = id.and_then(|id| self.edits.formats.get(&id));
                             append_runs(
                                 &mut paragraph,
-                                text.unwrap_or_default(),
+                                text,
+                                id,
                                 &style.overlay(run.style.as_ref()),
                                 ranges.map(Vec::as_slice).unwrap_or_default(),
                             );
@@ -671,7 +715,7 @@ impl OfficeDocument {
                     }
                 }
                 if !paragraph.is_empty() || blocks.is_empty() {
-                    blocks.push(Block::Paragraph(paragraph, align, edit_id));
+                    blocks.push(Block::Paragraph(paragraph, align));
                 }
                 blocks
             }
@@ -772,14 +816,15 @@ impl OfficeDocument {
         let direction = self.find.controls(ui, shortcut);
         let mut hit = self.find.poll();
         if let Some(forward) = direction {
-            // Keep an in-progress Word edit when a result moves to another page or section.
-            if self.edit.is_some() {
-                if let Err(error) = self.apply_edit(false) {
-                    self.error = error;
-                    return false;
-                }
-            }
             if self.find.needs_search() {
+                if self.pagination_pending {
+                    self.repaginate();
+                    if let Err(error) = self.load_page(self.page) {
+                        self.error = error;
+                        return false;
+                    }
+                    self.validate_selection();
+                }
                 hit = None;
                 let (path, version) = (path.to_path_buf(), version.clone());
                 let (extension, edits) = (self.extension.clone(), self.edits.clone());
@@ -810,10 +855,6 @@ impl OfficeDocument {
             (self.page, hit.page - self.pages + 1)
         };
         if (page, section) != (self.page, self.section) {
-            if self.edit.is_some() {
-                self.find.invalidate();
-                return false;
-            }
             let previous_section = self.section;
             self.section = section;
             if let Err(error) = self.load_page(page) {
@@ -822,6 +863,7 @@ impl OfficeDocument {
                 self.error = error;
                 return false;
             }
+            self.reset_selection();
         }
         ui.request_repaint();
         true
@@ -833,6 +875,7 @@ impl OfficeDocument {
         path: &Path,
         version: &FileVersion,
         find_shortcut: bool,
+        zoom: f32,
     ) {
         self.poll_reload();
         if self.file.is_none() {
@@ -841,89 +884,120 @@ impl OfficeDocument {
             return;
         }
         let find_shortcut = find_shortcut || std::mem::take(&mut self.awaiting_find_focus);
+        if self.pagination_pending && self.info.count <= 128 && !ui.input().down {
+            self.repaginate();
+            if let Err(error) = self.load_page(self.page) {
+                self.error = error;
+            }
+            self.validate_selection();
+        }
         let mut page = self.page;
         let mut section = self.section;
-        let mut start_edit = false;
-        let editing = self.edit.is_some();
-        ui.row().w_fill().px(16).py(8).gap(8).children(|ui| {
-            if self.pages > 1 && self.section == 0 {
-                if ui
-                    .button("上一页")
-                    .outline()
-                    .disabled(editing || page == 0)
-                    .clicked()
-                {
-                    page -= 1;
-                }
-                if ui
-                    .button("下一页")
-                    .outline()
-                    .disabled(editing || page + 1 == self.pages)
-                    .clicked()
-                {
-                    page += 1;
-                }
-                ui.text(format!("{}/{}", self.page + 1, self.pages)).muted();
-            }
-            if !self.info.margins.header.is_empty() || !self.info.margins.footer.is_empty() {
-                let mut regions = vec![(0, "正文".to_owned())];
-                for (name, variants) in [
-                    ("页眉", &self.info.margins.header),
-                    ("页脚", &self.info.margins.footer),
-                ] {
-                    for (kind, _) in variants.iter().filter(|(_, blocks)| !blocks.is_empty()) {
-                        let suffix = match kind.as_str() {
-                            "first" => "（首页）",
-                            "even" => "（偶数页）",
-                            _ => "",
-                        };
-                        regions.push((regions.len(), format!("{name}{suffix}")));
+        let has_regions =
+            !self.info.margins.header.is_empty() || !self.info.margins.footer.is_empty();
+        let editing = self.editor.as_ref().is_some_and(|editor| editor.writable);
+        if self.pages > 1 || has_regions || editing || !self.error.is_empty() {
+            ui.flow().w_fill().px(12).py(4).gap(6).children(|ui| {
+                if self.pages > 1 && self.section == 0 {
+                    if ui
+                        .button("上一页")
+                        .small()
+                        .ghost()
+                        .icon(IconName::ChevronLeft)
+                        .icon_only()
+                        .tooltip("上一页")
+                        .disabled(page == 0)
+                        .clicked()
+                    {
+                        page -= 1;
+                    }
+                    ui.text(format_args!("{}/{}", self.page + 1, self.pages))
+                        .text_sm()
+                        .muted();
+                    if ui
+                        .button("下一页")
+                        .small()
+                        .ghost()
+                        .icon(IconName::ChevronRight)
+                        .icon_only()
+                        .tooltip("下一页")
+                        .disabled(page + 1 == self.pages)
+                        .clicked()
+                    {
+                        page += 1;
                     }
                 }
-                ui.select(&mut section, &regions)
-                    .w(130)
-                    .disabled(editing)
-                    .aria_label("Word 文档区域");
+                if has_regions {
+                    let mut regions = vec![(0, "正文".to_owned())];
+                    for (name, variants) in [
+                        ("页眉", &self.info.margins.header),
+                        ("页脚", &self.info.margins.footer),
+                    ] {
+                        for (kind, _) in variants.iter().filter(|(_, blocks)| !blocks.is_empty()) {
+                            let suffix = match kind.as_str() {
+                                "first" => "（首页）",
+                                "even" => "（偶数页）",
+                                _ => "",
+                            };
+                            regions.push((regions.len(), format!("{name}{suffix}")));
+                        }
+                    }
+                    ui.select(&mut section, &regions)
+                        .small()
+                        .w(112)
+                        .aria_label("Word 文档区域");
+                }
+                if editing {
+                    let undo = ui
+                        .button("撤销")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Undo)
+                        .icon_only()
+                        .tooltip("撤销 (Ctrl+Z)")
+                        .disabled(self.undo.is_empty())
+                        .clicked();
+                    let redo = ui
+                        .button("重做")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Redo)
+                        .icon_only()
+                        .tooltip("重做 (Ctrl+Y)")
+                        .disabled(self.redo.is_empty())
+                        .clicked();
+                    if undo || redo {
+                        self.error = self.history(undo).err().unwrap_or_default();
+                        ui.request_repaint();
+                    }
+                    ui.row()
+                        .gap(5)
+                        .disabled(self.selection().is_none())
+                        .children(|ui| self.format_toolbar(ui));
+                }
+                if !self.error.is_empty() {
+                    ui.text(&self.error).text_sm().muted();
+                }
+            });
+        }
+        if (page, section) != (self.page, self.section) {
+            let step = page as isize - self.page as isize;
+            if self.pagination_pending {
+                self.repaginate();
             }
-            if self.can_save() && !editing {
-                start_edit = ui
-                    .button("编辑文字")
-                    .outline()
-                    .disabled(self.runs.is_empty())
-                    .clicked();
-            }
-            if self.can_save() {
-                let undo = ui
-                    .button("撤销")
-                    .ghost()
-                    .disabled(self.undo.is_empty() && self.pending_text().is_none())
-                    .clicked();
-                let redo = ui
-                    .button("重做")
-                    .ghost()
-                    .disabled(self.redo.is_empty() || self.pending_text().is_some())
-                    .clicked();
-                if undo || redo {
-                    self.error = self.history(undo).err().unwrap_or_default();
+            let previous = self.section;
+            self.section = section;
+            let destination = self.page.saturating_add_signed(step).min(self.pages - 1);
+            match self.load_page(destination) {
+                Ok(()) => self.reset_selection(),
+                Err(error) => {
+                    self.section = previous;
+                    self.error = error;
                 }
             }
-            if !self.error.is_empty() {
-                ui.text(&self.error).muted();
-            }
-        });
-        if section != self.section {
-            self.section = section;
-            self.error = self.load_page(self.page).err().unwrap_or_default();
-        } else if page != self.page {
-            self.error = self.load_page(page).err().unwrap_or_default();
-        }
-        if start_edit {
-            if let Some(id) = self.runs.first().map(|run| run.id) {
-                self.open_edit(id);
-            }
+            ui.request_repaint();
         }
         let reveal = self.show_find(ui, path, version, find_shortcut);
-        self.show_editor(ui);
         let location = if self.section == 0 {
             self.page
         } else {
@@ -939,64 +1013,137 @@ impl OfficeDocument {
                 query: self.find.query(),
                 reveal,
             });
-        let available = (ui.available_width() - 36.).max(160.);
-        let [width, height, left, right, top, bottom] = self.info.paper.pixels(available);
+        let viewport_width = ui.available_width();
+        let available = (viewport_width - 36.0).max(1.0);
+        let [width, height, left, right, top, bottom] =
+            self.info.paper.pixels(available).map(|n| n * zoom);
         let word_page = self.info.kind == "word" && self.section == 0;
-        let mut targeted = None;
-        ui.key((self.page, self.section), |ui| {
-            ui.scroll()
-                .w_fill()
-                .h_fill()
-                .p(18)
-                .gap(10)
-                .items_center()
-                .children(|ui| {
-                    let mut render = |ui: &mut Ui<'_>, width| {
-                        render_blocks(
-                            ui,
-                            &self.blocks,
-                            &self.images,
-                            width,
-                            self.can_save() && self.edit.is_none(),
-                            &mut targeted,
-                            mark,
-                            &mut 0,
-                        )
-                    };
-                    if word_page {
-                        let theme = ui.theme();
-                        ui.column()
-                            .w(width)
-                            .min_h(height)
-                            .pl(left)
-                            .pr(right)
-                            .pt(top)
-                            .pb(bottom)
-                            .gap(5.)
-                            .bg(theme.surface)
-                            .border(1., theme.border)
-                            .children(|ui| {
-                                render(ui, (width - left - right - 2.).max(1.));
-                            });
-                    } else {
-                        render(ui, available);
-                    }
-                });
+        let laid_width = if word_page { width } else { available };
+        let content_width = if word_page {
+            (width - left - right - 2.0).max(1.0)
+        } else {
+            available
+        };
+        let selection = self.selection();
+        let ranges =
+            OrderedSelection::new(&self.runs, selection).map_or_else(HashMap::new, |order| {
+                (order.first.0..=order.last.0)
+                    .filter_map(|index| {
+                        let run = &self.runs[index];
+                        let range = order.range(index, run.text.len());
+                        (!range.is_empty()).then_some((run.id, range))
+                    })
+                    .collect()
+            });
+        let fonts = ui.font_system().clone();
+        let mut geometry = EditPage::default();
+        let mut target = None;
+        let (scroll, viewport) = ui.key((self.page, self.section), |ui| {
+            ui.column().fill().children_with_response(|ui| {
+                ui.scroll()
+                    .both_axes()
+                    .fill()
+                    .p(18)
+                    .gap(10)
+                    .items_center()
+                    .children_with_response(|ui| {
+                        ui.stack().w(laid_width).children(|ui| {
+                            let mut view = WordView {
+                                images: &self.images,
+                                zoom,
+                                mark,
+                                text_index: 0,
+                                selection: ranges,
+                                geometry: &mut geometry,
+                                highlighted: None,
+                            };
+                            let theme = ui.theme();
+                            let (_, paper) = if word_page {
+                                ui.column()
+                                    .w(width)
+                                    .min_h(height)
+                                    .pl(left)
+                                    .pr(right)
+                                    .pt(top)
+                                    .pb(bottom)
+                                    .gap(5.0 * zoom)
+                                    .bg(theme.surface)
+                                    .border(1.0, theme.border)
+                                    .children_with_response(|ui| {
+                                        view.blocks(ui, &self.blocks, content_width)
+                                    })
+                            } else {
+                                ui.column()
+                                    .w(available)
+                                    .gap(5.0)
+                                    .children_with_response(|ui| {
+                                        view.blocks(ui, &self.blocks, available)
+                                    })
+                            };
+                            if let Some(response) = view.highlighted.take() {
+                                ui.scroll_into_view(&response);
+                            }
+                            if self.info.kind == "word" {
+                                let position = selection.map(|s| s.head);
+                                let paper_height =
+                                    paper.rect().h.max(if word_page { height } else { 32.0 });
+                                let canvas = ui.canvas(laid_width, paper_height).aria_label(
+                                    if self.editor.as_ref().is_some_and(|editor| editor.writable) {
+                                        "Word 正文编辑"
+                                    } else {
+                                        "Word 正文"
+                                    },
+                                );
+                                let editable =
+                                    self.editor.as_ref().is_some_and(|editor| editor.writable);
+                                let canvas = if editable {
+                                    canvas.ime().aria_role(cpui::accesskit::Role::TextInput)
+                                } else {
+                                    canvas
+                                        .keys(&[Key::Copy, Key::SelectAll])
+                                        .aria_role(cpui::accesskit::Role::Document)
+                                };
+                                target = Some(canvas.paint(|painter| {
+                                    if let Some(position) = position.filter(|_| editable) {
+                                        geometry.paint_caret(
+                                            painter,
+                                            &fonts,
+                                            position,
+                                            selection.is_some_and(|s| s.anchor == s.head),
+                                        );
+                                    }
+                                }));
+                            }
+                        });
+                    })
+                    .1
+            })
         });
-        if let Some(id) = targeted {
-            self.open_edit(id);
-            ui.request_repaint();
+        if let Some(target) = target {
+            self.edit_page(ui, &scroll, viewport.rect(), &target, &geometry);
         }
     }
 
-    fn open_edit(&mut self, id: usize) {
-        if let Some(run) = self.runs.iter().find(|run| run.id == id) {
-            self.from = 1;
-            self.to = run.text.chars().count().max(1);
-            self.edit = Some(Edit {
-                id,
-                text: run.text.clone(),
+    pub fn view_controls(&mut self, ui: &mut Ui<'_>) {
+        if !self.can_save() {
+            return;
+        }
+        let editing = self.editor.as_ref().is_some_and(|editor| editor.writable);
+        let enter = mode_button(ui, "编辑正文", IconName::Edit, editing);
+        let read = mode_button(ui, "阅读", IconName::Eye, !editing);
+        if enter && !editing {
+            self.editor = Some(Editor {
+                writable: true,
+                ..Editor::default()
             });
+            ui.request_repaint();
+        } else if read && editing {
+            self.editor = Some(Editor::default());
+            if self.pagination_pending {
+                self.repaginate();
+                self.error = self.load_page(self.page).err().unwrap_or_default();
+            }
+            ui.request_repaint();
         }
     }
 }
@@ -1067,159 +1214,206 @@ fn collect_images(
     }
 }
 
-fn render_blocks(
-    ui: &mut Ui<'_>,
-    blocks: &[Block],
-    images: &HashMap<String, Option<PageImage>>,
-    width: f32,
-    click_to_edit: bool,
-    targeted: &mut Option<usize>,
-    mark: Option<Mark<'_>>,
-    text_index: &mut usize,
-) {
-    for (index, block) in blocks.iter().enumerate() {
-        let highlight = if matches!(
-            block,
-            Block::Text(_) | Block::Heading(_) | Block::Paragraph(..)
-        ) {
-            let index = *text_index;
-            *text_index += 1;
-            mark.filter(|mark| mark.block == index)
-        } else {
-            None
+struct OrderedSelection {
+    first: (usize, usize),
+    last: (usize, usize),
+}
+
+impl OrderedSelection {
+    fn new(runs: &[EditableRun], selection: Option<Selection>) -> Option<Self> {
+        let Selection { anchor, head } = selection?;
+        let offset = |position: Position| {
+            let index = runs.iter().position(|run| run.id == position.id)?;
+            (position.byte <= runs[index].text.len()
+                && runs[index].text.is_char_boundary(position.byte))
+            .then_some((index, position.byte))
         };
-        ui.key(index, |ui| {
-            let response = match block {
-                Block::Text(text) | Block::Heading(text) => {
-                    if let Some(mark) = highlight {
-                        Some(
-                            ui.rich_text::<()>(|rich| {
-                                for (part, marked) in marked_parts(text, 0, Some(mark)) {
-                                    if part.is_empty() {
-                                        continue;
+        let (anchor, head) = (offset(anchor)?, offset(head)?);
+        Some(Self {
+            first: anchor.min(head),
+            last: anchor.max(head),
+        })
+    }
+
+    fn range(&self, index: usize, len: usize) -> Range<usize> {
+        let from = if index == self.first.0 {
+            self.first.1
+        } else {
+            0
+        };
+        let to = if index == self.last.0 {
+            self.last.1
+        } else {
+            len
+        };
+        from..to
+    }
+}
+
+struct WordView<'a> {
+    images: &'a HashMap<String, Option<PageImage>>,
+    zoom: f32,
+    mark: Option<Mark<'a>>,
+    text_index: usize,
+    selection: HashMap<usize, Range<usize>>,
+    geometry: &'a mut EditPage,
+    highlighted: Option<Response>,
+}
+
+impl WordView<'_> {
+    fn blocks(&mut self, ui: &mut Ui<'_>, blocks: &[Block], width: f32) {
+        for (index, block) in blocks.iter().enumerate() {
+            let highlight = if matches!(
+                block,
+                Block::Text(_) | Block::Heading(_) | Block::Paragraph(..)
+            ) {
+                let index = self.text_index;
+                self.text_index += 1;
+                self.mark.filter(|mark| mark.block == index)
+            } else {
+                None
+            };
+            ui.key(index, |ui| {
+                let response = match block {
+                    Block::Text(text) | Block::Heading(text) => {
+                        let heading = matches!(block, Block::Heading(_));
+                        if let Some(mark) = highlight {
+                            Some(
+                                ui.rich_text::<()>(|rich| {
+                                    for (part, marked) in marked_parts(text, 0, Some(mark)) {
+                                        if part.is_empty() {
+                                            continue;
+                                        }
+                                        let run = rich.text(part);
+                                        if marked {
+                                            run.bg(Color::hex(0xfde68a))
+                                                .text_color(Color::hex(0x25221b));
+                                        }
                                     }
-                                    let run = rich.text(part);
-                                    if marked {
-                                        run.bg(Color::hex(0xfde68a))
-                                            .text_color(Color::hex(0x25221b));
-                                    }
-                                }
-                            })
-                            .text_size(if matches!(block, Block::Heading(_)) {
-                                22.
+                                })
+                                .text_size(if heading {
+                                    22.0 * self.zoom
+                                } else {
+                                    14.0 * self.zoom
+                                })
+                                .w(width)
+                                .selectable()
+                                .response(),
+                            )
+                        } else {
+                            if heading {
+                                ui.heading(text).w(width).text_size(22.0 * self.zoom);
                             } else {
-                                14.
-                            })
-                            .w(width)
-                            .selectable()
-                            .response(),
-                        )
-                    } else {
-                        match block {
-                            Block::Heading(_) => {
-                                ui.heading(text).w(width);
+                                ui.text(text)
+                                    .w(width)
+                                    .text_size(14.0 * self.zoom)
+                                    .selectable();
                             }
-                            _ => {
-                                ui.text(text).w(width).selectable();
-                            }
+                            None
+                        }
+                    }
+                    Block::Paragraph(spans, alignment) => {
+                        Some(self.paragraph(ui, spans, alignment.as_deref(), width, highlight))
+                    }
+                    Block::Table { rows, grid } => {
+                        self.table(ui, rows, grid, width);
+                        None
+                    }
+                    Block::Image(id, alt, declared) => {
+                        if let Some(Some(image)) = self.images.get(id) {
+                            let (w, h) = image.dimensions;
+                            let (w, h) = declared
+                                .filter(|(w, h)| {
+                                    w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0
+                                })
+                                .unwrap_or((w as f32, h as f32));
+                            let scale = (width / w).min(self.zoom);
+                            ui.image(&image.bitmap).size(w * scale, h * scale).alt(alt);
+                        } else {
+                            ui.text(alt).muted();
                         }
                         None
                     }
+                };
+                if highlight.is_some_and(|mark| mark.reveal) {
+                    self.highlighted = response;
                 }
-                Block::Paragraph(runs, alignment, id) => {
-                    let align = match alignment.as_deref() {
-                        Some("center") => Align::Center,
-                        Some("right") => Align::End,
-                        _ => Align::Start,
-                    };
-                    let size = runs
-                        .iter()
-                        .filter_map(|(_, style)| style.size)
-                        .reduce(f64::max)
-                        .unwrap_or(11.);
-                    let response = ui
-                        .rich_text::<()>(|rich| {
-                            let mut offset = 0;
-                            for (text, style) in runs {
-                                for (part, marked) in marked_parts(text, offset, highlight) {
-                                    if part.is_empty() {
-                                        continue;
-                                    }
-                                    let mut run = rich.text(part);
-                                    if let Some(color) =
-                                        style.color.as_deref().and_then(parse_color)
-                                    {
-                                        run = run.text_color(color);
-                                    }
-                                    if style.bold == Some(true) {
-                                        run = run.font_bold();
-                                    }
-                                    if style.italic == Some(true) {
-                                        run = run.italic();
-                                    }
-                                    if style.underline == Some(true) {
-                                        run = run.underline();
-                                    }
-                                    if style.strike == Some(true) {
-                                        run = run.line_through();
-                                    }
-                                    if style.font.as_deref().is_some_and(|font| {
-                                        ["Consolas", "Courier New"]
-                                            .iter()
-                                            .any(|name| font.eq_ignore_ascii_case(name))
-                                    }) {
-                                        run = run.mono();
-                                    }
-                                    if marked {
-                                        run.bg(Color::hex(0xfde68a))
-                                            .text_color(Color::hex(0x25221b));
-                                    }
-                                }
-                                offset += text.len();
-                            }
-                        })
-                        .text_size((size * 4. / 3.).clamp(1., 120.) as f32)
-                        .text_align(align)
-                        .w(width)
-                        .selectable()
-                        .response();
-                    if click_to_edit && response.secondary_clicked() {
-                        *targeted = *id;
-                    }
-                    Some(response)
+            });
+        }
+    }
+
+    fn paragraph(
+        &mut self,
+        ui: &mut Ui<'_>,
+        spans: &[WordSpan],
+        align: Option<&str>,
+        width: f32,
+        mark: Option<Mark<'_>>,
+    ) -> Response {
+        let align = word_editor::Alignment::from_word(align);
+        let theme = ui.theme();
+        let runs: Vec<_> = spans
+            .iter()
+            .map(|span| {
+                let style = &span.style;
+                let size = (style.size.unwrap_or(11.0) * 4.0 / 3.0).clamp(1.0, 540.0) as f32;
+                let mut font = Font::new(
+                    font_kind(style.font.as_deref()),
+                    size * theme.text_scale * self.zoom,
+                );
+                if style.bold == Some(true) {
+                    font = font.bold();
                 }
-                Block::Table { rows, grid } => {
-                    render_table(
-                        ui,
-                        rows,
-                        grid,
-                        width,
-                        images,
-                        click_to_edit,
-                        targeted,
-                        mark,
-                        text_index,
-                    );
-                    None
+                if style.italic == Some(true) {
+                    font = font.italic();
                 }
-                Block::Image(id, alt, declared) => {
-                    if let Some(Some(image)) = images.get(id) {
-                        let (w, h) = image.dimensions;
-                        let (w, h) = declared
-                            .filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0. && *h > 0.)
-                            .unwrap_or((w as f32, h as f32));
-                        let scale = (width / w).min(1.0);
-                        ui.image(&image.bitmap).size(w * scale, h * scale).alt(alt);
-                    } else {
-                        ui.text(alt).muted();
-                    }
-                    None
+                word_editor::Run {
+                    text: &span.text,
+                    position: span.position,
+                    font,
+                    color: style
+                        .color
+                        .as_deref()
+                        .and_then(parse_color)
+                        .unwrap_or(theme.foreground),
+                    underline: style.underline == Some(true),
+                    strike: style.strike == Some(true),
                 }
-            };
-            if let Some(response) = response.filter(|_| highlight.is_some_and(|mark| mark.reveal)) {
-                ui.scroll_into_view(&response);
-            }
+            })
+            .collect();
+        let fonts = ui.font_system().clone();
+        let paragraph = word_editor::Paragraph::new(&fonts, &runs, width, align);
+        let response = ui.canvas(width, paragraph.height).paint(|painter| {
+            paragraph.paint(
+                painter,
+                &fonts,
+                |position, bytes| {
+                    let selected = self.selection.get(&position.id)?;
+                    let range = position.byte + bytes.start..position.byte + bytes.end;
+                    word_editor::intersect(&range, selected)
+                        .map(|range| range.start - position.byte..range.end - position.byte)
+                },
+                mark.map(|mark| mark.offset..mark.offset + mark.query.len()),
+            );
         });
+        if response.rect().w > 0.0 {
+            self.geometry
+                .lines
+                .extend(paragraph.hit_lines(response.rect()));
+        }
+        response
+    }
+}
+
+fn font_kind(name: Option<&str>) -> FontKind {
+    if name.is_some_and(|name| {
+        ["Consolas", "Courier New", "JetBrains Mono"]
+            .iter()
+            .any(|font| name.eq_ignore_ascii_case(font))
+    }) {
+        FontKind::Mono
+    } else {
+        crate::theme::word_font(name)
     }
 }
 
@@ -1255,8 +1449,8 @@ fn visit_text(
             }
             Block::Paragraph(runs, ..) => {
                 let mut text = String::new();
-                for (part, _) in runs {
-                    text.push_str(part);
+                for span in runs {
+                    text.push_str(&span.text);
                 }
                 let visited = visit(*index, &text);
                 *index += 1;
@@ -1322,377 +1516,817 @@ fn place_cells(rows: &[Vec<Cell>]) -> (Vec<PlacedCell<'_>>, usize) {
     (placed, width)
 }
 
-fn render_table(
-    ui: &mut Ui<'_>,
-    rows: &[Vec<Cell>],
-    grid: &[Option<f32>],
-    width: f32,
-    images: &HashMap<String, Option<PageImage>>,
-    click_to_edit: bool,
-    targeted: &mut Option<usize>,
-    mark: Option<Mark<'_>>,
-    text_index: &mut usize,
-) {
-    let (cells, columns) = place_cells(rows);
-    let columns = columns.max(grid.len().min(256));
-    let mut weights: Vec<_> = (0..columns)
-        .map(|i| grid.get(i).copied().flatten())
-        .collect();
-    for cell in &cells {
-        if let Some(width) = cell
-            .cell
-            .width
-            .filter(|width| width.is_finite() && *width > 0.)
-        {
-            for weight in &mut weights[cell.col..cell.end_col] {
-                weight.get_or_insert(width / (cell.end_col - cell.col) as f32);
+impl WordView<'_> {
+    fn table(&mut self, ui: &mut Ui<'_>, rows: &[Vec<Cell>], grid: &[Option<f32>], width: f32) {
+        let (cells, columns) = place_cells(rows);
+        let columns = columns.max(grid.len().min(256));
+        let mut weights: Vec<_> = (0..columns)
+            .map(|i| grid.get(i).copied().flatten())
+            .collect();
+        for cell in &cells {
+            if let Some(width) = cell
+                .cell
+                .width
+                .filter(|width| width.is_finite() && *width > 0.)
+            {
+                for weight in &mut weights[cell.col..cell.end_col] {
+                    weight.get_or_insert(width / (cell.end_col - cell.col) as f32);
+                }
             }
         }
-    }
-    let weights: Vec<_> = weights
-        .into_iter()
-        .map(|w| w.unwrap_or(72.).clamp(1., 3000.))
-        .collect();
-    let total: f32 = weights.iter().sum();
-    let xs = word_layout::offsets(weights.iter().map(|w| *w * width / total));
-    let measured = ui.local("table-height", || vec![24.; cells.len()]);
-    let mut heights = vec![24_f32; rows.len()];
-    for (i, cell) in cells
-        .iter()
-        .enumerate()
-        .filter(|(_, cell)| cell.end_row == cell.row + 1)
-    {
-        heights[cell.row] = heights[cell.row].max(measured.get(i).copied().unwrap_or(24.));
-    }
-    for (i, cell) in cells
-        .iter()
-        .enumerate()
-        .filter(|(_, cell)| cell.end_row > cell.row + 1)
-    {
-        word_layout::grow_rows(
-            &mut heights,
-            cell.row..cell.end_row,
-            measured.get(i).copied().unwrap_or(24.),
-        );
-    }
-    let ys = word_layout::offsets(heights);
-    let theme = ui.theme();
-    let mut updated = Vec::with_capacity(cells.len());
-    ui.stack().w(width).h(*ys.last().unwrap()).children(|ui| {
-        for (index, cell) in cells.iter().enumerate() {
-            let cell_width = xs[cell.end_col] - xs[cell.col];
-            let cell_height = ys[cell.end_row] - ys[cell.row];
-            let padding = if cell_width >= 20. { 5. } else { 1. };
-            let fill = cell.cell.fill.unwrap_or(theme.surface);
-            ui.key(index, |ui| {
-                ui.column()
-                    .w(cell_width)
-                    .h(cell_height)
-                    .offset(xs[cell.col], ys[cell.row])
-                    .self_start()
-                    .justify_self_start()
-                    .bg(fill)
-                    .border(1., theme.border)
-                    .children(|ui| {
-                        let (_, response) = ui
-                            .column()
-                            .w_fill()
-                            .p(padding)
-                            .gap(3.)
-                            .children_with_response(|ui| {
-                                render_blocks(
-                                    ui,
-                                    &cell.cell.blocks,
-                                    images,
-                                    (cell_width - padding * 2. - 2.).max(1.),
-                                    click_to_edit,
-                                    targeted,
-                                    mark,
-                                    text_index,
-                                );
-                            });
-                        let h = response.rect().h;
-                        updated.push(if h > 0. {
-                            h + 2.
-                        } else {
-                            measured.get(index).copied().unwrap_or(24.)
-                        });
-                    });
-            });
-        }
-    });
-    if measured.len() != updated.len()
-        || measured
+        let weights: Vec<_> = weights
+            .into_iter()
+            .map(|w| w.unwrap_or(72.).clamp(1., 3000.))
+            .collect();
+        let total: f32 = weights.iter().sum();
+        let xs = word_layout::offsets(weights.iter().map(|w| *w * width / total));
+        let measured = ui.local("table-height", || vec![24.; cells.len()]);
+        let mut heights = vec![24_f32; rows.len()];
+        for (i, cell) in cells
             .iter()
-            .zip(&updated)
-            .any(|(a, b)| (a - b).abs() > 0.25)
-    {
-        ui.local_mut("table-height", Vec::<f32>::new, |value| *value = updated);
-        ui.request_repaint();
+            .enumerate()
+            .filter(|(_, cell)| cell.end_row == cell.row + 1)
+        {
+            heights[cell.row] = heights[cell.row].max(measured.get(i).copied().unwrap_or(24.));
+        }
+        for (i, cell) in cells
+            .iter()
+            .enumerate()
+            .filter(|(_, cell)| cell.end_row > cell.row + 1)
+        {
+            word_layout::grow_rows(
+                &mut heights,
+                cell.row..cell.end_row,
+                measured.get(i).copied().unwrap_or(24.),
+            );
+        }
+        let ys = word_layout::offsets(heights);
+        let theme = ui.theme();
+        let mut updated = Vec::with_capacity(cells.len());
+        ui.stack().w(width).h(*ys.last().unwrap()).children(|ui| {
+            for (index, cell) in cells.iter().enumerate() {
+                let cell_width = xs[cell.end_col] - xs[cell.col];
+                let cell_height = ys[cell.end_row] - ys[cell.row];
+                let padding = if cell_width >= 20. { 5. } else { 1. };
+                let fill = cell.cell.fill.unwrap_or(theme.surface);
+                ui.key(index, |ui| {
+                    ui.column()
+                        .w(cell_width)
+                        .h(cell_height)
+                        .offset(xs[cell.col], ys[cell.row])
+                        .self_start()
+                        .justify_self_start()
+                        .bg(fill)
+                        .border(1., theme.border)
+                        .children(|ui| {
+                            let (_, response) = ui
+                                .column()
+                                .w_fill()
+                                .p(padding)
+                                .gap(3.)
+                                .children_with_response(|ui| {
+                                    self.blocks(
+                                        ui,
+                                        &cell.cell.blocks,
+                                        (cell_width - padding * 2.0 - 2.0).max(1.0),
+                                    );
+                                });
+                            let h = response.rect().h;
+                            updated.push(if h > 0. {
+                                h + 2.
+                            } else {
+                                measured.get(index).copied().unwrap_or(24.)
+                            });
+                        });
+                });
+            }
+        });
+        if measured.len() != updated.len()
+            || measured
+                .iter()
+                .zip(&updated)
+                .any(|(a, b)| (a - b).abs() > 0.25)
+        {
+            ui.local_mut("table-height", Vec::<f32>::new, |value| *value = updated);
+            ui.request_repaint();
+        }
     }
 }
 
 impl OfficeDocument {
-    fn show_editor(&mut self, ui: &mut Ui<'_>) {
-        let Some(edit) = &mut self.edit else { return };
-        let Some(run) = self.runs.iter().find(|run| run.id == edit.id) else {
-            return;
-        };
-        let mut id = edit.id;
-        let options: Vec<_> = self
-            .runs
-            .iter()
-            .map(|run| {
-                let label = run.text.trim().chars().take(32).collect::<String>();
-                (
-                    run.id,
-                    if label.is_empty() {
-                        "空白段".into()
-                    } else {
-                        label
-                    },
-                )
-            })
-            .collect();
-        let changed = run.text != edit.text;
-        let (apply, cancel, focused) = ui.row().w_fill().px(16).gap(8).children(|ui| {
-            ui.select(&mut id, &options)
-                .w(160)
-                .disabled(changed)
-                .aria_label("选择文本段");
-            let focused = ui.key(edit.id, |ui| {
-                ui.textarea(&mut edit.text)
-                    .w_fill()
-                    .multiline(2)
-                    .aria_label("Word 文本")
-                    .response()
-                    .focused()
-            });
-            (
-                ui.button("应用").primary().clicked(),
-                ui.button("取消").ghost().clicked(),
-                focused,
-            )
-        });
-        if apply {
-            self.error = self.apply_edit(false).err().unwrap_or_default();
-        } else if cancel {
-            self.edit = None;
-        } else if id != edit.id {
-            self.open_edit(id);
-        } else {
-            self.format_toolbar(ui, id);
-            let command = Shortcut::command;
-            if focused && ui.shortcut_pressed(command('z')) {
-                self.error = self.history(true).err().unwrap_or_default();
-            } else if focused
-                && self.pending_text().is_none()
-                && (ui.shortcut_pressed(command('y')) || ui.shortcut_pressed(command('z').shift()))
-            {
-                self.error = self.history(false).err().unwrap_or_default();
-            }
-        }
+    fn selection(&self) -> Option<Selection> {
+        self.editor.as_ref()?.selection
     }
 
-    fn format_toolbar(&mut self, ui: &mut Ui<'_>, id: usize) {
-        let Some(edit) = &self.edit else { return };
-        let Some(run) = self.runs.iter().find(|run| run.id == id) else {
-            return;
-        };
-        let max = edit.text.chars().count().max(1);
-        self.from = self.from.clamp(1, max);
-        self.to = self.to.clamp(self.from, max);
-        let mut align = self
-            .edits
-            .paragraphs
-            .get(&run.paragraph)
-            .map(String::as_str)
-            .or(run.base.align.as_deref())
-            .unwrap_or("left");
-        let mut alignment = None;
-        let mut patch = Format::default();
-        ui.flow().w_fill().px(16).py(4).gap(6).children(|ui| {
-            ui.checkbox(&mut self.partial, "指定字符范围");
-            if self.partial {
-                ui.number_input(&mut self.from, 1..=max)
-                    .w(78)
-                    .aria_label("起始字符");
-                self.to = self.to.max(self.from);
-                ui.number_input(&mut self.to, self.from..=max)
-                    .w(78)
-                    .aria_label("结束字符");
-            }
-            let (start, _) = char_range(&edit.text, self.partial, self.from, self.to);
-            let effective = self
-                .edits
-                .formats
-                .get(&id)
-                .and_then(|ranges| {
-                    ranges.iter().find(|seg| {
-                        (seg.from <= start && start < seg.to)
-                            || (seg.from == start && seg.to == start)
-                    })
-                })
-                .map_or_else(|| run.base.clone(), |seg| run.base.with_format(&seg.style));
-            let mut bold = effective.bold.unwrap_or(false);
-            let mut italic = effective.italic.unwrap_or(false);
-            let mut underline = effective.underline.unwrap_or(false);
-            if ui.checkbox(&mut bold, "加粗").changed() {
-                patch.bold = Some(bold);
-            }
-            if ui.checkbox(&mut italic, "斜体").changed() {
-                patch.italic = Some(italic);
-            }
-            if ui.checkbox(&mut underline, "下划线").changed() {
-                patch.underline = Some(underline);
-            }
-            let mut size = effective.size.unwrap_or(11.).clamp(1., 400.);
-            if ui
-                .number_input(&mut size, 1. ..=400.)
-                .step(0.5)
-                .decimals(1)
-                .w(72)
-                .aria_label("字号（磅）")
-                .changed()
-            {
-                patch.size = Some((size * 2.).round() / 2.);
-            }
-            let mut color = effective
-                .color
-                .as_deref()
-                .and_then(parse_color)
-                .unwrap_or(Color::hex(0x000000));
-            if ui.color_picker(&mut color).aria_label("文字颜色").changed() {
-                let [r, g, b] =
-                    [color.r, color.g, color.b].map(|component| (component * 255.).round() as u8);
-                patch.color = Some(format!("{r:02X}{g:02X}{b:02X}"));
-            }
-            let mut font = effective.font.as_deref().unwrap_or("");
-            let mut fonts = vec![
-                ("", "字体"),
-                ("Calibri", "Calibri"),
-                ("Arial", "Arial"),
-                ("Consolas", "Consolas"),
-                ("宋体", "宋体"),
-                ("微软雅黑", "微软雅黑"),
-                ("等线", "等线"),
-            ];
-            if !fonts.iter().any(|(family, _)| *family == font) {
-                fonts.push((font, font));
-            }
-            if ui
-                .select(&mut font, &fonts)
-                .w(108)
-                .aria_label("字体")
-                .changed()
-                && !font.is_empty()
-            {
-                patch.font = Some(font.to_owned());
-            }
-            if ui
-                .select(
-                    &mut align,
-                    &[
-                        ("left", "左对齐"),
-                        ("center", "居中"),
-                        ("right", "右对齐"),
-                        ("both", "两端对齐"),
-                    ],
-                )
-                .w(104)
-                .aria_label("段落对齐")
-                .changed()
-            {
-                alignment = Some(align.to_owned());
-            }
-        });
-        if patch != Format::default() || alignment.is_some() {
-            let range = char_range(&edit.text, self.partial, self.from, self.to);
-            self.error = self
-                .update_edit(Some((&patch, range)), alignment, true)
-                .err()
-                .unwrap_or_default();
-        }
-    }
-
-    fn apply_edit(&mut self, keep_open: bool) -> Result<(), String> {
-        self.update_edit(None, None, keep_open)
-    }
-
-    fn update_edit(
-        &mut self,
-        format: Option<(&Format, (usize, usize))>,
-        align: Option<String>,
-        keep_open: bool,
-    ) -> Result<(), String> {
-        let Some(edit) = self.edit.take() else {
-            return Ok(());
-        };
-        let Some(run) = self.runs.iter().find(|run| run.id == edit.id) else {
-            return Ok(());
-        };
-        let before = self.change_at(run.id, run.paragraph);
-        let mut after = before.clone();
-        if run.text != edit.text {
-            if let Some(formats) = &before.formats {
-                after.formats =
-                    Some(remap_formats(formats, &run.text, &edit.text)).filter(|f| !f.is_empty());
-            }
-            after.text = Some(edit.text.clone());
-        }
-        if let Some((format, (from, to))) =
-            format.filter(|(format, _)| **format != Format::default())
-        {
-            after.formats = Some(format_range(
-                after.formats.as_deref().unwrap_or_default(),
-                from,
-                to,
-                format,
-            ));
-        }
-        if align.is_some() {
-            after.align = align;
-        }
-        let id = run.id;
-        let paragraph = run.paragraph;
-        if keep_open {
-            self.edit = Some(edit);
-        }
-        if before != after {
-            let command = Command {
-                id,
-                paragraph,
-                page: self.page,
-                anchor: self
-                    .layout
-                    .get(self.page)
-                    .and_then(|page| page.first())
-                    .copied(),
-                section: self.section,
-                before,
-                after,
+    fn reset_selection(&mut self) {
+        if let Some(editor) = &mut self.editor {
+            *editor = Editor {
+                writable: editor.writable,
+                ..Editor::default()
             };
-            self.set_change(id, paragraph, &command.after);
-            self.redo.clear();
-            let command_bytes = command.size();
-            if command_bytes > 16 * 1024 * 1024 {
-                self.undo.clear();
-            } else {
-                self.undo.push_back(command);
-                let mut size: usize = self.undo.iter().map(Command::size).sum();
-                while self.undo.len() > 64 || size > 16 * 1024 * 1024 {
-                    size -= self.undo.pop_front().unwrap().size();
+        }
+    }
+
+    fn validate_selection(&mut self) {
+        if OrderedSelection::new(&self.runs, self.selection()).is_none() {
+            self.reset_selection();
+        }
+    }
+
+    fn edit_page(
+        &mut self,
+        ui: &mut Ui<'_>,
+        scroll: &Response,
+        viewport: cpui::Rect,
+        target: &Response,
+        geometry: &EditPage,
+    ) {
+        let fonts = ui.font_system().clone();
+        ui.grab(target);
+        let input = ui.input();
+        let (down, pressed, released, cancel, shift) = (
+            input.down,
+            input.pressed,
+            input.released,
+            input.cancel,
+            input.shift,
+        );
+        let mut selection_changed = false;
+        let editor = self.editor.as_mut().unwrap();
+        if std::mem::take(&mut editor.focus) {
+            ui.focus(target);
+        }
+        if target.hovered() || editor.dragging {
+            ui.set_cursor(CursorIcon::Text);
+        }
+        if let Some((x, y)) = ui.pointer() {
+            if pressed && target.pressed() {
+                if let Some(position) = geometry.hit(&fonts, x, y) {
+                    let anchor = editor
+                        .selection
+                        .filter(|_| shift)
+                        .map_or(position, |s| s.anchor);
+                    editor.selection = Some(Selection {
+                        anchor,
+                        head: position,
+                    });
+                    editor.dragging = true;
+                    selection_changed = true;
+                }
+            } else if editor.dragging && (down || released) && !cancel {
+                let top = viewport.y + 4.0;
+                let bottom = (viewport.y + viewport.h - 4.0).max(top);
+                if let Some(head) = geometry.hit(&fonts, x, y.clamp(top, bottom)) {
+                    if let Some(selection) = &mut editor.selection {
+                        selection_changed = selection.head != head;
+                        selection.head = head;
+                    }
+                }
+                let delta = (y - y.clamp(top, bottom)).clamp(-28.0, 28.0);
+                if down && viewport.h > 8.0 && delta.abs() > 0.5 {
+                    let offset = ui.scroll_offset(scroll);
+                    let max = (target.rect().h + 36.0 - viewport.h).max(0.0);
+                    let next = (offset + delta).clamp(0.0, max);
+                    if (next - offset).abs() > 0.5 {
+                        ui.set_scroll_offset(scroll, next);
+                        ui.request_repaint_after(std::time::Duration::from_millis(16));
+                    }
                 }
             }
-            if self.section == 0 {
-                self.repaginate();
+            if target.double_clicked() {
+                if let Some((run, position)) = geometry.hit(&fonts, x, y).and_then(|p| {
+                    self.runs
+                        .iter()
+                        .find(|run| run.id == p.id)
+                        .map(|run| (run, p))
+                }) {
+                    let before = position.byte.saturating_sub(1);
+                    if let Some((at, word)) = run
+                        .text
+                        .split_word_bound_indices()
+                        .find(|&(at, word)| at <= before && before < at + word.len())
+                    {
+                        editor.selection = Some(Selection {
+                            anchor: Position {
+                                byte: at,
+                                ..position
+                            },
+                            head: Position {
+                                byte: at + word.len(),
+                                ..position
+                            },
+                        });
+                        selection_changed = true;
+                    }
+                }
             }
-            self.load_page(self.page)?;
-            if !self.runs.iter().any(|run| run.id == id) {
-                self.edit = None;
+        }
+        if !down || cancel {
+            editor.dragging = false;
+        }
+        if selection_changed {
+            editor.typing = Format::default();
+            editor.preferred_x = None;
+            ui.request_repaint();
+        }
+        let reveal = std::mem::take(&mut editor.reveal);
+        if reveal {
+            if let Some(caret) = editor
+                .selection
+                .and_then(|s| geometry.caret_rect(&fonts, s.head))
+            {
+                let delta = if caret.y < viewport.y + 8.0 {
+                    caret.y - viewport.y - 8.0
+                } else {
+                    (caret.y + caret.h - viewport.y - viewport.h + 8.0).max(0.0)
+                };
+                if delta != 0.0 {
+                    ui.set_scroll_offset(scroll, ui.scroll_offset(scroll) + delta);
+                }
+            }
+        }
+        if !target.focused() {
+            return;
+        }
+        if !editor.writable {
+            if ui.key_pressed_on(target, Key::SelectAll) {
+                self.select_all();
+                ui.request_repaint();
+            }
+            if ui.key_pressed_on(target, Key::Copy) {
+                if let Some(text) = self
+                    .selection()
+                    .and_then(|selection| self.selected_text(selection))
+                {
+                    ui.copy_text(text);
+                }
+            }
+            return;
+        }
+        let mut action = || -> Result<bool, String> {
+            let command = Shortcut::command;
+            let undo = ui.shortcut_pressed(command('z'));
+            let redo =
+                ui.shortcut_pressed(command('y')) || ui.shortcut_pressed(command('z').shift());
+            if undo || redo {
+                self.history(undo)?;
+                return Ok(true);
+            }
+            if let Some(field) = ['b', 'i', 'u']
+                .into_iter()
+                .find(|key| ui.shortcut_pressed(command(*key)))
+            {
+                let Some((_, style)) = self.selected_style() else {
+                    return Ok(false);
+                };
+                let mut patch = Format::default();
+                match field {
+                    'b' => patch.bold = Some(style.bold != Some(true)),
+                    'i' => patch.italic = Some(style.italic != Some(true)),
+                    _ => patch.underline = Some(style.underline != Some(true)),
+                }
+                self.apply_format(&patch, None)?;
+                return Ok(true);
+            }
+            let Some(mut selection) = self.selection().or_else(|| {
+                self.runs.first().map(|run| {
+                    Selection::caret(Position {
+                        id: run.id,
+                        byte: 0,
+                    })
+                })
+            }) else {
+                return Ok(false);
+            };
+            if ui.key_pressed_on(target, Key::SelectAll) {
+                self.select_all();
+                return Ok(true);
+            }
+            let cut = ui.key_pressed_on(target, Key::Cut);
+            if cut || ui.key_pressed_on(target, Key::Copy) {
+                if let Some(text) = self.selected_text(selection) {
+                    ui.copy_text(text);
+                    if cut {
+                        self.replace_selection(selection, "")?;
+                    }
+                }
+                return Ok(cut);
+            }
+            let text = ui.ime_on(target).map_or("", |ime| ime.text());
+            if !text.is_empty() {
+                self.replace_selection(selection, text)?;
+                return Ok(true);
+            }
+            if ui
+                .ime_on(target)
+                .is_some_and(|ime| !ime.preedit().is_empty())
+            {
+                return Ok(false);
+            }
+            for (key, text) in [(Key::Enter, "\n"), (Key::Backspace, ""), (Key::Delete, "")] {
+                if !ui.key_pressed_on(target, key) {
+                    continue;
+                }
+                if key != Key::Enter && selection.anchor == selection.head {
+                    selection.head =
+                        self.adjacent(selection.head, key == Key::Delete, ui.input().command);
+                }
+                self.replace_selection(selection, text)?;
+                return Ok(true);
+            }
+            let movement = [
+                Key::Left,
+                Key::Right,
+                Key::WordLeft,
+                Key::WordRight,
+                Key::Home,
+                Key::End,
+                Key::Up,
+                Key::Down,
+            ]
+            .into_iter()
+            .find(|key| ui.key_pressed_on(target, *key));
+            let Some(key) = movement else {
+                return Ok(false);
+            };
+            let forward = matches!(key, Key::Right | Key::WordRight | Key::Down | Key::End);
+            let vertical = matches!(key, Key::Up | Key::Down);
+            let head = match key {
+                Key::Up | Key::Down => geometry
+                    .vertical(
+                        &fonts,
+                        selection.head,
+                        if forward { 1 } else { -1 },
+                        &mut self.editor.as_mut().unwrap().preferred_x,
+                    )
+                    .unwrap_or(selection.head),
+                Key::Home | Key::End => {
+                    if ui.input().command {
+                        let run = if forward {
+                            self.runs.last().unwrap()
+                        } else {
+                            self.runs.first().unwrap()
+                        };
+                        Position {
+                            id: run.id,
+                            byte: if forward { run.text.len() } else { 0 },
+                        }
+                    } else {
+                        geometry
+                            .edge(&fonts, selection.head, forward)
+                            .unwrap_or(selection.head)
+                    }
+                }
+                _ if !shift && selection.anchor != selection.head => {
+                    let ordered = OrderedSelection::new(&self.runs, Some(selection)).unwrap();
+                    let (index, byte) = if forward { ordered.last } else { ordered.first };
+                    Position {
+                        id: self.runs[index].id,
+                        byte,
+                    }
+                }
+                _ => self.adjacent(
+                    selection.head,
+                    forward,
+                    matches!(key, Key::WordLeft | Key::WordRight),
+                ),
+            };
+            self.set_selection(
+                Selection {
+                    anchor: if shift { selection.anchor } else { head },
+                    head,
+                },
+                vertical,
+            );
+            Ok(true)
+        };
+        match action() {
+            Ok(false) => {}
+            result => {
+                self.error = result.err().unwrap_or_default();
+                ui.request_repaint();
+            }
+        }
+    }
+
+    fn select_all(&mut self) {
+        if let (Some(first), Some(last)) = (self.runs.first(), self.runs.last()) {
+            self.set_selection(
+                Selection {
+                    anchor: Position {
+                        id: first.id,
+                        byte: 0,
+                    },
+                    head: Position {
+                        id: last.id,
+                        byte: last.text.len(),
+                    },
+                },
+                false,
+            );
+        }
+    }
+
+    fn set_selection(&mut self, selection: Selection, vertical: bool) {
+        if let Some(editor) = &mut self.editor {
+            editor.selection = Some(selection);
+            editor.typing = Format::default();
+            if !vertical {
+                editor.preferred_x = None;
+            }
+            editor.reveal = true;
+        }
+    }
+
+    fn adjacent(&self, position: Position, forward: bool, word: bool) -> Position {
+        let Some(index) = self.runs.iter().position(|run| run.id == position.id) else {
+            return position;
+        };
+        let text = &self.runs[index].text;
+        let byte = position.byte;
+        if forward && byte < text.len() {
+            let tail = &text[byte..];
+            let step = if word {
+                tail.split_word_bounds().next()
+            } else {
+                tail.graphemes(true).next()
+            };
+            return Position {
+                byte: byte + step.map_or(0, str::len),
+                ..position
+            };
+        }
+        if !forward && byte > 0 {
+            let before = &text[..byte];
+            let step = if word {
+                before.split_word_bounds().next_back()
+            } else {
+                before.graphemes(true).next_back()
+            };
+            return Position {
+                byte: byte - step.map_or(0, str::len),
+                ..position
+            };
+        }
+        let candidates = if forward {
+            &self.runs[index + 1..]
+        } else {
+            &self.runs[..index]
+        };
+        let next = if forward {
+            candidates
+                .iter()
+                .find(|run| run.paragraph != self.runs[index].paragraph || !run.text.is_empty())
+        } else {
+            candidates
+                .iter()
+                .rev()
+                .find(|run| run.paragraph != self.runs[index].paragraph || !run.text.is_empty())
+        };
+        let Some(next) = next else { return position };
+        let edge = Position {
+            id: next.id,
+            byte: if forward { 0 } else { next.text.len() },
+        };
+        if next.paragraph == self.runs[index].paragraph {
+            self.adjacent(edge, forward, word)
+        } else {
+            edge
+        }
+    }
+
+    fn selected_text(&self, selection: Selection) -> Option<String> {
+        if selection.anchor == selection.head {
+            return None;
+        }
+        let ordered = OrderedSelection::new(&self.runs, Some(selection))?;
+        let mut text = String::new();
+        let mut previous = self.runs[ordered.first.0].paragraph;
+        for index in ordered.first.0..=ordered.last.0 {
+            let run = &self.runs[index];
+            if run.paragraph != previous {
+                text.push('\n');
+                previous = run.paragraph;
+            }
+            text.push_str(&run.text[ordered.range(index, run.text.len())]);
+        }
+        Some(text)
+    }
+
+    fn replace_selection(&mut self, selection: Selection, text: &str) -> Result<(), String> {
+        let Some(ordered) = OrderedSelection::new(&self.runs, Some(selection)) else {
+            return Ok(());
+        };
+        let line_endings = crate::encoding::normalize_lines(text);
+        let inserted: String = line_endings
+            .chars()
+            .filter(|c| {
+                matches!(c, '\n' | '\t') || (*c >= ' ' && !matches!(c, '\u{fffe}' | '\u{ffff}'))
+            })
+            .collect();
+        if inserted.len() > 2 * 1024 * 1024 {
+            return Err("单次最多插入 2 MiB 文字。".into());
+        }
+        let typing = self
+            .editor
+            .as_ref()
+            .map(|editor| &editor.typing)
+            .cloned()
+            .unwrap_or_default();
+        let mut changes = Vec::new();
+        for index in ordered.first.0..=ordered.last.0 {
+            let run = &self.runs[index];
+            let range = ordered.range(index, run.text.len());
+            let value = if index == ordered.first.0 {
+                &inserted
+            } else {
+                ""
+            };
+            if range.is_empty() && value.is_empty() {
+                continue;
+            }
+            let before = self.change_at(run.id, run.paragraph);
+            let mut after = before.clone();
+            let text = format!(
+                "{}{value}{}",
+                &run.text[..range.start],
+                &run.text[range.end..]
+            );
+            let bytes = run.text[..range.start].encode_utf16().count();
+            let old_end = bytes + run.text[range.clone()].encode_utf16().count();
+            let new_end = bytes + value.encode_utf16().count();
+            let mut formats = replace_formats(
+                before.formats.as_deref().unwrap_or_default(),
+                bytes,
+                old_end,
+                new_end,
+                text.is_empty(),
+            );
+            if new_end > bytes && typing != Format::default() {
+                formats = format_range(&formats, bytes, new_end, &typing);
+            }
+            after.formats = (!formats.is_empty()).then_some(formats);
+            if text != run.text {
+                after.text = Some(text);
+            }
+            if after != before {
+                changes.push(RunChange {
+                    id: run.id,
+                    paragraph: run.paragraph,
+                    before,
+                    after,
+                });
+            }
+        }
+        let position = Position {
+            id: self.runs[ordered.first.0].id,
+            byte: ordered.first.1 + inserted.len(),
+        };
+        self.commit(changes, Some(Selection::caret(position)))?;
+        if let Some(editor) = &mut self.editor {
+            editor.typing = typing;
+        }
+        Ok(())
+    }
+
+    fn selected_style(&self) -> Option<(&EditableRun, RunStyle)> {
+        let selection = self.selection()?;
+        let order = OrderedSelection::new(&self.runs, Some(selection))?;
+        let run = &self.runs[order.first.0];
+        let at = run.text[..order.first.1].encode_utf16().count();
+        let formats = self
+            .edits
+            .formats
+            .get(&run.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut style = format_at(formats, at)
+            .map_or_else(|| run.base.clone(), |seg| run.base.with_format(&seg.style));
+        if selection.anchor == selection.head {
+            style = style.with_format(&self.editor.as_ref()?.typing);
+        }
+        Some((run, style))
+    }
+
+    fn format_toolbar(&mut self, ui: &mut Ui<'_>) {
+        let selected = self.selected_style();
+        let effective = selected
+            .as_ref()
+            .map(|(_, style)| style.clone())
+            .unwrap_or_default();
+        let mut align = selected
+            .and_then(|(run, _)| {
+                self.edits
+                    .paragraphs
+                    .get(&run.paragraph)
+                    .map(String::as_str)
+                    .or(run.base.align.as_deref())
+            })
+            .unwrap_or("left");
+        let mut patch = Format::default();
+        patch.bold = mode_button(
+            ui,
+            "加粗 (Ctrl+B)",
+            IconName::Bold,
+            effective.bold == Some(true),
+        )
+        .then_some(effective.bold != Some(true));
+        patch.italic = mode_button(
+            ui,
+            "斜体 (Ctrl+I)",
+            IconName::Italic,
+            effective.italic == Some(true),
+        )
+        .then_some(effective.italic != Some(true));
+        patch.underline = mode_button(
+            ui,
+            "下划线 (Ctrl+U)",
+            IconName::Underline,
+            effective.underline == Some(true),
+        )
+        .then_some(effective.underline != Some(true));
+        let mut size = effective.size.unwrap_or(11.0).clamp(1.0, 400.0);
+        if ui
+            .number_input(&mut size, 1.0..=400.0)
+            .step(0.5)
+            .decimals(1)
+            .w(72)
+            .aria_label("字号（磅）")
+            .changed()
+        {
+            patch.size = Some((size * 2.0).round() / 2.0);
+        }
+        let mut color = effective
+            .color
+            .as_deref()
+            .and_then(parse_color)
+            .unwrap_or(Color::hex(0x000000));
+        if ui.color_picker(&mut color).aria_label("文字颜色").changed() {
+            let [r, g, b] = [color.r, color.g, color.b].map(|value| (value * 255.0).round() as u8);
+            patch.color = Some(format!("{r:02X}{g:02X}{b:02X}"));
+        }
+        let mut font = effective.font.as_deref().unwrap_or("");
+        let mut fonts = vec![
+            ("", "字体"),
+            ("Noto Sans SC", "Noto Sans SC"),
+            ("Calibri", "Calibri"),
+            ("Arial", "Arial"),
+            ("Consolas", "Consolas"),
+            ("宋体", "宋体"),
+            ("微软雅黑", "微软雅黑"),
+            ("等线", "等线"),
+        ];
+        if !fonts.iter().any(|(family, _)| *family == font) {
+            fonts.push((font, font));
+        }
+        if ui
+            .select(&mut font, &fonts)
+            .small()
+            .w(100)
+            .aria_label("字体")
+            .changed()
+            && !font.is_empty()
+        {
+            patch.font = Some(font.to_owned());
+        }
+        let alignment = ui
+            .select(
+                &mut align,
+                &[
+                    ("left", "左对齐"),
+                    ("center", "居中"),
+                    ("right", "右对齐"),
+                    ("both", "两端对齐"),
+                ],
+            )
+            .small()
+            .w(104)
+            .aria_label("段落对齐")
+            .changed()
+            .then(|| align.to_owned());
+        if patch != Format::default() || alignment.is_some() {
+            self.error = self
+                .apply_format(&patch, alignment)
+                .err()
+                .unwrap_or_default();
+            self.editor.as_mut().unwrap().focus = patch.size.is_none();
+            ui.request_repaint();
+        }
+    }
+
+    fn apply_format(&mut self, patch: &Format, align: Option<String>) -> Result<(), String> {
+        let selection = self.selection();
+        let Some(order) = OrderedSelection::new(&self.runs, selection) else {
+            return Ok(());
+        };
+        let mut changes = Vec::new();
+        let mut previous = None;
+        let typing = self
+            .editor
+            .as_ref()
+            .map(|editor| editor.typing.clone())
+            .unwrap_or_default();
+        for index in order.first.0..=order.last.0 {
+            let run = &self.runs[index];
+            let before = self.change_at(run.id, run.paragraph);
+            let mut after = before.clone();
+            let range = order.range(index, run.text.len());
+            if !range.is_empty() && *patch != Format::default() {
+                let from = run.text[..range.start].encode_utf16().count();
+                let to = from + run.text[range].encode_utf16().count();
+                after.formats = Some(format_range(
+                    before.formats.as_deref().unwrap_or_default(),
+                    from,
+                    to,
+                    patch,
+                ));
+            }
+            if align.is_some() && previous != Some(run.paragraph) {
+                after.align.clone_from(&align);
+                previous = Some(run.paragraph);
+            }
+            if after != before {
+                changes.push(RunChange {
+                    id: run.id,
+                    paragraph: run.paragraph,
+                    before,
+                    after,
+                });
+            }
+        }
+        self.commit(changes, selection)?;
+        if order.first == order.last {
+            if let Some(editor) = &mut self.editor {
+                editor.typing = patch_format(typing, patch);
             }
         }
         Ok(())
+    }
+
+    fn commit(
+        &mut self,
+        changes: Vec<RunChange>,
+        selection: Option<Selection>,
+    ) -> Result<(), String> {
+        if changes.is_empty() {
+            if selection != self.selection() {
+                if let Some(selection) = selection {
+                    self.set_selection(selection, false);
+                }
+            }
+            return Ok(());
+        }
+        let command = Command {
+            changes,
+            page: self.page,
+            section: self.section,
+            anchor: self
+                .layout
+                .get(self.page)
+                .and_then(|page| page.first())
+                .copied(),
+            before_selection: self.selection(),
+            after_selection: selection,
+        };
+        self.apply_command(&command, false);
+        if let Err(error) = self.load_page(self.page) {
+            self.apply_command(&command, true);
+            self.load_page(self.page)?;
+            return Err(error);
+        }
+        self.redo.clear();
+        let bytes = command.size();
+        if bytes > 16 * 1024 * 1024 {
+            self.undo.clear();
+        } else {
+            self.undo.push_back(command);
+            let mut size = self.undo.iter().map(Command::size).sum::<usize>();
+            while self.undo.len() > 64 || size > 16 * 1024 * 1024 {
+                size -= self.undo.pop_front().unwrap().size();
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_command(&mut self, command: &Command, undo: bool) {
+        self.find.invalidate();
+        self.pagination_pending |= command.section == 0;
+        for change in &command.changes {
+            let state = if undo { &change.before } else { &change.after };
+            put(&mut self.edits.text, change.id, &state.text);
+            put(&mut self.edits.formats, change.id, &state.formats);
+            put(&mut self.edits.paragraphs, change.paragraph, &state.align);
+        }
+        if let Some(editor) = &mut self.editor {
+            editor.typing = Format::default();
+            editor.selection = if undo {
+                command.before_selection
+            } else {
+                command.after_selection
+            };
+            editor.preferred_x = None;
+            editor.reveal = true;
+        }
     }
 
     fn change_at(&self, id: usize, paragraph: usize) -> Change {
@@ -1703,70 +2337,49 @@ impl OfficeDocument {
         }
     }
 
-    fn set_change(&mut self, id: usize, paragraph: usize, change: &Change) {
-        self.find.invalidate();
-        put(&mut self.edits.text, id, &change.text);
-        put(&mut self.edits.formats, id, &change.formats);
-        put(&mut self.edits.paragraphs, paragraph, &change.align);
-    }
-
     fn history(&mut self, undo: bool) -> Result<(), String> {
-        let edit_id = self.edit.as_ref().map(|edit| edit.id);
-        if undo && self.pending_text().is_some() {
-            self.apply_edit(true)?;
-        }
         let command = if undo {
             self.undo.pop_back()
         } else {
             self.redo.pop()
         };
-        if let Some(command) = command {
-            let (page, section, anchor) = (command.page, command.section, command.anchor);
-            self.set_change(
-                command.id,
-                command.paragraph,
-                if undo {
-                    &command.before
-                } else {
-                    &command.after
-                },
-            );
-            if undo {
-                self.redo.push(command);
-            } else {
-                self.undo.push_back(command);
-            }
-            let edit_id = if (self.page, self.section) == (page, section) {
-                edit_id
-            } else {
-                None
-            };
-            self.section = section;
-            if section == 0 {
-                self.repaginate();
-            }
-            self.load_page(self.page_for(page, anchor))?;
-            self.edit = None;
-            if let Some(id) = edit_id {
-                self.open_edit(id);
+        let Some(command) = command else {
+            return Ok(());
+        };
+        let (previous_section, previous_selection) = (self.section, self.selection());
+        self.apply_command(&command, undo);
+        self.section = command.section;
+        let result = self.load_page(self.page_for(command.page, command.anchor));
+        if result.is_err() {
+            self.apply_command(&command, !undo);
+            self.section = previous_section;
+            if let Some(editor) = &mut self.editor {
+                editor.selection = previous_selection;
             }
         }
-        Ok(())
+        if undo == result.is_ok() {
+            self.redo.push(command);
+        } else {
+            self.undo.push_back(command);
+        }
+        self.validate_selection();
+        result
     }
 }
 
 impl Command {
     fn size(&self) -> usize {
-        [&self.before, &self.after]
-            .into_iter()
+        self.changes
+            .iter()
+            .flat_map(|run| [&run.before, &run.after])
             .map(|change| {
                 change.text.as_ref().map_or(0, String::len)
                     + change.formats.as_ref().map_or(0, |segments| {
                         segments
                             .iter()
-                            .map(|s| {
+                            .map(|seg| {
                                 std::mem::size_of::<Segment>()
-                                    + s.style.font.as_ref().map_or(0, String::len)
+                                    + seg.style.font.as_ref().map_or(0, String::len)
                             })
                             .sum()
                     })
@@ -1788,23 +2401,21 @@ fn editable_runs(block: &WordBlock, edits: &WordChanges, result: &mut Vec<Editab
         WordBlock::Paragraph { spans, style, pid } => {
             let mut text_runs = spans
                 .iter()
-                .filter_map(|run| Some((run.id.as_ref()?.as_u64()? as usize, run)));
+                .filter_map(|run| run.text_slot().map(|(id, text)| (id, text, run)));
             let Some(paragraph) = pid
                 .as_ref()
                 .and_then(serde_json::Value::as_u64)
                 .map(|id| id as usize)
-                .or_else(|| text_runs.clone().next().map(|(id, _)| id))
+                .or_else(|| text_runs.clone().next().map(|(id, _, _)| id))
             else {
                 return;
             };
             let base = style.as_ref().cloned().unwrap_or_default();
-            result.extend(text_runs.by_ref().filter_map(|(id, run)| {
-                Some(EditableRun {
-                    id,
-                    paragraph,
-                    text: edits.text.get(&id).or(run.text.as_ref())?.clone(),
-                    base: base.overlay(run.style.as_ref()),
-                })
+            result.extend(text_runs.by_ref().map(|(id, text, run)| EditableRun {
+                id,
+                paragraph,
+                text: edits.text.get(&id).map_or(text, String::as_str).to_owned(),
+                base: base.overlay(run.style.as_ref()),
             }));
         }
         WordBlock::Table { rows, .. } => {
@@ -1822,49 +2433,56 @@ fn parse_color(color: &str) -> Option<Color> {
         .map(Color::hex)
 }
 
-fn char_range(text: &str, partial: bool, from: usize, to: usize) -> (usize, usize) {
-    if !partial {
-        return (0, text.encode_utf16().count());
-    }
-    let mut units = text.chars().map(char::len_utf16);
-    let start: usize = units.by_ref().take(from.saturating_sub(1)).sum();
-    let end = start
-        + units
-            .take(to.saturating_sub(from).saturating_add(1))
-            .sum::<usize>();
-    (start, end)
-}
-
 fn append_runs(
-    runs: &mut Vec<(String, RunStyle)>,
+    runs: &mut Vec<WordSpan>,
     text: &str,
+    id: Option<usize>,
     base: &RunStyle,
     formats: &[Segment],
 ) {
-    if formats.is_empty() {
-        runs.push((text.to_owned(), base.clone()));
+    let mut append = |range: Range<usize>, style| {
+        runs.push(WordSpan {
+            position: id.map(|id| Position {
+                id,
+                byte: range.start,
+            }),
+            text: text[range].to_owned(),
+            style,
+        });
+    };
+    if formats.is_empty() || text.is_empty() {
+        let style = formats
+            .iter()
+            .find(|seg| seg.from == 0 && seg.to == 0)
+            .map_or_else(|| base.clone(), |seg| base.with_format(&seg.style));
+        append(0..text.len(), style);
         return;
     }
-    let units: Vec<_> = text.encode_utf16().collect();
+    let mut bytes = vec![Some(0)];
+    for (at, character) in text.char_indices() {
+        if character.len_utf16() == 2 {
+            bytes.push(None);
+        }
+        bytes.push(Some(at + character.len_utf8()));
+    }
     let mut cursor = 0;
     for seg in formats {
-        if seg.from < cursor || seg.from > seg.to || seg.to > units.len() {
+        let (Some(&Some(from)), Some(&Some(to))) = (bytes.get(seg.from), bytes.get(seg.to)) else {
+            continue;
+        };
+        if from < cursor || from > to {
             continue;
         }
-        if seg.from > cursor {
-            runs.push((
-                String::from_utf16_lossy(&units[cursor..seg.from]),
-                base.clone(),
-            ));
+        if from > cursor {
+            append(cursor..from, base.clone());
         }
-        runs.push((
-            String::from_utf16_lossy(&units[seg.from..seg.to]),
-            base.with_format(&seg.style),
-        ));
-        cursor = seg.to;
+        if from < to {
+            append(from..to, base.with_format(&seg.style));
+        }
+        cursor = to;
     }
-    if cursor < units.len() {
-        runs.push((String::from_utf16_lossy(&units[cursor..]), base.clone()));
+    if cursor < text.len() {
+        append(cursor..text.len(), base.clone());
     }
 }
 
@@ -1927,37 +2545,21 @@ fn push_segment(out: &mut Vec<Segment>, from: usize, to: usize, style: Format) {
     }
 }
 
-fn remap_formats(formats: &[Segment], old: &str, new: &str) -> Vec<Segment> {
-    if formats.is_empty() || old == new {
-        return formats.to_vec();
-    }
-    let start: usize = old
-        .chars()
-        .zip(new.chars())
-        .take_while(|(a, b)| a == b)
-        .map(|(c, _)| c.len_utf16())
-        .sum();
-    let old_len = old.encode_utf16().count();
-    let new_len = new.encode_utf16().count();
-    let max_suffix = old_len.min(new_len) - start;
-    let mut suffix = 0;
-    for a in old
-        .chars()
-        .rev()
-        .zip(new.chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(a, _)| a)
-    {
-        if suffix + a.len_utf16() > max_suffix {
-            break;
-        }
-        suffix += a.len_utf16();
-    }
-    let (end, new_end) = (old_len - suffix, new_len - suffix);
-    let inherited = formats
+fn format_at(formats: &[Segment], at: usize) -> Option<&Segment> {
+    formats
         .iter()
-        .find(|seg| seg.from <= start && start < seg.to)
-        .or_else(|| formats.iter().find(|seg| seg.to == start));
+        .find(|seg| seg.from <= at && at < seg.to)
+        .or_else(|| formats.iter().find(|seg| seg.to == at))
+}
+
+fn replace_formats(
+    formats: &[Segment],
+    start: usize,
+    end: usize,
+    new_end: usize,
+    empty: bool,
+) -> Vec<Segment> {
+    let inherited = format_at(formats, start);
     let mut result = Vec::new();
     for seg in formats {
         push_segment(&mut result, seg.from, seg.to.min(start), seg.style.clone());
@@ -1973,7 +2575,7 @@ fn remap_formats(formats: &[Segment], old: &str, new: &str) -> Vec<Segment> {
             seg.style.clone(),
         );
     }
-    if new.is_empty() {
+    if empty {
         if let Some(seg) = inherited {
             result.push(Segment {
                 from: 0,
@@ -1989,8 +2591,21 @@ fn remap_formats(formats: &[Segment], old: &str, new: &str) -> Vec<Segment> {
 mod tests {
     use super::*;
 
+    fn replace_run(doc: &mut OfficeDocument, id: usize, text: &str) {
+        let run = doc.runs.iter().find(|run| run.id == id).unwrap();
+        let selection = Selection {
+            anchor: Position { id, byte: 0 },
+            head: Position {
+                id,
+                byte: run.text.len(),
+            },
+        };
+        doc.editor.get_or_insert_with(Editor::default).selection = Some(selection);
+        doc.replace_selection(selection, text).unwrap();
+    }
+
     #[test]
-    fn searches_word_pages_tables_and_margins_with_pending_edits() {
+    fn searches_word_pages_tables_and_margins_with_draft_edits() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("查找.docx");
         fs::write(&path, include_bytes!("../../验收样本/图文笔记.docx")).unwrap();
@@ -2021,9 +2636,7 @@ mod tests {
             .find(|run| run.text == "纸上花园")
             .unwrap()
             .id;
-        doc.open_edit(id);
-        doc.edit.as_mut().unwrap().text = "新草稿关键字".into();
-        doc.apply_edit(false).unwrap();
+        replace_run(&mut doc, id, "新草稿关键字");
         assert!(find
             .accept(doc.scan("新草稿关键字", &cancel), true)
             .is_some());
@@ -2054,7 +2667,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_word_preserves_history_and_an_unapplied_edit() {
+    fn hidden_word_preserves_history_and_edit_mode() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("大文档.docx");
         let mut bytes = vec![0; LARGE_DOCUMENT_BYTES as usize];
@@ -2071,24 +2684,22 @@ mod tests {
             .find(|run| run.text.contains("验收"))
             .unwrap()
             .id;
-        doc.open_edit(id);
-        doc.edit.as_mut().unwrap().text = "第一次修改".into();
-        doc.apply_edit(true).unwrap();
-        doc.edit.as_mut().unwrap().text = "尚未应用的修改".into();
+        replace_run(&mut doc, id, "第一次修改");
+        replace_run(&mut doc, id, "第二次修改");
         assert!(doc.release_hidden(&version));
         assert!(doc.file.is_none() && doc.images.is_empty());
         assert!(doc.blocks.is_empty() && doc.layout.is_empty());
-        assert_eq!(doc.draft().text[&id], "尚未应用的修改");
-        assert_eq!(doc.undo.len(), 1);
+        assert_eq!(doc.draft().text[&id], "第二次修改");
+        assert_eq!(doc.undo.len(), 2);
 
         let restored = doc.restore_from_disk(path.clone(), version.clone())().unwrap();
         doc.install(restored);
         assert_eq!(doc.section, 1);
-        assert_eq!(doc.draft().text[&id], "尚未应用的修改");
+        assert_eq!(doc.draft().text[&id], "第二次修改");
         doc.history(true).unwrap();
         assert_eq!(doc.draft().text[&id], "第一次修改");
         doc.history(false).unwrap();
-        assert_eq!(doc.draft().text[&id], "尚未应用的修改");
+        assert_eq!(doc.draft().text[&id], "第二次修改");
 
         let output = dir.path().join("副本.docx");
         doc.save(
@@ -2102,7 +2713,7 @@ mod tests {
         let mut saved = OfficeDocument::open(&output, "docx").unwrap();
         saved.section = 1;
         saved.load_page(0).unwrap();
-        assert!(saved.runs.iter().any(|run| run.text == "尚未应用的修改"));
+        assert!(saved.runs.iter().any(|run| run.text == "第二次修改"));
         assert!(!doc.dirty());
 
         fs::write(&path, b"external edit").unwrap();
@@ -2122,8 +2733,7 @@ mod tests {
         assert_eq!(doc.conversion_extension(), Some("docx"));
 
         let id = doc.runs.iter().find(|run| !run.text.is_empty()).unwrap().id;
-        doc.open_edit(id);
-        doc.edit.as_mut().unwrap().text = "迁移后的笔记".into();
+        replace_run(&mut doc, id, "迁移后的笔记");
         let edits = doc.draft();
         let mut restored = OfficeDocument::open(&source, "doc").unwrap();
         restored.restore(&edits).unwrap();
@@ -2161,25 +2771,35 @@ mod tests {
             .find(|run| run.text == "纸上花园")
             .unwrap()
             .id;
-        doc.open_edit(id);
-        doc.edit.as_mut().unwrap().text = "甲😀乙".into();
+        replace_run(&mut doc, id, "甲😀乙");
+        doc.set_selection(
+            Selection {
+                anchor: Position {
+                    id,
+                    byte: "甲".len(),
+                },
+                head: Position {
+                    id,
+                    byte: "甲😀".len(),
+                },
+            },
+            false,
+        );
         let patch = Format {
             underline: Some(true),
             color: Some("0B7F54".into()),
             ..Format::default()
         };
-        doc.update_edit(
-            Some((&patch, char_range("甲😀乙", true, 2, 2))),
-            Some("right".into()),
-            true,
-        )
-        .unwrap();
+        doc.apply_format(&patch, Some("right".into())).unwrap();
         assert_eq!(
             (doc.edits.formats[&id][0].from, doc.edits.formats[&id][0].to),
             (1, 3)
         );
         doc.history(true).unwrap();
+        assert!(doc.edits.formats.is_empty());
+        doc.history(true).unwrap();
         assert!(!doc.dirty());
+        doc.history(false).unwrap();
         doc.history(false).unwrap();
         let draft = serde_json::to_vec(&doc.draft()).unwrap();
         let mut recovered = OfficeDocument::open(&path, "docx").unwrap();
@@ -2195,8 +2815,8 @@ mod tests {
         assert_eq!(glyph.base.color.as_deref(), Some("0B7F54"));
         assert_eq!(glyph.base.align.as_deref(), Some("right"));
         assert!(recovered.images.values().any(Option::is_some));
-        recovered.open_edit(glyph.id);
-        recovered.edit.as_mut().unwrap().text = "原生".into();
+        let id = glyph.id;
+        replace_run(&mut recovered, id, "原生");
         recovered
             .save(SaveTarget::in_place(&path), &mut version)
             .unwrap();
@@ -2209,6 +2829,57 @@ mod tests {
     }
 
     #[test]
+    fn replaces_across_runs_and_removes_a_saved_line_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("正文.docx");
+        fs::write(&path, include_bytes!("../../验收样本/图文笔记.docx")).unwrap();
+        let mut version = FileVersion::read(&path).unwrap();
+        let mut doc = OfficeDocument::open(&path, "docx").unwrap();
+        let start = doc
+            .runs
+            .iter()
+            .find(|run| run.text == "春天的记录")
+            .unwrap();
+        let end = doc
+            .runs
+            .iter()
+            .find(|run| run.text.starts_with("，请把这句"))
+            .unwrap();
+        let (first, second) = (start.id, end.id);
+        let selection = Selection {
+            anchor: Position {
+                id: first,
+                byte: "春天".len(),
+            },
+            head: Position {
+                id: second,
+                byte: "，请".len(),
+            },
+        };
+        assert_eq!(doc.selected_text(selection).as_deref(), Some("的记录，请"));
+        doc.set_selection(selection, false);
+        doc.replace_selection(selection, "😀\n新").unwrap();
+        assert_eq!(doc.draft().text[&first], "春天😀\n新");
+        assert!(doc.draft().text[&second].starts_with("把这句"));
+        doc.history(true).unwrap();
+        assert!(!doc.dirty());
+        doc.history(false).unwrap();
+        doc.save(SaveTarget::in_place(&path), &mut version).unwrap();
+        let line_break = doc.runs.iter().find(|run| run.text == "\n").unwrap();
+        let id = line_break.id;
+        assert_eq!(
+            doc.adjacent(Position { id, byte: 0 }, true, false),
+            Position { id, byte: 1 }
+        );
+        replace_run(&mut doc, id, "");
+        doc.save(SaveTarget::in_place(&path), &mut version).unwrap();
+        assert!(!doc.runs.iter().any(|run| run.text == "\n"));
+        let result = doc.scan("春天😀新把这句", &AtomicBool::new(false)).unwrap();
+        assert!(Find::default().accept(Ok(result), true).is_some());
+        assert!(doc.images.values().any(Option::is_some));
+    }
+
+    #[test]
     fn editing_before_a_styled_emoji_moves_utf16_boundaries() {
         let seg = Segment {
             from: 1,
@@ -2218,7 +2889,7 @@ mod tests {
                 ..Format::default()
             },
         };
-        let adjusted = remap_formats(&[seg], "甲😀乙", "新的甲😀乙");
+        let adjusted = replace_formats(&[seg], 0, 0, 2, false);
         assert_eq!((adjusted[0].from, adjusted[0].to), (3, 5));
     }
 
@@ -2237,9 +2908,7 @@ mod tests {
             .find(|run| run.text.contains("验收"))
             .unwrap()
             .id;
-        doc.open_edit(id);
-        doc.edit.as_mut().unwrap().text = "页眉改动".into();
-        doc.apply_edit(false).unwrap();
+        replace_run(&mut doc, id, "页眉改动");
         doc.section = 0;
         doc.load_page(0).unwrap();
         doc.history(true).unwrap();
@@ -2298,11 +2967,11 @@ mod tests {
             "spans":[{"id":12,"text":"前页"},{"type":"page"},{"id":13,"text":"后页"}]
         });
         let blocks = doc.word_block(read_unit(&raw, Slice::Spans { from: 2, to: 3 }).unwrap());
-        let Block::Paragraph(runs, _, editable) = &blocks[0] else {
+        let Block::Paragraph(runs, _) = &blocks[0] else {
             panic!("expected a paragraph")
         };
-        assert_eq!(*editable, Some(13));
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].0, "后页");
+        assert_eq!(runs[0].position, Some(Position { id: 13, byte: 0 }));
+        assert_eq!(runs[0].text, "后页");
     }
 }

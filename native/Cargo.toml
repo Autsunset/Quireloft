@@ -1,12 +1,12 @@
 [package]
 name = "quireloft-native"
-version = "0.1.24"
+version = "0.1.25"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
-cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "d227d9cc3168675e782e445782ed139298387e5f" }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "3b6677a15e038d70239e98792c002d9a9f5b075e" }
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 latex-rust = "=2.1.1"
@@ -24,6 +24,9 @@ serde_json = "1"
 semver = "1"
 sha2 = "0.11"
 tempfile = "3"
+ttf-parser = "0.25"
+unicode-linebreak = "0.1.5"
+unicode-segmentation = "1"
 
 [build-dependencies]
 embed-resource = "3.0.12"

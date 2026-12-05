@@ -1,5 +1,7 @@
-use cpui::{Color, FontSpec, Options, Theme};
+use cpui::{Color, FontKind, FontSet, FontSpec, FontStack, IconName, Options, Theme};
 use std::path::Path;
+
+pub const NOTO_SANS_SC: &[u8] = include_bytes!("../assets/fonts/NotoSansSC-Variable.ttf");
 
 pub struct FormatBadge {
     pub label: String,
@@ -7,26 +9,58 @@ pub struct FormatBadge {
     pub fg: Color,
 }
 
-pub fn apply_fonts(mut options: Options) -> Options {
-    options = options
-        .font(FontSpec::Bytes(include_bytes!("../assets/fonts/Geist.ttf")))
-        .mono_font(FontSpec::Bytes(include_bytes!(
-            "../assets/fonts/JetBrainsMono-Variable.ttf"
-        )));
-    for name in [
-        "Microsoft YaHei UI",
-        "Microsoft YaHei",
-        "PingFang SC",
-        "Noto Sans CJK SC",
-        "Source Han Sans SC",
-        "Noto Sans CJK TC",
-    ] {
-        options = options.font(FontSpec::Name(name.into()));
+pub fn apply_fonts(options: Options) -> Options {
+    let mut fonts = FontSet::default();
+    fonts.cjk_language = Some("zh-cn".into());
+    fonts.ui = vec![
+        FontSpec::Bytes(include_bytes!("../assets/fonts/Geist.ttf")),
+        FontSpec::Bytes(NOTO_SANS_SC),
+    ];
+    fonts.mono = vec![
+        FontSpec::Bytes(include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf")),
+        FontSpec::Bytes(NOTO_SANS_SC),
+    ];
+    for names in WORD_FONTS {
+        let stack = if *names == ["Noto Sans SC"] {
+            vec![FontSpec::Bytes(NOTO_SANS_SC)]
+        } else {
+            names
+                .iter()
+                .map(|name| FontSpec::Name((*name).into()))
+                .collect()
+        };
+        fonts.add(FontStack::proportional(stack));
     }
-    for name in ["Noto Sans Mono CJK SC", "Microsoft YaHei UI"] {
-        options = options.mono_font(FontSpec::Name(name.into()));
+    options.fonts(fonts)
+}
+
+const WORD_FONTS: &[&[&str]] = &[
+    &["Calibri", "Carlito"],
+    &["Arial", "Liberation Sans"],
+    &["宋体", "SimSun", "Songti SC", "Noto Serif CJK SC"],
+    &["微软雅黑", "Microsoft YaHei"],
+    &["等线", "DengXian"],
+    &["Noto Sans SC"],
+];
+
+pub fn word_font(name: Option<&str>) -> FontKind {
+    let Some(name) = name else {
+        return FontKind::Ui;
+    };
+    WORD_FONTS
+        .iter()
+        .position(|names| names.iter().any(|family| name.eq_ignore_ascii_case(family)))
+        .map_or(FontKind::Ui, |index| FontKind::Custom(index as u8))
+}
+
+pub fn file_icon(extension: &str) -> IconName {
+    match extension {
+        "MD" | "MARKDOWN" => IconName::FileMarkdown,
+        "CSV" | "TSV" | "TAB" | "XLS" | "XLSX" | "ODS" => IconName::Table,
+        "SVG" | "PNG" | "JPG" | "JPEG" | "TIFF" | "TIF" | "GIF" | "WEBP" => IconName::FileImage,
+        "JSON" | "TOML" | "YAML" | "JS" | "TS" | "RS" | "PY" | "HTML" | "CSS" => IconName::FileCode,
+        _ => IconName::FileText,
     }
-    options
 }
 
 pub fn light() -> Theme {

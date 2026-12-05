@@ -1,14 +1,17 @@
 use crate::math_view::{Formula, MathView};
-use cpui::{Bitmap, Ui};
+use crate::svg_view::{RasterTarget, SvgImage};
+use cpui::{Align, IconName, Ui};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 const BLOCKS_PER_PAGE: usize = 64;
 const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DIAGRAMS_PER_PAGE: usize = 16;
-const MAX_DIAGRAM_PIXELS: u64 = 4_000_000;
+const MAX_DIAGRAM_PIXELS: u64 = 8_000_000;
+const BODY_WIDTH: f32 = 780.0;
 
-type Diagrams = Vec<(usize, Result<Bitmap, String>)>;
+type Diagrams = Vec<(usize, Result<SvgImage, String>)>;
+type DiagramPage = (u64, usize, RasterTarget);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -33,8 +36,8 @@ pub struct Markdown {
     latex: bool,
     math: MathView,
     diagrams: Diagrams,
-    diagram_page: Option<(u64, usize)>,
-    diagram_task: Option<Receiver<((u64, usize), Diagrams)>>,
+    diagram_page: Option<DiagramPage>,
+    diagram_task: Option<Receiver<(DiagramPage, Diagrams)>>,
 }
 
 struct Parsed {
@@ -95,8 +98,7 @@ impl Markdown {
         self.math.release() || released
     }
 
-    fn update_diagrams(&mut self, ui: &Ui<'_>, start: usize, end: usize) {
-        let key = (self.rendered.unwrap_or(0), self.page);
+    fn update_diagrams(&mut self, ui: &Ui<'_>, start: usize, end: usize, key: DiagramPage) {
         if let Some(task) = &self.diagram_task {
             match task.try_recv() {
                 Ok((rendered_key, diagrams)) => {
@@ -140,13 +142,13 @@ impl Markdown {
                     if pixels >= MAX_DIAGRAM_PIXELS {
                         return (index, Err("本页的 Mermaid 位图超过预览上限。".into()));
                     }
-                    let result = crate::mermaid::render(&source).and_then(|bitmap| {
-                        let (w, h) = bitmap.size();
+                    let result = crate::mermaid::render(&source, key.2).and_then(|image| {
+                        let (w, h) = image.bitmap.size();
                         pixels += u64::from(w) * u64::from(h);
                         if pixels > MAX_DIAGRAM_PIXELS {
                             Err("本页的 Mermaid 位图超过预览上限。".into())
                         } else {
-                            Ok(bitmap)
+                            Ok(image)
                         }
                     });
                     (index, result)
@@ -219,7 +221,48 @@ impl Markdown {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    pub fn show(&mut self, ui: &mut Ui<'_>, source: &str) {
+    pub fn outline_control(&mut self, ui: &mut Ui<'_>) {
+        let Some(document) = self.document.as_ref().filter(|doc| doc.headings.len() > 1) else {
+            return;
+        };
+        let button = ui
+            .button("标题目录")
+            .small()
+            .ghost()
+            .icon(IconName::ListTree)
+            .icon_only()
+            .tooltip("标题目录")
+            .response();
+        let selected = ui
+            .dropdown_menu(&button)
+            .align(Align::End)
+            .children(|ui| {
+                let mut selected = None;
+                for (index, label) in document
+                    .headings
+                    .iter()
+                    .filter(|(index, _)| index.is_some())
+                {
+                    if ui
+                        .menu_item(label)
+                        .checked(self.outline == *index)
+                        .clicked()
+                    {
+                        selected = *index;
+                    }
+                }
+                selected
+            })
+            .flatten();
+        if let Some(index) = selected {
+            self.outline = Some(index);
+            self.page = index / BLOCKS_PER_PAGE;
+            self.scroll_to = Some(index);
+            ui.request_repaint();
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui<'_>, source: &str, zoom: f32) {
         if source.len() > MAX_PREVIEW_BYTES {
             self.document = None;
             self.rendered = None;
@@ -240,50 +283,31 @@ impl Markdown {
             return;
         };
         let last = last_page(document.blocks.len());
-        if last > 0 || document.headings.len() > 1 {
+        if last > 0 {
             ui.row().w_fill().px(16).py(6).gap(8).children(|ui| {
-                if document.headings.len() > 1 {
-                    let mut selected = self.outline;
-                    let width = (ui.available_width() - 200.0).clamp(95.0, 285.0);
-                    if ui
-                        .select(&mut selected, &document.headings)
-                        .w(width)
-                        .small()
-                        .aria_label("Markdown 标题目录")
-                        .changed()
-                    {
-                        self.outline = selected;
-                        if let Some(index) = selected {
-                            self.page = index / BLOCKS_PER_PAGE;
-                            self.scroll_to = Some(index);
-                        }
-                    }
+                if ui
+                    .button("上一段")
+                    .outline()
+                    .small()
+                    .disabled(self.page == 0)
+                    .clicked()
+                {
+                    self.page -= 1;
+                    self.outline = None;
                 }
-                if last > 0 {
-                    if ui
-                        .button("上一段")
-                        .outline()
-                        .small()
-                        .disabled(self.page == 0)
-                        .clicked()
-                    {
-                        self.page -= 1;
-                        self.outline = None;
-                    }
-                    if ui
-                        .button("下一段")
-                        .outline()
-                        .small()
-                        .disabled(self.page == last)
-                        .clicked()
-                    {
-                        self.page += 1;
-                        self.outline = None;
-                    }
-                    ui.text(format!("{}/{}", self.page + 1, last + 1))
-                        .text_sm()
-                        .muted();
+                if ui
+                    .button("下一段")
+                    .outline()
+                    .small()
+                    .disabled(self.page == last)
+                    .clicked()
+                {
+                    self.page += 1;
+                    self.outline = None;
                 }
+                ui.text(format!("{}/{}", self.page + 1, last + 1))
+                    .text_sm()
+                    .muted();
             });
         }
         if document.blocks.is_empty() {
@@ -294,7 +318,13 @@ impl Markdown {
         }
         let start = self.page * BLOCKS_PER_PAGE;
         let end = (start + BLOCKS_PER_PAGE).min(document.blocks.len());
-        self.update_diagrams(ui, start, end);
+        let width = (ui.available_width() - 44.0).clamp(140.0, BODY_WIDTH * zoom);
+        let diagrams = (
+            self.rendered.unwrap_or(0),
+            self.page,
+            RasterTarget::fit(width, f32::INFINITY, ui.scale_factor()),
+        );
+        self.update_diagrams(ui, start, end, diagrams);
         let Some(document) = &self.document else {
             return;
         };
@@ -302,6 +332,7 @@ impl Markdown {
             ui,
             self.rendered.unwrap_or(0),
             self.page,
+            zoom,
             document.blocks[start..end]
                 .iter()
                 .flat_map(spans)
@@ -309,28 +340,41 @@ impl Markdown {
         );
         let mut jumped = false;
         ui.key(self.page, |ui| {
-            ui.scroll().fill().items_center().p(16).children(|ui| {
-                let width = (ui.available_width() - 36.0).clamp(140.0, 780.0);
-                ui.column().w(width).gap(12).children(|ui| {
-                    for (offset, block) in document.blocks[start..end].iter().enumerate() {
-                        let index = start + offset;
-                        let diagram = self
-                            .diagram_page
-                            .filter(|&key| key == (self.rendered.unwrap_or(0), self.page))
-                            .and_then(|_| self.diagrams.iter().find(|(block, _)| *block == index))
-                            .map(|(_, diagram)| diagram);
-                        let (_, response) = ui.key(index, |ui| {
-                            ui.column().w_fill().children_with_response(|ui| {
-                                render(ui, block, &self.math, diagram, self.diagram_task.is_some())
-                            })
-                        });
-                        if self.scroll_to == Some(index) {
-                            ui.scroll_into_view(&response);
-                            jumped = true;
+            ui.scroll()
+                .fill()
+                .items_center()
+                .px(18)
+                .py(22)
+                .children(|ui| {
+                    ui.column().w(width).gap(16).children(|ui| {
+                        for (offset, block) in document.blocks[start..end].iter().enumerate() {
+                            let index = start + offset;
+                            let diagram = self
+                                .diagram_page
+                                .filter(|&key| key == diagrams)
+                                .and_then(|_| {
+                                    self.diagrams.iter().find(|(block, _)| *block == index)
+                                })
+                                .map(|(_, diagram)| diagram);
+                            let (_, response) = ui.key(index, |ui| {
+                                ui.column().w_fill().children_with_response(|ui| {
+                                    render(
+                                        ui,
+                                        block,
+                                        &self.math,
+                                        diagram,
+                                        self.diagram_task.is_some(),
+                                        zoom,
+                                    )
+                                })
+                            });
+                            if self.scroll_to == Some(index) {
+                                ui.scroll_into_view(&response);
+                                jumped = true;
+                            }
                         }
-                    }
+                    });
                 });
-            });
         });
         if jumped {
             self.scroll_to = None;
@@ -355,8 +399,9 @@ fn render(
     ui: &mut Ui<'_>,
     block: &Block,
     math: &MathView,
-    diagram: Option<&Result<Bitmap, String>>,
+    diagram: Option<&Result<SvgImage, String>>,
     pending: bool,
+    zoom: f32,
 ) {
     let theme = ui.theme();
     match block {
@@ -366,13 +411,21 @@ fn render(
                 .pl(line.depth.min(8) as f32 * 13.0 + if line.quote { 12.0 } else { 0.0 })
                 .children(|ui| {
                     let size = match line.heading {
-                        0 => 15.0,
-                        1 => 29.0,
-                        2 => 24.0,
-                        3 => 20.0,
+                        0 => 16.0,
+                        1 => 30.0,
+                        2 => 23.0,
+                        3 => 19.0,
                         _ => 17.0,
                     };
-                    rich_with_math(ui, &line.spans, size, line.heading != 0, line.quote, math);
+                    rich_with_math(
+                        ui,
+                        &line.spans,
+                        size * zoom,
+                        line.heading != 0,
+                        line.quote,
+                        math,
+                        zoom,
+                    );
                 });
         }
         Block::Table(rows) => {
@@ -384,10 +437,24 @@ fn render(
                     for cell in row {
                         ui.column()
                             .w(cell_width)
-                            .p(7.min((cell_width / 4.0) as u32))
+                            .px(10.min((cell_width / 4.0) as u32))
+                            .py(6)
+                            .bg(if index == 0 {
+                                theme.muted
+                            } else {
+                                theme.surface
+                            })
                             .border(1, theme.border)
                             .children(|ui| {
-                                rich_with_math(ui, cell, 14.0, index == 0, false, math);
+                                rich_with_math(
+                                    ui,
+                                    cell,
+                                    14.5 * zoom,
+                                    index == 0,
+                                    false,
+                                    math,
+                                    zoom,
+                                );
                             });
                     }
                 });
@@ -408,19 +475,17 @@ fn render(
                         text.text(source).mono();
                     })
                     .w_fill()
-                    .text_size(13.0)
+                    .text_size(14.0 * zoom)
+                    .line_height(22.0 * zoom)
                     .selectable();
                 });
         }
         Block::Rule => ui.separator(),
         Block::Diagram(source) => {
-            if let Some(Ok(bitmap)) = diagram {
-                let (w, h) = bitmap.size();
-                let scale = (ui.available_width().max(1.0) / w as f32).min(1.0);
+            if let Some(Ok(image)) = diagram {
+                let (w, h) = image.fit(ui.available_width(), f32::INFINITY);
                 ui.column().w_fill().items_center().children(|ui| {
-                    ui.image(bitmap)
-                        .size(w as f32 * scale, h as f32 * scale)
-                        .alt("Mermaid 图表");
+                    ui.image(&image.bitmap).size(w, h).alt("Mermaid 图表");
                 });
             } else {
                 ui.column().w_fill().p(10).gap(4).bordered().children(|ui| {
@@ -450,6 +515,7 @@ fn rich_with_math(
     bold: bool,
     muted: bool,
     math: &MathView,
+    zoom: f32,
 ) {
     if spans.iter().all(|span| span.math.is_none()) {
         rich(ui, spans, size, bold, muted, true);
@@ -465,7 +531,7 @@ fn rich_with_math(
             .w_fill()
             .items_center()
             .py(4)
-            .children(|ui| math.show(ui, formula, width));
+            .children(|ui| math.show(ui, formula, width, zoom));
         return;
     }
     ui.flow().w_fill().items_center().gap(3).children(|ui| {
@@ -475,7 +541,7 @@ fn rich_with_math(
                 if index > start {
                     rich(ui, &spans[start..index], size, bold, muted, false);
                 }
-                math.show(ui, formula, width);
+                math.show(ui, formula, width, zoom);
                 start = index + 1;
             }
         }
@@ -492,7 +558,11 @@ fn rich(ui: &mut Ui<'_>, spans: &[Span], size: f32, bold: bool, muted: bool, fil
             for span in spans {
                 let mut run = text.text(&span.text);
                 if bold || span.format.bold {
-                    run = run.font_bold();
+                    run = run.font_weight(if span.format.bold {
+                        cpui::FontWeight::BOLD
+                    } else {
+                        cpui::FontWeight::SEMIBOLD
+                    });
                 }
                 if span.format.italic {
                     run = run.italic();
@@ -508,7 +578,8 @@ fn rich(ui: &mut Ui<'_>, spans: &[Span], size: f32, bold: bool, muted: bool, fil
                 }
             }
         })
-        .text_size(size);
+        .text_size(size)
+        .line_height(size * if bold && size > 17.0 { 1.34 } else { 1.65 });
     if fill {
         text.w_fill().selectable();
     } else {

@@ -408,8 +408,10 @@ impl SheetDocument {
         version: &FileVersion,
         status: &mut String,
         find_shortcut: bool,
+        zoom: f32,
     ) -> Result<(), String> {
         self.poll_reload();
+        self.grid.set_zoom(zoom);
         let mut sheet = self.book.sheet;
         let options = self
             .book

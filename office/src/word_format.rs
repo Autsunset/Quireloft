@@ -322,10 +322,15 @@ pub fn write(
                 plain += &xml[c.range()];
                 continue;
             };
-            let text = texts
-                .get(id)
-                .map(String::as_str)
-                .unwrap_or_else(|| c.text().unwrap_or(""));
+            let text =
+                texts
+                    .get(id)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| match c.tag_name().name() {
+                        "br" | "cr" => "\n",
+                        "tab" => "\t",
+                        _ => c.text().unwrap_or(""),
+                    });
             if let Some(ranges) = formats.get(id) {
                 text_runs(text, ranges, |s, f| {
                     let chunk = text_elements(&p, s);

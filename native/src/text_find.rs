@@ -93,16 +93,11 @@ impl<T: Copy + Send + 'static> Find<T> {
             self.open = true;
             self.focus = true;
         }
+        if !self.open {
+            return None;
+        }
         let mut direction = None;
         ui.row().w_fill().px(16).py(6).gap(8).children(|ui| {
-            if !self.open {
-                if ui.button("查找").ghost().small().clicked() {
-                    self.open = true;
-                    self.focus = true;
-                    ui.request_repaint();
-                }
-                return;
-            }
             let input = ui
                 .text_input(&mut self.query)
                 .w_fill()

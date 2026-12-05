@@ -1,9 +1,10 @@
-use crate::encoding::normalize_lines;
+use crate::document_controls::mode_button;
+use crate::encoding::{normalize_lines, Encoding};
 use crate::files::FileVersion;
 use crate::grid::{Content, Grid};
-use crate::paged_text::{Edits, PagedText};
+use crate::paged_text::{Edits, PagedDraft, PagedText};
 use crate::workbook::{column_label, Position, Range, MAX_COLS, MAX_ROWS};
-use cpui::{Frame, Key, Rect, Shortcut, Ui};
+use cpui::{Frame, IconName, Key, Rect, Shortcut, Ui};
 use quireloft_text::csv::{csv_edit, csv_record_delimiter, CsvPage};
 use std::path::Path;
 
@@ -14,6 +15,7 @@ pub struct CsvDocument {
     grid: Grid,
     index: Result<CsvPage, String>,
     delimiter: u8,
+    auto_delimiter: bool,
     source_mode: bool,
     input: String,
     original: String,
@@ -24,8 +26,17 @@ pub struct CsvDocument {
 }
 
 impl CsvDocument {
-    pub fn open(path: &Path, extension: &str) -> Result<Self, String> {
-        let file = PagedText::open_csv(path)?;
+    #[cfg(test)]
+    fn open(path: &Path, extension: &str) -> Result<Self, String> {
+        Self::open_as(path, extension, None)
+    }
+
+    pub fn open_as(
+        path: &Path,
+        extension: &str,
+        encoding: Option<Encoding>,
+    ) -> Result<Self, String> {
+        let file = PagedText::open_csv(path, encoding)?;
         let delimiter = if extension == "csv" {
             csv_record_delimiter(&file.text)
         } else {
@@ -36,6 +47,7 @@ impl CsvDocument {
             grid: Grid::default(),
             index: Err(String::new()),
             delimiter,
+            auto_delimiter: extension == "csv",
             source_mode: false,
             input: String::new(),
             original: String::new(),
@@ -73,16 +85,57 @@ impl CsvDocument {
         Ok(())
     }
 
-    pub fn draft(&self) -> Edits {
-        let mut pages = self.file.draft();
+    pub fn source_encoding(&self) -> Encoding {
+        self.file.source_encoding()
+    }
+
+    pub fn can_save(&self) -> bool {
+        self.file.can_save()
+    }
+
+    pub fn restore_format(&mut self, path: &Path, draft: &PagedDraft) -> Result<(), String> {
+        self.file.restore_format(path, draft)?;
+        self.reset_grid();
+        Ok(())
+    }
+
+    pub fn draft(&self) -> PagedDraft {
+        let mut draft = self.file.formatted_draft();
         if self.source_mode && self.source != self.original_source {
-            pages.insert(self.current_page(), self.source_text());
+            draft.pages.insert(self.current_page(), self.source_text());
         } else if let Some((range, value)) = self.cell_change() {
             let mut page = self.file.text.clone();
             page.replace_range(range, &value);
-            pages.insert(self.current_page(), page);
+            draft.pages.insert(self.current_page(), page);
         }
-        pages
+        draft
+    }
+
+    pub fn status_controls(&mut self, ui: &mut Ui<'_>, path: &Path, version: &FileVersion) {
+        if !self.source_mode && !self.file.reloading() {
+            ui.text(self.selection_label()).text_sm().muted();
+        }
+        let pending = if self.source_mode {
+            self.source != self.original_source
+        } else {
+            self.input != self.original
+        };
+        self.file
+            .status_controls_with_pending(ui, path, version, false, pending);
+    }
+
+    pub fn view_controls(&mut self, ui: &mut Ui<'_>) {
+        if self.file.reloading() {
+            return;
+        }
+        let source = mode_button(ui, "编辑源码", IconName::Code, self.source_mode);
+        let table = mode_button(ui, "表格视图", IconName::Table, !self.source_mode);
+        if (source && !self.source_mode) || (table && self.source_mode && self.index.is_ok()) {
+            self.apply();
+            self.source_mode = source;
+            self.reset_grid();
+            ui.request_repaint();
+        }
     }
 
     pub fn save(
@@ -239,12 +292,30 @@ impl CsvDocument {
         path: &Path,
         version: &FileVersion,
         status: &mut String,
+        zoom: f32,
     ) {
+        if let Some(result) = self.file.poll_encoding() {
+            match result {
+                Ok(()) => {
+                    if self.auto_delimiter {
+                        self.delimiter = csv_record_delimiter(&self.file.text);
+                    }
+                    self.reset_grid();
+                    status.clear();
+                }
+                Err(error) => *status = error,
+            }
+        }
+        if self.file.reloading() {
+            ui.column().fill().center().children(|ui| {
+                ui.text("正在按选定编码重新读取表格…").muted();
+            });
+            return;
+        }
         let page_count = self.file.page_count();
         let mut page = self.current_page() + 1;
-        let mut display = self.source_mode;
-        ui.row().w_fill().px(16).py(8).gap(8).children(|ui| {
-            if page_count > 1 {
+        if page_count > 1 {
+            ui.row().w_fill().px(16).py(8).gap(8).children(|ui| {
                 if ui.button("上一段").outline().disabled(page == 1).clicked() {
                     page -= 1;
                 }
@@ -260,33 +331,13 @@ impl CsvDocument {
                     .w(90)
                     .aria_label("CSV 段");
                 ui.text(format!("/ {page_count}")).muted();
-            }
-            let label = if self.source_mode {
-                "表格视图"
-            } else {
-                "编辑源码"
-            };
-            if ui.button(label).outline().clicked() {
-                display = !display;
-            }
-            if !self.source_mode {
-                ui.text(self.selection_label()).muted();
-            }
-        });
-        if display != self.source_mode || page != self.current_page() + 1 {
+            });
+        }
+        if page != self.current_page() + 1 {
             self.apply();
-            if page != self.current_page() + 1 {
-                let result = self.file.navigate(path, version, page - 1);
-                match result {
-                    Ok(()) => {
-                        self.source_mode = display;
-                        self.reset_grid();
-                    }
-                    Err(error) => *status = error,
-                }
-            } else {
-                self.source_mode = display;
-                self.reset_grid();
+            match self.file.navigate(path, version, page - 1) {
+                Ok(()) => self.reset_grid(),
+                Err(error) => *status = error,
             }
             ui.request_repaint();
         }
@@ -296,14 +347,8 @@ impl CsvDocument {
                     ui.text(error).muted();
                 });
             }
-            let rows = ((ui.window_size().1 - 172.0) / 23.0).floor().max(3.0) as u32;
             ui.key(self.editor_revision, |ui| {
-                ui.column().fill().p(12).children(|ui| {
-                    ui.textarea(&mut self.source)
-                        .multiline(rows)
-                        .w_fill()
-                        .aria_label("CSV 源码");
-                });
+                crate::text_document::edit(ui, &mut self.source, &mut false, zoom);
             });
             return;
         }
@@ -327,6 +372,7 @@ impl CsvDocument {
             self.apply();
             ui.request_repaint();
         }
+        self.grid.set_zoom(zoom);
         let (grid, target) = ui.key(self.editor_revision, |ui| {
             self.grid
                 .show(ui, tag, dimensions, self.grid_revision, |point| {
@@ -422,7 +468,7 @@ mod tests {
         let draft = document.draft();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         let mut restored = CsvDocument::open(&path, "csv").unwrap();
-        restored.restore(&path, &draft).unwrap();
+        restored.restore_format(&path, &draft).unwrap();
         restored.grid.active = (3, 3);
         restored.load_input();
         restored.input = "已补齐".into();

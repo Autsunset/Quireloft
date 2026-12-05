@@ -3,6 +3,8 @@ use roxmltree::Node;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 
+const SEPARATOR_ID_BASE: usize = 1 << 31;
+
 fn val<'a>(node: Node<'a, '_>, tag: &str) -> Option<&'a str> {
     child(node, tag).and_then(|n| attr(n, "val"))
 }
@@ -137,6 +139,7 @@ pub struct Word {
     pub paper: Value,
     pub margins: Value,
     slots: Vec<Slot>,
+    separators: Vec<Slot>,
     pub images: HashMap<String, String>,
 }
 struct Reader<'a> {
@@ -144,9 +147,11 @@ struct Reader<'a> {
     styles: HashMap<String, Value>,
     rels: &'a HashMap<String, Link>,
     slots: Vec<Slot>,
+    separators: Vec<Slot>,
     numbering: Numbering,
     part: usize,
     slot_offset: usize,
+    separator_offset: usize,
 }
 
 #[derive(Clone)]
@@ -291,7 +296,7 @@ impl Numbering {
     }
 }
 impl Reader<'_> {
-    fn slot(&mut self, node: Node<'_, '_>, empty: bool) -> usize {
+    fn slot(&mut self, node: Node<'_, '_>, empty: bool, separator: bool) -> usize {
         let range = node.range();
         let name = self.source[range.clone()]
             .trim_start_matches('<')
@@ -302,14 +307,21 @@ impl Reader<'_> {
             .split_once(':')
             .map(|(p, _)| format!("{p}:"))
             .unwrap_or_default();
-        self.slots.push(Slot {
+        let slot = Slot {
             from: range.start,
             to: range.end,
             prefix,
             empty_paragraph: empty,
             part: self.part,
-        });
-        self.slot_offset + self.slots.len() - 1
+        };
+        if separator {
+            self.separators.push(slot);
+            // Text slots keep their original numbering for existing drafts.
+            SEPARATOR_ID_BASE + self.separator_offset + self.separators.len() - 1
+        } else {
+            self.slots.push(slot);
+            self.slot_offset + self.slots.len() - 1
+        }
     }
     fn paragraph(&mut self, p: Node<'_, '_>) -> Value {
         let props = child(p, "pPr");
@@ -354,13 +366,13 @@ impl Reader<'_> {
             for n in r.children().filter(Node::is_element) {
                 let span = match n.tag_name().name() {
                     "t" => {
-                        json!({"id":self.slot(n,false),"text":n.text().unwrap_or(""),"style":rs})
+                        json!({"id":self.slot(n,false,false),"text":n.text().unwrap_or(""),"style":rs})
                     }
-                    "tab" => json!({"type":"tab"}),
-                    "cr" => json!({"type":"break"}),
+                    "tab" => json!({"type":"tab", "editId":self.slot(n,false,true), "style":rs}),
+                    "cr" => json!({"type":"break", "editId":self.slot(n,false,true), "style":rs}),
                     "br" if attr(n, "type") == Some("page") => json!({"type":"page"}),
                     "lastRenderedPageBreak" => json!({"type":"page"}),
-                    "br" => json!({"type":"break"}),
+                    "br" => json!({"type":"break", "editId":self.slot(n,false,true), "style":rs}),
                     "drawing" | "pict" => {
                         let target = n
                             .descendants()
@@ -387,7 +399,7 @@ impl Reader<'_> {
             }
         }
         if !spans.iter().any(|s| s.get("text").is_some()) {
-            spans.push(json!({"id": self.slot(p,true), "text":""}));
+            spans.push(json!({"id": self.slot(p,true,false), "text":""}));
         }
         let next_page = props
             .and_then(|n| child(n, "sectPr"))
@@ -406,7 +418,9 @@ impl Reader<'_> {
                 "tbl" => {
                     let grid: Vec<_> = child(node, "tblGrid")
                         .into_iter()
-                        .flat_map(|grid| grid.children().filter(|cell| cell.has_tag_name("gridCol")))
+                        .flat_map(|grid| {
+                            grid.children().filter(|cell| cell.has_tag_name("gridCol"))
+                        })
                         .map(|cell| number(attr(cell, "w"), 20.0))
                         .collect();
                     let mut rows: Vec<Vec<Value>> = Vec::new();
@@ -501,12 +515,15 @@ impl Word {
             styles: styles.clone(),
             rels: &rels,
             slots: Vec::new(),
+            separators: Vec::new(),
             numbering: Numbering::read(archive, &rels)?,
             part: 0,
             slot_offset: 0,
+            separator_offset: 0,
         };
         let blocks = reader.blocks(body, 0);
         let mut slots = reader.slots;
+        let mut separators = reader.separators;
         let mut images: HashMap<_, _> = rels
             .iter()
             .filter(|(_, r)| r.kind == "image")
@@ -544,12 +561,15 @@ impl Word {
                     styles: styles.clone(),
                     rels: &links,
                     slots: vec![],
+                    separators: vec![],
                     numbering: Numbering::default(),
                     part,
                     slot_offset: slots.len(),
+                    separator_offset: separators.len(),
                 };
                 let values = json!(reader.blocks(sub.root_element(), 0));
                 slots.extend(reader.slots);
+                separators.extend(reader.separators);
                 images.extend(
                     links
                         .into_iter()
@@ -570,9 +590,18 @@ impl Word {
             paper,
             margins,
             slots,
+            separators,
             images,
         })
     }
+    fn edit_slot(&self, id: usize) -> Option<&Slot> {
+        if let Some(index) = id.checked_sub(SEPARATOR_ID_BASE) {
+            self.separators.get(index)
+        } else {
+            self.slots.get(id)
+        }
+    }
+
     pub fn write(
         &self,
         changes: &BTreeMap<usize, String>,
@@ -587,7 +616,7 @@ impl Word {
                 .chain(formats.keys())
                 .chain(paragraphs.keys())
             {
-                let slot = self.slots.get(*id).ok_or("Word 格式位置无效。")?;
+                let slot = self.edit_slot(*id).ok_or("Word 格式位置无效。")?;
                 targets.entry(slot.part).or_default().insert(slot.from, *id);
             }
             for (part, slots) in targets {
@@ -599,7 +628,7 @@ impl Word {
         }
         let mut edits: BTreeMap<usize, Vec<(usize, usize, String)>> = BTreeMap::new();
         for (id, value) in changes {
-            let slot = self.slots.get(*id).ok_or("Word 文本位置无效。")?;
+            let slot = self.edit_slot(*id).ok_or("Word 文本位置无效。")?;
             let p = &slot.prefix;
             let text = text_elements(p, value);
             let content = if slot.empty_paragraph {

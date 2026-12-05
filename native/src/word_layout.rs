@@ -208,7 +208,10 @@ fn paragraph_height(
     let mut line_height = base * leading;
     let mut height = 5. + points("before") + points("after");
     for span in spans {
-        let id = span["id"].as_u64().map(|n| n as usize);
+        let id = span["id"]
+            .as_u64()
+            .or_else(|| span["editId"].as_u64())
+            .map(|n| n as usize);
         let font = id
             .and_then(|id| edits.formats.get(&id))
             .into_iter()
@@ -220,14 +223,15 @@ fn paragraph_height(
             let w = span["width"].as_f64().unwrap_or(160.).max(1.) as f32;
             let h = span["height"].as_f64().unwrap_or(100.).max(1.) as f32;
             height += h * (width / w).min(1.);
-        } else if span["type"] == "break" {
-            height += line_height;
-            line = 0.;
-            line_height = base * leading;
         } else if let Some(text) = id
             .and_then(|id| edits.text.get(&id))
             .map(String::as_str)
             .or(span["text"].as_str())
+            .or(match span["type"].as_str() {
+                Some("break") => Some("\n"),
+                Some("tab") => Some("\t"),
+                _ => None,
+            })
         {
             for char in text.chars() {
                 if char == '\n' {

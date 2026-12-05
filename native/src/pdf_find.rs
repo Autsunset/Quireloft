@@ -208,15 +208,10 @@ impl PdfFind {
     }
 
     fn controls(&mut self, ui: &mut Ui<'_>) -> Option<bool> {
+        if !self.open {
+            return None;
+        }
         let action = ui.row().w_fill().px(16).py(5).gap(6).children(|ui| {
-            if !self.open {
-                if ui.button("查找").small().ghost().clicked() {
-                    self.open = true;
-                    self.focus = true;
-                    ui.request_repaint();
-                }
-                return None;
-            }
             let input = ui
                 .text_input(&mut self.query)
                 .w_fill()

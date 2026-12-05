@@ -1,3 +1,4 @@
+use crate::document_zoom::ZoomAction;
 use crate::files::{write_new, write_new_with, FileVersion};
 use crate::preview::Pixels;
 use cpui::{Color, Frame, Key, Rect, Sizing, Ui, Waker};
@@ -282,6 +283,10 @@ impl ScientificTiff {
         self.measuring = Some(receive);
     }
 
+    pub fn zoom_level(&self) -> f32 {
+        self.zoom
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui<'_>,
@@ -289,6 +294,7 @@ impl ScientificTiff {
         path: &Path,
         version: &FileVersion,
         status: &mut String,
+        zoom: Option<ZoomAction>,
     ) {
         self.poll();
         if let Some(receiver) = &self.measuring {
@@ -315,6 +321,19 @@ impl ScientificTiff {
             .aria_label("TIFF 测量区域")
             .revision(self.revision)
             .response();
+        if let Some(action) = zoom {
+            let area = response.rect();
+            let next = action.scale(self.zoom, 0.1, 32.0);
+            let pan = action.pan(
+                self.pan,
+                (area.x + area.w / 2.0, area.y + area.h / 2.0),
+                next / self.zoom,
+            );
+            if (self.zoom, self.pan) != (next, pan) {
+                (self.zoom, self.pan) = (next, pan);
+                self.redraw(ui);
+            }
+        }
         ui.grab(&response);
         let image_ready = self.pending.is_none() && self.image.is_some();
         let pointer = ui.pointer();

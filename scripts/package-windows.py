@@ -94,7 +94,7 @@ def notices(target):
     for text, labels in sorted(texts.items(), key=lambda item: (sorted(item[1]), item[0])):
         lines.extend(["", "=" * 64, ", ".join(sorted(labels)), "", text])
     lines.extend(["", (ROOT / "pdf/assets/NOTICES.txt").read_text(encoding="utf-8")])
-    for name in ("Geist", "JetBrainsMono"):
+    for name in ("Geist", "JetBrainsMono", "NotoSansSC"):
         license_file = NATIVE / "assets/fonts" / f"OFL-{name}.txt"
         lines.extend(["", "=" * 64, name, "", license_file.read_text(encoding="utf-8").strip()])
     return "\n".join(lines)

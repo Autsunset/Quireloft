@@ -30,6 +30,7 @@ pub struct Grid {
     pub selection: Range,
     pub left: u32,
     viewport: Rect,
+    zoom: f32,
     anchor: Range,
     extent: Range,
     dragging: bool,
@@ -46,6 +47,7 @@ impl Default for Grid {
             selection: Range::between((1, 1), (1, 1)),
             left: 1,
             viewport: Rect::default(),
+            zoom: 1.0,
             anchor: Range::between((1, 1), (1, 1)),
             extent: Range::between((1, 1), (1, 1)),
             dragging: false,
@@ -58,8 +60,28 @@ impl Default for Grid {
 }
 
 impl Grid {
+    pub fn set_zoom(&mut self, zoom: f32) {
+        if self.zoom != zoom {
+            self.zoom = zoom;
+            self.reveal = Some((self.active.0, false));
+        }
+    }
+
+    fn row_height(&self) -> f32 {
+        ROW_HEIGHT * self.zoom
+    }
+    fn col_width(&self) -> f32 {
+        COL_WIDTH * self.zoom
+    }
+    fn row_header(&self) -> f32 {
+        ROW_HEADER * self.zoom
+    }
+    fn col_header(&self) -> f32 {
+        COL_HEADER * self.zoom
+    }
+
     pub fn workbook_size(&self, (rows, cols): Position) -> Position {
-        let screen = (self.viewport.w / COL_WIDTH).ceil() as u32;
+        let screen = (self.viewport.w / self.col_width()).ceil() as u32;
         (
             rows.saturating_add(12).clamp(36, MAX_ROWS),
             cols.saturating_add(screen).clamp(26, MAX_COLS),
@@ -67,7 +89,7 @@ impl Grid {
     }
 
     pub fn left_limit(&self, cols: u32) -> u32 {
-        let visible = ((self.viewport.w - ROW_HEADER) / COL_WIDTH).floor() as u32;
+        let visible = ((self.viewport.w - self.row_header()) / self.col_width()).floor() as u32;
         cols.saturating_sub(visible.max(1) - 1).max(1)
     }
 
@@ -79,7 +101,7 @@ impl Grid {
         content_revision: u64,
         mut bounds: impl FnMut(Position) -> Range,
     ) -> (Response, Option<Position>) {
-        let grid_height = COL_HEADER + rows as f32 * ROW_HEIGHT;
+        let grid_height = self.col_header() + rows as f32 * self.row_height();
         let reveal = self.reveal.take();
         let revision = self.paint_revision((rows, cols), content_revision);
         let (response, area) = ui.column().fill().children_with_response(|ui| {
@@ -103,9 +125,9 @@ impl Grid {
                         .response();
                     if let Some((row, toward_top)) = reveal {
                         // Show the target row below the fixed column header when scrolling upward.
-                        let mut y = (row - 1) as f32 * ROW_HEIGHT;
+                        let mut y = (row - 1) as f32 * self.row_height();
                         if !toward_top {
-                            y += COL_HEADER + ROW_HEIGHT - 1.0;
+                            y += self.col_header() + self.row_height() - 1.0;
                         }
                         let marker = ui
                             .column()
@@ -135,7 +157,7 @@ impl Grid {
         }
         let hit = pointer.filter(|_| !canceled).and_then(|(x, y)| {
             let in_cells = body.contains(x, y)
-                && x < body.x + (cols.saturating_sub(self.left) + 1) as f32 * COL_WIDTH
+                && x < body.x + (cols.saturating_sub(self.left) + 1) as f32 * self.col_width()
                 && y < rect.y + grid_height;
             if body.w >= 1.0 && body.h >= 1.0 && (in_cells || self.dragging) {
                 let x = x.clamp(body.x, body.right() - 0.01);
@@ -242,7 +264,7 @@ impl Grid {
                 if edge.0 < visible.first.0 || edge.0 > visible.last.0 {
                     self.reveal = Some((edge.0, edge.0 < visible.first.0));
                 }
-                let full_cols = (body.w / COL_WIDTH).floor().max(1.0) as u32;
+                let full_cols = (body.w / self.col_width()).floor().max(1.0) as u32;
                 self.left = self
                     .left
                     .clamp(edge.1.saturating_sub(full_cols - 1).max(1), edge.1);
@@ -275,6 +297,7 @@ impl Grid {
             self.active,
             self.selection,
             self.left,
+            self.zoom.to_bits(),
             [
                 self.viewport.x,
                 self.viewport.y,
@@ -300,7 +323,7 @@ impl Grid {
 
     pub fn reveal_cell(&mut self, point: Position, cols: u32) {
         self.reveal = Some((point.0, point.0 < self.first_visible_row));
-        let visible = (self.body().w / COL_WIDTH).floor().max(1.0) as u32;
+        let visible = (self.body().w / self.col_width()).floor().max(1.0) as u32;
         self.left = self
             .left
             .clamp(point.1.saturating_sub(visible - 1).max(1), point.1);
@@ -309,17 +332,17 @@ impl Grid {
 
     fn body(&self) -> Rect {
         Rect::new(
-            self.viewport.x + ROW_HEADER,
-            self.viewport.y + COL_HEADER,
-            (self.viewport.w - ROW_HEADER).max(0.0),
-            (self.viewport.h - COL_HEADER).max(0.0),
+            self.viewport.x + self.row_header(),
+            self.viewport.y + self.col_header(),
+            (self.viewport.w - self.row_header()).max(0.0),
+            (self.viewport.h - self.col_header()).max(0.0),
         )
     }
 
     fn point(&self, rect: Rect, x: f32, y: f32, rows: u32, cols: u32) -> Position {
         (
-            (((y - rect.y - COL_HEADER) / ROW_HEIGHT) as u32 + 1).min(rows),
-            (((x - self.body().x) / COL_WIDTH) as u32 + self.left).min(cols),
+            (((y - rect.y - self.col_header()) / self.row_height()) as u32 + 1).min(rows),
+            (((x - self.body().x) / self.col_width()) as u32 + self.left).min(cols),
         )
     }
 
@@ -339,7 +362,7 @@ impl Grid {
         row_offset: u64,
         cell_at: impl Fn(Position) -> (Range, Option<Content<'a>>),
     ) {
-        if self.viewport.w <= ROW_HEADER || self.viewport.h <= COL_HEADER {
+        if self.viewport.w <= self.row_header() || self.viewport.h <= self.col_header() {
             return;
         }
         frame.rect(self.viewport, SURFACE);
@@ -363,10 +386,12 @@ impl Grid {
                         bounds.first.0.max(visible.first.0),
                         bounds.first.1.max(visible.first.1),
                     );
-                    let y = rect.y + COL_HEADER + (start.0 - 1) as f32 * ROW_HEIGHT;
-                    let x = self.body().x + (start.1 - self.left) as f32 * COL_WIDTH;
-                    let w = (bounds.last.1.min(visible.last.1) - start.1 + 1) as f32 * COL_WIDTH;
-                    let h = (bounds.last.0.min(visible.last.0) - start.0 + 1) as f32 * ROW_HEIGHT;
+                    let y = rect.y + self.col_header() + (start.0 - 1) as f32 * self.row_height();
+                    let x = self.body().x + (start.1 - self.left) as f32 * self.col_width();
+                    let w =
+                        (bounds.last.1.min(visible.last.1) - start.1 + 1) as f32 * self.col_width();
+                    let h = (bounds.last.0.min(visible.last.0) - start.0 + 1) as f32
+                        * self.row_height();
                     let box_rect = Rect::new(x, y, w, h);
                     let fill = cell.and_then(|cell| color(&cell.fill)).unwrap_or(SURFACE);
                     frame.rect(box_rect, fill);
@@ -380,8 +405,8 @@ impl Grid {
                         for (index, line) in value.lines().take(2).enumerate() {
                             let (line, _) = line.split_at(line.floor_char_boundary(512));
                             frame.text(
-                                Font::ui(14.0),
-                                (text_box.x, y + 16.0 + index as f32 * 16.0),
+                                Font::ui(14.0 * self.zoom),
+                                (text_box.x, y + (16.0 + index as f32 * 16.0) * self.zoom),
                                 line,
                                 INK,
                                 text_box,
@@ -390,7 +415,8 @@ impl Grid {
                     } else if let Some(cell) = cell {
                         let size = cell
                             .size
-                            .map_or(14.0, |pt| (pt as f32 * 4.0 / 3.0).clamp(1.0, 534.0));
+                            .map_or(14.0, |pt| (pt as f32 * 4.0 / 3.0).clamp(1.0, 534.0))
+                            * self.zoom;
                         let mut font = if cell.font.as_deref().is_some_and(|family| {
                             ["Consolas", "Courier", "Courier New", "monospace"]
                                 .iter()
@@ -458,10 +484,10 @@ impl Grid {
             return;
         }
         let body = self.body();
-        let left = body.x + (range.first.1 as f32 - self.left as f32) * COL_WIDTH;
-        let right = body.x + (range.last.1 as f32 - self.left as f32 + 1.) * COL_WIDTH;
-        let top = rect.y + COL_HEADER + (range.first.0 - 1) as f32 * ROW_HEIGHT;
-        let bottom = rect.y + COL_HEADER + range.last.0 as f32 * ROW_HEIGHT;
+        let left = body.x + (range.first.1 as f32 - self.left as f32) * self.col_width();
+        let right = body.x + (range.last.1 as f32 - self.left as f32 + 1.) * self.col_width();
+        let top = rect.y + self.col_header() + (range.first.0 - 1) as f32 * self.row_height();
+        let bottom = rect.y + self.col_header() + range.last.0 as f32 * self.row_height();
         frame.within(body, |frame| {
             outline(frame, Rect::new(left, top, right - left, bottom - top))
         });
@@ -469,35 +495,42 @@ impl Grid {
 
     fn headers(&self, frame: &mut Frame<'_>, rect: Rect, visible: Range, row_offset: u64) {
         let area = self.viewport;
-        let rows = Rect::new(area.x, area.y + COL_HEADER, ROW_HEADER, area.h - COL_HEADER);
-        let columns = Rect::new(area.x, area.y, area.w, COL_HEADER);
+        let rows = Rect::new(
+            area.x,
+            area.y + self.col_header(),
+            self.row_header(),
+            area.h - self.col_header(),
+        );
+        let columns = Rect::new(area.x, area.y, area.w, self.col_header());
         frame.rect(rows, HEADER);
         frame.within(rows, |frame| {
             for row in visible.first.0..=visible.last.0 {
-                let y = rect.y + COL_HEADER + (row - 1) as f32 * ROW_HEIGHT;
-                let cell = Rect::new(area.x, y, ROW_HEADER, ROW_HEIGHT);
+                let y = rect.y + self.col_header() + (row - 1) as f32 * self.row_height();
+                let cell = Rect::new(area.x, y, self.row_header(), self.row_height());
                 let selected = (self.selection.first.0..=self.selection.last.0).contains(&row);
                 header(
                     frame,
                     cell,
                     &(row_offset + u64::from(row)).to_string(),
                     selected,
+                    self.zoom,
                 );
             }
         });
         frame.rect(columns, HEADER);
         frame.within(columns, |frame| {
             for col in visible.first.1..=visible.last.1 {
-                let x = area.x + ROW_HEADER + (col - self.left) as f32 * COL_WIDTH;
-                let cell = Rect::new(x, area.y, COL_WIDTH, COL_HEADER);
+                let x = area.x + self.row_header() + (col - self.left) as f32 * self.col_width();
+                let cell = Rect::new(x, area.y, self.col_width(), self.col_header());
                 let selected = (self.selection.first.1..=self.selection.last.1).contains(&col);
-                header(frame, cell, &column_label(col), selected);
+                header(frame, cell, &column_label(col), selected, self.zoom);
             }
             header(
                 frame,
-                Rect::new(area.x, area.y, ROW_HEADER, COL_HEADER),
+                Rect::new(area.x, area.y, self.row_header(), self.col_header()),
                 "",
                 false,
+                self.zoom,
             );
         });
     }
@@ -526,17 +559,20 @@ fn outline(frame: &mut Frame<'_>, r: Rect) {
     frame.rect(Rect::new(r.right() - 2.0, r.y, 2.0, r.h), ACCENT);
 }
 
-fn header(frame: &mut Frame<'_>, cell: Rect, label: &str, selected: bool) {
+fn header(frame: &mut Frame<'_>, cell: Rect, label: &str, selected: bool, zoom: f32) {
     if selected {
         frame.rect(cell, SELECTED);
     }
     frame.rect(Rect::new(cell.x, cell.bottom() - 1.0, cell.w, 1.0), GRID);
     frame.rect(Rect::new(cell.right() - 1.0, cell.y, 1.0, cell.h), GRID);
-    let font = Font::ui(13.0);
+    let font = Font::ui(13.0 * zoom);
     let width = frame.measure(font, label);
     frame.text(
         font,
-        (cell.x + (cell.w - width) / 2.0, cell.y + cell.h / 2.0 + 4.5),
+        (
+            cell.x + (cell.w - width) / 2.0,
+            cell.y + cell.h / 2.0 + 4.5 * zoom,
+        ),
         label,
         MUTED,
         cell,

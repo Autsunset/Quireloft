@@ -3,6 +3,8 @@
 mod app_icon;
 mod cad_document;
 mod csv_document;
+mod document_controls;
+mod document_zoom;
 mod encoding;
 mod files;
 mod grid;
@@ -34,14 +36,18 @@ mod tiff_document;
 mod update;
 #[cfg(windows)]
 mod windows_window;
+mod word_editor;
 mod word_layout;
 mod workbook;
 mod workspace;
 mod workspace_view;
 
 use cad_document::CadDocument;
-use cpui::{App, Bitmap, FileDialog, Frame, IconName, Key, Options, Rect, Shortcut, Ui, Window};
+use cpui::{
+    App, Bitmap, CursorIcon, FileDialog, Frame, IconName, Key, Options, Rect, Shortcut, Ui, Window,
+};
 use csv_document::CsvDocument;
+use document_zoom::ZoomAction;
 use files::{FileVersion, SaveTarget};
 use library::Library;
 use office_document::OfficeDocument;
@@ -59,6 +65,15 @@ use tiff_document::ScientificTiff;
 use workspace::{Axis, Pane, Side, Workspace};
 use workspace_view::Docking;
 
+const SETTINGS: &str = "settings";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SettingsPage {
+    Appearance,
+    #[default]
+    About,
+}
+
 const WINDOW_TITLE: &str = "页间 · Quireloft Native";
 
 enum Document {
@@ -74,6 +89,8 @@ enum Document {
 }
 
 struct OpenDocument {
+    zoom: f32,
+    zoom_action: Option<ZoomAction>,
     path: PathBuf,
     untitled: bool,
     version: FileVersion,
@@ -125,6 +142,8 @@ impl OpenDocument {
             text.restore(draft)?;
         }
         Ok(Self {
+            zoom: 1.0,
+            zoom_action: None,
             path,
             untitled: true,
             version: FileVersion::default(),
@@ -140,7 +159,9 @@ impl OpenDocument {
             .text_encoding
             .or_else(|| match draft.map(|draft| &draft.changes) {
                 Some(Changes::FormattedText(draft)) => Some(draft.source_encoding),
-                Some(Changes::FormattedPagedText(draft)) => Some(draft.source_encoding),
+                Some(Changes::FormattedPagedText(draft) | Changes::FormattedCsv(draft)) => {
+                    Some(draft.source_encoding)
+                }
                 _ => None,
             });
         let extension = path
@@ -163,7 +184,7 @@ impl OpenDocument {
                 Some(Changes::PagedText(_) | Changes::FormattedPagedText(_)) => {
                     Document::PagedText(PagedText::open_as(&path, encoding)?)
                 }
-                _ => Document::Csv(Box::new(CsvDocument::open(&path, &extension)?)),
+                _ => Document::Csv(Box::new(CsvDocument::open_as(&path, &extension, encoding)?)),
             },
             "docx" | "docm" | "dotx" | "dotm" | "doc" | "dot" | "rtf" | "pptx" | "pptm"
             | "potx" | "potm" | "ppsx" | "ppsm" | "ppt" | "pot" | "pps" | "odt" | "ott" | "odm"
@@ -195,6 +216,8 @@ impl OpenDocument {
         };
         version.check(&path)?;
         Ok(Self {
+            zoom: 1.0,
+            zoom_action: None,
             path,
             untitled: false,
             version,
@@ -327,7 +350,7 @@ impl OpenDocument {
             Document::Workbook(book) => book.can_save(),
             Document::Text(text) => text.editable(),
             Document::PagedText(text) => text.can_save(),
-            Document::Csv(_) => true,
+            Document::Csv(csv) => csv.can_save(),
             Document::Preview(_) | Document::Cad(_) | Document::Tiff(_) | Document::Saving => false,
         }
     }
@@ -348,7 +371,7 @@ impl OpenDocument {
         .then(|| {
             let changes = match &self.content {
                 Document::Workbook(book) => Changes::Workbook(book.draft()),
-                Document::Csv(csv) => Changes::Csv(csv.draft()),
+                Document::Csv(csv) => Changes::FormattedCsv(csv.draft()),
                 Document::Office(office) => Changes::FormattedWord(office.draft()),
                 Document::Text(text) => Changes::FormattedText(text.draft()),
                 Document::PagedText(text) => Changes::FormattedPagedText(text.formatted_draft()),
@@ -377,6 +400,7 @@ impl OpenDocument {
             text_encoding: match &self.content {
                 Document::Text(text) if !text.read_failed() => Some(text.source_encoding()),
                 Document::PagedText(text) if text.can_save() => Some(text.source_encoding()),
+                Document::Csv(csv) => Some(csv.source_encoding()),
                 _ => None,
             },
         }
@@ -441,6 +465,9 @@ impl OpenDocument {
                 text.restore_format(&self.path, draft)
             }
             (Document::Csv(csv), Changes::Csv(edits)) => csv.restore(&self.path, edits),
+            (Document::Csv(csv), Changes::FormattedCsv(edits)) => {
+                csv.restore_format(&self.path, edits)
+            }
             _ => Err("草稿与原件的格式不一致。".into()),
         }
     }
@@ -544,6 +571,8 @@ struct Quireloft {
     docking: Docking,
     picker: picker::Picker,
     reveal_tab: bool,
+    tab_pan: Option<(f32, f32)>,
+    settings_page: SettingsPage,
     workspace_loaded: bool,
     loading_workspace: Option<Receiver<std::io::Result<(Session, Vec<String>)>>>,
     loading: Option<Receiver<(Entry, Result<Opened, String>)>>,
@@ -1194,101 +1223,157 @@ impl Quireloft {
         let reveal = std::mem::take(&mut self.reveal_tab);
         let mut select = None;
         let mut close = None;
-        let (_, strip) = ui
-            .scroll()
-            .flex_row()
-            .w_fill()
-            .h(36)
-            .px(8)
-            .gap(3)
-            .bg(theme.muted)
-            .children_with_response(|ui| {
-                for &index in &self.panes.tabs {
-                    let doc = &self.documents[index];
-                    let active = self.panes.active == Some(index);
-                    let badge = theme::format_badge(&doc.path, doc.untitled, &theme);
-                    let name = doc.filename().to_string_lossy();
-                    let bg = if active {
-                        theme.surface
-                    } else if visible.contains(&index) {
-                        theme.muted.mix(theme.accent, 0.10)
-                    } else {
-                        theme.muted
-                    };
-                    ui.key(&doc.path, |ui| {
-                        let (_, holder) = ui
-                            .row()
-                            .h(32)
-                            .gap(1)
-                            .rounded(6)
-                            .bg(bg)
-                            .border(1, if active { theme.border } else { bg })
-                            .children_with_response(|ui| {
-                                let response = ui.stack().w(142).h(26).children(|ui| {
-                                    let button = ui
-                                        .button("")
-                                        .small()
-                                        .ghost()
-                                        .w_fill()
-                                        .aria_label(&*name)
-                                        .response();
-                                    ui.row().h(26).w_fill().px(8).gap(6).children(|ui| {
-                                        if doc.dirty() || doc.saving.is_some() {
-                                            ui.row()
-                                                .w(7)
-                                                .h(7)
-                                                .rounded(4)
-                                                .bg(theme.warning)
-                                                .children(|_| {});
-                                        } else {
-                                            ui.icon(IconName::FileText)
-                                                .size(14)
-                                                .text_color(badge.fg);
+        let overflow = self.panes.tabs.len() as f32 * 176.0 + 16.0 > ui.window_size().0;
+        let (handle, strip, viewport) = ui.row().w_fill().h(36).bg(theme.muted).children(|ui| {
+            let handle = overflow.then(|| {
+                ui.button("拖动浏览标签")
+                    .small()
+                    .ghost()
+                    .icon(IconName::GripHorizontal)
+                    .icon_only()
+                    .tooltip("按住左右拖动，浏览打开的标签")
+                    .response()
+            });
+            let ((_, strip), viewport) = ui.column().fill().children_with_response(|ui| {
+                ui.scroll()
+                    .flex_row()
+                    .w_fill()
+                    .h(36)
+                    .px(8)
+                    .gap(3)
+                    .bg(theme.muted)
+                    .children_with_response(|ui| {
+                        for &index in &self.panes.tabs {
+                            let doc = &self.documents[index];
+                            let active = self.panes.active == Some(index);
+                            let badge = theme::format_badge(&doc.path, doc.untitled, &theme);
+                            let name = doc.filename().to_string_lossy();
+                            let bg = if active {
+                                theme.muted.mix(theme.accent, 0.15)
+                            } else if visible.contains(&index) {
+                                theme.muted.mix(theme.accent, 0.10)
+                            } else {
+                                theme.muted
+                            };
+                            ui.key(&doc.path, |ui| {
+                                let (_, holder) = ui
+                                    .row()
+                                    .h(30)
+                                    .gap(0)
+                                    .rounded(6)
+                                    .bg(bg)
+                                    .border(1, bg)
+                                    .children_with_response(|ui| {
+                                        let response = ui.stack().w(142).h(26).children(|ui| {
+                                            let button = ui
+                                                .button("")
+                                                .small()
+                                                .ghost()
+                                                .w_fill()
+                                                .aria_label(&*name)
+                                                .response();
+                                            ui.row().h(26).w_fill().px(8).gap(6).children(|ui| {
+                                                if doc.dirty() || doc.saving.is_some() {
+                                                    ui.row()
+                                                        .w(7)
+                                                        .h(7)
+                                                        .rounded(4)
+                                                        .bg(theme.warning)
+                                                        .children(|_| {});
+                                                } else {
+                                                    ui.icon(theme::file_icon(&badge.label))
+                                                        .size(14)
+                                                        .text_color(badge.fg);
+                                                }
+                                                let label =
+                                                    ui.text(&*name).text_sm().w_fill().truncate();
+                                                if active {
+                                                    label.font_semibold();
+                                                } else {
+                                                    label.muted();
+                                                }
+                                            });
+                                            button
+                                        });
+                                        self.docking.begin(ui, &response, index, false);
+                                        if reveal
+                                            && active
+                                            && self.tab_pan.is_none()
+                                            && !self.docking.moving(ui)
+                                        {
+                                            ui.scroll_into_view(&response);
                                         }
-                                        let label = ui.text(&*name).text_sm().w_fill().truncate();
-                                        if active {
-                                            label.font_semibold();
-                                        } else {
-                                            label.muted();
+                                        if response.hovered() && !ui.input().down {
+                                            ui.tooltip(&response, doc.path.display());
+                                        }
+                                        if response.clicked() && !self.docking.moving(ui) {
+                                            select = Some(index);
+                                        }
+                                        let label = format!("关闭 {name}");
+                                        let dismiss = ui
+                                            .button(&label)
+                                            .small()
+                                            .ghost()
+                                            .icon(IconName::Close)
+                                            .icon_only()
+                                            .tooltip(&label)
+                                            .disabled(doc.saving.is_some())
+                                            .response();
+                                        if response.middle_clicked()
+                                            || dismiss.middle_clicked()
+                                            || dismiss.clicked()
+                                        {
+                                            close = Some(index);
                                         }
                                     });
-                                    button
-                                });
-                                self.docking.begin(ui, &response, index, false);
-                                if reveal && active && !self.docking.moving(ui) {
-                                    ui.scroll_into_view(&response);
-                                }
-                                if response.hovered() && !ui.input().down {
-                                    ui.tooltip(&response, doc.path.display());
-                                }
-                                if response.clicked() && !self.docking.moving(ui) {
-                                    select = Some(index);
-                                }
-                                let label = format!("关闭 {name}");
-                                let dismiss = ui
-                                    .button(&label)
-                                    .small()
-                                    .ghost()
-                                    .icon(IconName::Close)
-                                    .icon_only()
-                                    .tooltip(&label)
-                                    .disabled(doc.saving.is_some())
-                                    .response();
-                                if response.middle_clicked()
-                                    || dismiss.middle_clicked()
-                                    || dismiss.clicked()
-                                {
+                                self.docking.tabs.push((index, holder.rect()));
+                                if holder.middle_clicked() {
                                     close = Some(index);
                                 }
+                                if !active {
+                                    ui.row().w(1).h(14).bg(theme.border).children(|_| {});
+                                }
                             });
-                        self.docking.tabs.push((index, holder.rect()));
-                        if holder.middle_clicked() {
-                            close = Some(index);
                         }
-                    });
-                }
+                    })
             });
-        self.docking.strip = strip.rect();
+            (handle, strip, viewport.rect())
+        });
+        self.docking.strip = viewport;
+        let offset = ui.scroll_offset(&strip);
+        if let Some(handle) = &handle {
+            ui.grab(handle);
+            if ui.input().pressed && handle.pressed() {
+                self.tab_pan = ui.pointer().map(|(x, _)| (x, offset));
+            }
+            if handle.hovered() {
+                ui.set_cursor(CursorIcon::Grab);
+            }
+        }
+        if ui.input().cancel || !ui.input().down {
+            self.tab_pan = None;
+        }
+        if let Some(((start, offset), (x, _))) = self.tab_pan.zip(ui.pointer()) {
+            ui.set_cursor(CursorIcon::Grabbing);
+            ui.set_scroll_offset(&strip, offset + start - x);
+        } else if self.docking.moving(ui) && ui.input().down {
+            if let Some((x, _)) = ui.pointer().filter(|&(x, y)| viewport.contains(x, y)) {
+                let rect = viewport;
+                let edge = 28.0;
+                let delta = if x < rect.x + edge {
+                    -12.0 * (rect.x + edge - x) / edge
+                } else {
+                    12.0 * ((x + edge - rect.x - rect.w) / edge).max(0.0)
+                };
+                let right = self.docking.tabs.last().map_or(0.0, |(_, r)| r.x + r.w);
+                if (delta < 0.0 && offset > 0.0)
+                    || (delta > 0.0 && right + 8.0 > rect.x + rect.w + 0.5)
+                {
+                    ui.set_scroll_offset(&strip, offset + delta);
+                    ui.request_repaint_after(std::time::Duration::from_millis(16));
+                }
+            }
+        }
         ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
         if let Some(index) = select {
             self.select_tab(index);
@@ -1507,8 +1592,9 @@ impl Quireloft {
 
     fn document_toolbar(&mut self, ui: &mut Ui<'_>, active: usize) {
         let theme = ui.theme();
-        let doc = &self.documents[active];
-        let name = doc.filename().to_string_lossy();
+        let can_split = self.documents.len() > 1;
+        let doc = &mut self.documents[active];
+        let name = doc.filename().to_string_lossy().into_owned();
         let badge = theme::format_badge(&doc.path, doc.untitled, &theme);
         let pdf = doc.can_export_pdf();
         let can_print = matches!(doc.content, Document::Preview(_) | Document::Tiff(_));
@@ -1577,12 +1663,12 @@ impl Quireloft {
                         .disabled(self.pdf_export.is_some())
                         .clicked();
                 let mut split = None;
-                if self.documents.len() > 1 {
+                if can_split {
                     let horizontal = ui
                         .button("左右分屏")
                         .small()
                         .ghost()
-                        .icon(IconName::SplitView)
+                        .icon(IconName::PanelRight)
                         .icon_only()
                         .tooltip("左右分屏 · 也可拖动标签到窗格边缘")
                         .disabled(candidate.is_none())
@@ -1591,7 +1677,7 @@ impl Quireloft {
                         .button("上下分屏")
                         .small()
                         .ghost()
-                        .icon(IconName::SingleColumn)
+                        .icon(IconName::PanelBottom)
                         .icon_only()
                         .tooltip("上下分屏 · 也可拖动标签到窗格边缘")
                         .disabled(candidate.is_none())
@@ -1604,6 +1690,12 @@ impl Quireloft {
                         });
                     }
                 }
+                ui.key(("view-mode", active), |ui| match &mut doc.content {
+                    Document::Text(text) => text.view_controls(ui),
+                    Document::Csv(csv) => csv.view_controls(ui),
+                    Document::Office(office) => office.view_controls(ui),
+                    _ => {}
+                });
                 (copy, print, merge, export, split)
             });
         ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
@@ -1643,6 +1735,7 @@ impl Quireloft {
             docking: &mut self.docking,
             focus: self.panes.active.unwrap_or(active),
             find: ui.shortcut_pressed(Shortcut::command('f')),
+            reset_zoom: ui.shortcut_pressed(Shortcut::command('0')),
             zoomed: self.panes.zoomed,
             multiple: matches!(self.panes.root, Some(Pane::Split { .. })),
             action: None,
@@ -1687,6 +1780,7 @@ struct PaneView<'a> {
     docking: &'a mut Docking,
     focus: usize,
     find: bool,
+    reset_zoom: bool,
     zoomed: bool,
     multiple: bool,
     action: Option<PaneAction>,
@@ -1804,18 +1898,218 @@ impl PaneView<'_> {
                     };
                     ui.row().w_fill().h(1).bg(line).children(|_| {});
                 }
-                document_ui(
-                    ui,
-                    index,
-                    &mut self.documents[index],
-                    self.status,
-                    self.find && focused,
-                );
+                let doc = &mut self.documents[index];
+                let pending = doc.zoom_action.take();
+                let zoom_action = if self.reset_zoom && focused {
+                    Some(ZoomAction::Reset)
+                } else {
+                    pending
+                };
+                if let Some(action) = zoom_action {
+                    doc.zoom = action.scale(doc.zoom, 0.5, 3.0);
+                }
+                let (_, body) = ui.column().fill().children_with_response(|ui| {
+                    document_ui(
+                        ui,
+                        index,
+                        doc,
+                        self.status,
+                        self.find && focused,
+                        zoom_action,
+                    );
+                });
+                if let Some(mut pinch) = ui.pinch_on(&body) {
+                    let area = body.rect();
+                    pinch.center.0 += area.x;
+                    pinch.center.1 += area.y;
+                    doc.zoom_action = Some(ZoomAction::Pinch(pinch));
+                    ui.request_repaint();
+                }
             });
         self.docking.panes.push((index, pane.rect()));
         if self.action.is_none() && ui.input().pressed && pane.pressed() && !focused {
             self.action = Some(PaneAction::Focus(index));
         }
+    }
+}
+
+impl Quireloft {
+    fn status_bar(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
+        ui.row()
+            .w_fill()
+            .h(28)
+            .px(8)
+            .gap(4)
+            .bg(theme.muted)
+            .children(|ui| {
+                let status = if self.status.is_empty() {
+                    self.panes
+                        .active
+                        .and_then(|index| match &self.documents[index].content {
+                            Document::Text(text) => text.status(),
+                            _ => None,
+                        })
+                        .unwrap_or("")
+                } else {
+                    self.status.as_str()
+                };
+                let response = ui
+                    .text(status)
+                    .text_sm()
+                    .muted()
+                    .truncate()
+                    .w_fill()
+                    .response();
+                if response.hovered() && !status.is_empty() {
+                    ui.tooltip(&response, status);
+                }
+                if let Some(index) = self.panes.active {
+                    let doc = &mut self.documents[index];
+                    let saving = doc.saving.is_some();
+                    ui.key(&doc.path, |ui| {
+                        match &mut doc.content {
+                            Document::Text(text) => text.status_controls(
+                                ui,
+                                (!doc.untitled).then_some(doc.path.as_path()),
+                                &doc.version,
+                                saving,
+                            ),
+                            Document::PagedText(text) => {
+                                text.status_controls(ui, &doc.path, &doc.version, saving)
+                            }
+                            Document::Csv(csv) => csv.status_controls(ui, &doc.path, &doc.version),
+                            _ => {}
+                        }
+                        let zoom = match &doc.content {
+                            Document::Preview(preview) => preview.zoom_level(),
+                            Document::Cad(cad) => cad.zoom_level(),
+                            Document::Tiff(tiff) => tiff.zoom_level(),
+                            _ => doc.zoom,
+                        };
+                        if ui
+                            .button(format_args!("{:.0}%", zoom * 100.0))
+                            .small()
+                            .ghost()
+                            .tooltip("恢复 100% (Ctrl+0)")
+                            .clicked()
+                        {
+                            doc.zoom_action = Some(ZoomAction::Reset);
+                            ui.request_repaint();
+                        }
+                        let badge = theme::format_badge(&doc.path, doc.untitled, &theme);
+                        ui.text(&badge.label).text_sm().muted();
+                    });
+                }
+                let has_update = self.updater.available();
+                let label = if has_update {
+                    "设置 · 有可用更新"
+                } else {
+                    "设置"
+                };
+                if ui
+                    .button("设置")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Gear)
+                    .icon_only()
+                    .tooltip(label)
+                    .clicked()
+                {
+                    if has_update {
+                        self.settings_page = SettingsPage::About;
+                    }
+                    ui.open_dialog(SETTINGS);
+                }
+                if has_update {
+                    ui.row()
+                        .w(5)
+                        .h(5)
+                        .rounded(3)
+                        .bg(theme.accent)
+                        .children(|_| {});
+                }
+            });
+    }
+
+    fn settings(&mut self, ui: &mut Ui<'_>) -> (Option<update::Pending>, bool) {
+        let (mut update, mut restart, mut close) = (None, false, false);
+        let theme = ui.theme();
+        ui.dialog(SETTINGS).title("设置").children(|ui| {
+            ui.row().w_fill().items_start().gap(14).children(|ui| {
+                ui.column()
+                    .w(98)
+                    .p(5)
+                    .gap(4)
+                    .rounded(8)
+                    .bg(theme.muted)
+                    .children(|ui| {
+                        for (page, label, icon) in [
+                            (SettingsPage::Appearance, "外观", IconName::Image),
+                            (SettingsPage::About, "关于", IconName::Info),
+                        ] {
+                            let button = ui.button(label).w_fill().small().icon(icon);
+                            let button = if self.settings_page == page {
+                                button
+                            } else {
+                                button.ghost()
+                            };
+                            if button.clicked() {
+                                self.settings_page = page;
+                                ui.request_repaint();
+                            }
+                        }
+                    });
+                ui.column()
+                    .w_fill()
+                    .gap(12)
+                    .children(|ui| match self.settings_page {
+                        SettingsPage::Appearance => restart = self.app_icon.show(ui),
+                        SettingsPage::About => {
+                            ui.column()
+                                .w_fill()
+                                .items_center()
+                                .gap(6)
+                                .p(14)
+                                .rounded(8)
+                                .bg(theme.muted)
+                                .children(|ui| {
+                                    if let Some(icon) = &self.brand_icon {
+                                        ui.image(icon).size(52, 52).alt("Quireloft");
+                                    }
+                                    ui.heading("页间 Quireloft");
+                                    ui.text(format_args!(
+                                        "版本 {} · {}",
+                                        env!("CARGO_PKG_VERSION"),
+                                        std::env::consts::ARCH
+                                    ))
+                                    .text_sm()
+                                    .muted();
+                                });
+                            ui.column()
+                                .w_fill()
+                                .items_start()
+                                .p(10)
+                                .gap(6)
+                                .rounded(8)
+                                .bg(theme.muted)
+                                .children(|ui| {
+                                    ui.text("软件更新").font_semibold();
+                                    update = self.updater.show(ui);
+                                });
+                        }
+                    });
+            });
+            ui.row().w_fill().children(|ui| {
+                ui.spacer();
+                close = ui.button("完成").small().ghost().clicked();
+            });
+        });
+        if close {
+            ui.close_dialog(SETTINGS);
+        }
+        (update, restart)
     }
 }
 
@@ -1825,27 +2119,25 @@ fn document_ui(
     doc: &mut OpenDocument,
     status: &mut String,
     find_shortcut: bool,
+    zoom_action: Option<ZoomAction>,
 ) {
     let tag = index as u32;
+    let zoom = doc.zoom;
     ui.key(&doc.path, |ui| match &mut doc.content {
         Document::Workbook(book) => {
-            if let Err(error) = book.ui(ui, tag, &doc.version, status, find_shortcut) {
+            if let Err(error) = book.ui(ui, tag, &doc.version, status, find_shortcut, zoom) {
                 *status = error;
             }
         }
-        Document::Csv(csv) => csv.show(ui, tag, &doc.path, &doc.version, status),
-        Document::Text(text) => text.show(
-            ui,
-            (!doc.untitled).then_some(doc.path.as_path()),
-            &doc.version,
-            doc.saving.is_some(),
-            find_shortcut,
-        ),
-        Document::PagedText(text) => text.show(ui, &doc.path, &doc.version, status, find_shortcut),
-        Document::Preview(preview) => preview.show(ui, tag, find_shortcut),
-        Document::Tiff(tiff) => tiff.show(ui, tag, &doc.path, &doc.version, status),
-        Document::Office(office) => office.show(ui, &doc.path, &doc.version, find_shortcut),
-        Document::Cad(cad) => cad.show(ui, tag),
+        Document::Csv(csv) => csv.show(ui, tag, &doc.path, &doc.version, status, zoom),
+        Document::Text(text) => text.show(ui, find_shortcut, zoom),
+        Document::PagedText(text) => {
+            text.show(ui, &doc.path, &doc.version, status, find_shortcut, zoom)
+        }
+        Document::Preview(preview) => preview.show(ui, tag, find_shortcut, zoom_action),
+        Document::Tiff(tiff) => tiff.show(ui, tag, &doc.path, &doc.version, status, zoom_action),
+        Document::Office(office) => office.show(ui, &doc.path, &doc.version, find_shortcut, zoom),
+        Document::Cad(cad) => cad.show(ui, tag, zoom_action),
         Document::Saving => {
             ui.column().fill().center().children(|ui| {
                 ui.text(if doc.saving.is_some() {
@@ -1938,7 +2230,9 @@ impl App for Quireloft {
             self.close = None;
         }
 
-        let mut update = None;
+        self.app_icon.sync_window();
+        self.app_icon.poll(ui);
+        self.updater.poll(ui);
         ui.column().fill().children(|ui| {
             self.toolbar(ui);
             self.workspace(ui);
@@ -1963,20 +2257,9 @@ impl App for Quireloft {
             if released {
                 ui.request_repaint();
             }
-            let theme = ui.theme();
-            ui.row().w_fill().h(1).bg(theme.border).children(|_| {});
-            ui.row()
-                .w_fill()
-                .h(30)
-                .px(10)
-                .gap(5)
-                .bg(theme.muted)
-                .children(|ui| {
-                    ui.text(&self.status).text_sm().muted().truncate().w_fill();
-                    self.app_icon.toolbar(ui);
-                    update = self.updater.show(ui);
-                });
+            self.status_bar(ui);
         });
+        let (update, restart_for_icon) = self.settings(ui);
         if let Some(update) = update {
             // CPUI's programmatic close bypasses close_requested.
             if self.store.is_some()
@@ -1994,7 +2277,7 @@ impl App for Quireloft {
             }
             self.updater.restore(update);
         }
-        if self.app_icon.show(ui) {
+        if restart_for_icon {
             if self.store.is_some()
                 && !self.session_write_failed
                 && self.close_requested(ui.window())

@@ -1,3 +1,4 @@
+use crate::document_zoom::ZoomAction;
 use crate::pdf_find::PdfFind;
 use crate::preview::{scaled_box, Pixels};
 use cpui::{Color, Frame, Rect, Sizing, Ui};
@@ -28,6 +29,7 @@ pub struct PdfView {
     viewport: Rect,
     content: Rect,
     zoom: f32,
+    dpi: f32,
     fit: bool,
     current: usize,
     jump: Option<(usize, Option<[f32; 4]>)>,
@@ -66,6 +68,7 @@ impl PdfView {
             viewport: Rect::default(),
             content: Rect::default(),
             zoom: 1.,
+            dpi: 1.,
             fit: true,
             jump: (current > 0).then_some((current, None)),
             anchored_page: (current > 0).then_some(current),
@@ -85,9 +88,20 @@ impl PdfView {
         self.anchored_page = Some(self.current);
     }
 
+    pub fn zoom_level(&self) -> f32 {
+        self.zoom
+    }
+
     pub fn zoom(&mut self, factor: f32) {
-        let next = (self.zoom * factor).clamp(0.02, 6.);
-        if next != self.zoom {
+        self.set_zoom((self.zoom * factor).clamp(0.02, 6.0));
+    }
+
+    pub fn zoom_by(&mut self, action: ZoomAction) {
+        self.set_zoom(action.scale(self.zoom, 0.02, 6.0));
+    }
+
+    fn set_zoom(&mut self, next: f32) {
+        if next != self.zoom || self.fit {
             self.zoom = next;
             self.fit = false;
             self.jump(self.current, None);
@@ -120,6 +134,7 @@ impl PdfView {
         if self.pages.is_empty() {
             return;
         }
+        self.dpi = ui.scale_factor();
         let (window_w, window_h) = ui.window_size();
         let viewport_w = if self.viewport.w > 0. {
             self.viewport.w
@@ -245,7 +260,7 @@ impl PdfView {
     fn wanted(&self) -> Vec<(usize, f32)> {
         let offset = (self.viewport.y - self.content.y).max(0.);
         let visible = self.visible(offset, self.viewport.h);
-        let scale = ((self.zoom * 1.25 * 8.).ceil() / 8.).clamp(0.125, 4.);
+        let scale = ((self.zoom * self.dpi * 8.).ceil() / 8.).clamp(0.125, 4.);
         let mut bytes = 0;
         let mut result = Vec::new();
         let aligned = visible.clone().take(CACHE_PAGES);

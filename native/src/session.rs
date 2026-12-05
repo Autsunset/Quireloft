@@ -41,6 +41,7 @@ pub enum Changes {
     PagedText(crate::paged_text::Edits),
     FormattedPagedText(crate::paged_text::PagedDraft),
     Csv(crate::paged_text::Edits),
+    FormattedCsv(crate::paged_text::PagedDraft),
     Sheet(quireloft_office::SheetEdits),
     Workbook(WorkbookEdits),
     Word(WordEdits),

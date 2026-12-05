@@ -1,3 +1,4 @@
+use crate::document_controls::{encoding_menu, ending_menu, EncodingAction};
 use crate::encoding::{normalize_lines, Encoding};
 use crate::files::{FileVersion, SaveTarget};
 use crate::text_document::Ending;
@@ -17,7 +18,7 @@ pub type Edits = BTreeMap<usize, String>;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PagedDraft {
-    pages: Edits,
+    pub pages: Edits,
     pub source_encoding: Encoding,
     target_encoding: Option<Encoding>,
     target_ending: Option<Ending>,
@@ -59,8 +60,8 @@ impl PagedText {
         Self::open_file(path, false, encoding)
     }
 
-    pub fn open_csv(path: &Path) -> Result<Self, String> {
-        Self::open_file(path, true, None)
+    pub fn open_csv(path: &Path, encoding: Option<Encoding>) -> Result<Self, String> {
+        Self::open_file(path, true, encoding)
     }
 
     fn open_file(path: &Path, csv: bool, explicit: Option<Encoding>) -> Result<Self, String> {
@@ -376,9 +377,7 @@ impl PagedText {
             };
             let first_bom = index == 0 && bom > 0;
             let ending = self.target_ending.map(Ending::bytes).or_else(|| {
-                self.edits
-                    .contains_key(&index)
-                    .then_some(self.newline.as_str())
+                (!self.csv && self.edits.contains_key(&index)).then_some(self.newline.as_str())
             });
             let bytes = if let Some(ending) = ending {
                 encoding.encode(text, ending, first_bom)
@@ -391,6 +390,54 @@ impl PagedText {
         Ok(anchor)
     }
 
+    pub fn status_controls(
+        &mut self,
+        ui: &mut Ui<'_>,
+        path: &Path,
+        version: &FileVersion,
+        saving: bool,
+    ) {
+        self.status_controls_with_pending(ui, path, version, saving, false);
+    }
+
+    pub fn status_controls_with_pending(
+        &mut self,
+        ui: &mut Ui<'_>,
+        path: &Path,
+        version: &FileVersion,
+        saving: bool,
+        pending: bool,
+    ) {
+        let current = Ending::detect(&self.newline);
+        if let Some(ending) = ending_menu(
+            ui,
+            current,
+            self.target_ending,
+            true,
+            self.can_save() && !saving,
+        ) {
+            self.target_ending = ending;
+            ui.request_repaint();
+        }
+        match encoding_menu(
+            ui,
+            self.encoding,
+            self.target_encoding.unwrap_or(self.encoding),
+            !saving && !pending && !self.dirty() && self.reload.is_none(),
+            self.can_save() && !saving,
+        ) {
+            Some(EncodingAction::Read(encoding)) => {
+                self.re_read_encoding(ui, path, version, encoding);
+                ui.request_repaint();
+            }
+            Some(EncodingAction::Save(encoding)) => {
+                self.target_encoding = (encoding != self.encoding).then_some(encoding);
+                ui.request_repaint();
+            }
+            None => {}
+        }
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui<'_>,
@@ -398,75 +445,10 @@ impl PagedText {
         version: &FileVersion,
         status: &mut String,
         find_shortcut: bool,
+        zoom: f32,
     ) {
-        if let Some(reload) = &self.reload {
-            let result = match reload.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err("编码重读任务已中断。".into())),
-            };
-            if let Some(result) = result {
-                self.reload = None;
-                match result {
-                    Ok(mut document) => {
-                        document.generation = self.generation.wrapping_add(1);
-                        *self = *document;
-                        status.clear();
-                    }
-                    Err(error) => *status = error,
-                }
-            }
-        }
-        let mut read_as = self.encoding;
-        let mut write_as = self.target_encoding.unwrap_or(self.encoding);
-        let options = Encoding::OPTIONS.map(|encoding| (encoding, encoding.label()));
-        let mut ending = self.target_ending;
-        let (re_read, changed, ending_changed) =
-            ui.row().w_fill().px(16).py(5).gap(8).children(|ui| {
-                ui.text("重读编码").text_sm().muted();
-                let re_read = ui
-                    .select(&mut read_as, &options)
-                    .small()
-                    .w(122)
-                    .disabled(self.dirty() || self.reload.is_some())
-                    .aria_label("重读编码")
-                    .changed();
-                ui.text("保存编码").text_sm().muted();
-                let changed = ui
-                    .select(&mut write_as, &options)
-                    .small()
-                    .w(122)
-                    .disabled(!self.can_save())
-                    .aria_label("保存编码")
-                    .changed();
-                let ending_changed = ui
-                    .select(
-                        &mut ending,
-                        &[
-                            (None, "保留换行"),
-                            (Some(Ending::Lf), "LF"),
-                            (Some(Ending::CrLf), "CRLF"),
-                            (Some(Ending::Cr), "CR"),
-                        ],
-                    )
-                    .small()
-                    .w(100)
-                    .disabled(!self.can_save())
-                    .aria_label("换行符")
-                    .changed();
-                (re_read, changed, ending_changed)
-            });
-        if changed {
-            self.target_encoding = (write_as != self.encoding).then_some(write_as);
-        }
-        if ending_changed {
-            self.target_ending = ending;
-        }
-        if re_read && !self.dirty() && self.reload.is_none() {
-            self.re_read_encoding(ui, path, version, read_as);
-        }
-        if changed || ending_changed || re_read {
-            ui.request_repaint();
+        if let Some(result) = self.poll_encoding() {
+            *status = result.err().unwrap_or_default();
         }
         if self.reload.is_some() {
             ui.column().fill().center().children(|ui| {
@@ -531,20 +513,28 @@ impl PagedText {
             self.index,
             true,
         );
-        let rows = ((ui.window_size().1 - 270.0) / 23.0).floor().max(3.0) as u32;
         ui.key((self.generation, self.index), |ui| {
-            ui.column().fill().p(12).children(|ui| {
-                if ui
-                    .textarea(&mut self.text)
-                    .multiline(rows)
-                    .w_fill()
-                    .aria_label("文档正文")
-                    .changed()
-                {
-                    self.find.invalidate();
-                }
-            });
+            if crate::text_document::edit(ui, &mut self.text, &mut false, zoom) {
+                self.find.invalidate();
+            }
         });
+    }
+
+    pub fn reloading(&self) -> bool {
+        self.reload.is_some()
+    }
+
+    pub fn poll_encoding(&mut self) -> Option<Result<(), String>> {
+        let result = match self.reload.as_ref()?.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("编码重读任务已中断。".into()),
+        };
+        self.reload = None;
+        Some(result.map(|mut document| {
+            document.generation = self.generation.wrapping_add(1);
+            *self = *document;
+        }))
     }
 
     fn re_read_encoding(
@@ -556,6 +546,7 @@ impl PagedText {
     ) {
         let (send, receive) = mpsc::channel();
         let anchor = self.pages[self.index].start;
+        let csv = self.csv;
         let path = path.to_owned();
         let version = version.clone();
         let wake = ui.waker();
@@ -564,7 +555,7 @@ impl PagedText {
         std::thread::spawn(move || {
             let result = (|| {
                 version.check(&path)?;
-                let mut document = Self::open_as(&path, Some(encoding))?;
+                let mut document = Self::open_file(&path, csv, Some(encoding))?;
                 if let Some(error) = document.read_error.take() {
                     return Err(error);
                 }

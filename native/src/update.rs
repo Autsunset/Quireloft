@@ -315,8 +315,14 @@ impl Updater {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui<'_>) -> Option<Pending> {
-        let delivery = self.delivery?;
+    pub fn available(&self) -> bool {
+        matches!(self.state, State::Offered(_) | State::Ready(_))
+    }
+
+    pub fn poll(&mut self, ui: &Ui<'_>) {
+        let Some(delivery) = self.delivery else {
+            return;
+        };
         match &self.state {
             State::Start => self.check(ui, false, delivery),
             State::Checking(task, manual) => {
@@ -340,6 +346,13 @@ impl Updater {
             }
             _ => {}
         }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui<'_>) -> Option<Pending> {
+        let Some(delivery) = self.delivery else {
+            ui.text("当前构建未启用应用内更新。").muted();
+            return None;
+        };
         match &self.state {
             State::Offered(candidate)
                 if ui
@@ -391,7 +404,7 @@ impl Updater {
                     self.check(ui, true, delivery);
                 }
             }
-            State::Checking(_, true) => {
+            State::Checking(..) => {
                 ui.text("正在检查更新…").muted();
             }
             _ => {}

@@ -5,7 +5,6 @@ use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-const PANEL: &str = "app-icon";
 const PICKER: &str = "app-icon-file";
 const PREFERENCE: &str = "app-icon.png";
 const EDGE: u32 = 256;
@@ -51,26 +50,14 @@ impl AppIcon {
         bitmap(self.selected.as_deref().unwrap_or(DEFAULT))
     }
 
-    pub fn toolbar(&mut self, ui: &mut Ui<'_>) {
+    pub fn sync_window(&mut self) {
         #[cfg(windows)]
         if !self.taskbar_icon_set {
             self.taskbar_icon_set = set_taskbar_icon();
         }
-        if ui
-            .button("应用图标")
-            .small()
-            .ghost()
-            .icon(cpui::IconName::Settings)
-            .clicked()
-        {
-            if self.previews.is_empty() {
-                self.previews = PRESETS.iter().map(|(_, bytes)| bitmap(bytes)).collect();
-            }
-            ui.open_dialog(PANEL);
-        }
     }
 
-    pub fn show(&mut self, ui: &mut Ui<'_>) -> bool {
+    pub fn poll(&mut self, ui: &mut Ui<'_>) {
         if let Some(path) = ui
             .file_dialog_result(PICKER)
             .and_then(|paths| paths.first())
@@ -100,60 +87,71 @@ impl AppIcon {
                 Err(error) => self.status = format!("无法导入图标 · {error}"),
             }
         }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui<'_>) -> bool {
+        if self.previews.is_empty() {
+            self.previews = PRESETS.iter().map(|(_, bytes)| bitmap(bytes)).collect();
+        }
         let selected = self.selected.as_deref().unwrap_or(DEFAULT);
         let current = PRESETS.iter().position(|(_, png)| *png == selected);
         let disabled = self.directory.is_none() || self.importing.is_some();
         let mut action = None;
-        ui.dialog(PANEL).title("应用图标").children(|ui| {
-            ui.column().w_fill().gap(14).children(|ui| {
-                ui.text(match current {
-                    Some(index) => format!("当前选择：{}", PRESETS[index].0),
-                    None => "当前选择：自定义图标".into(),
-                });
-                ui.grid_cols(3).w_fill().gap(12).children(|ui| {
-                    for (index, ((label, _), preview)) in
-                        PRESETS.iter().zip(&self.previews).enumerate()
-                    {
-                        ui.column().items_center().gap(6).children(|ui| {
-                            ui.image(preview).size(64., 64.).alt(*label);
-                            let button = ui.button(*label).w(100).disabled(disabled);
-                            let button = if current == Some(index) {
-                                button.primary()
-                            } else {
-                                button.outline()
-                            };
-                            if button.clicked() {
-                                action = Some(Action::Preset(index));
-                            }
-                        });
-                    }
-                });
-                if self.importing.is_some() {
-                    ui.text("正在读取图标…").text_sm().muted();
-                } else if self.directory.is_none() {
-                    ui.text("无法访问本机设置目录。").text_sm().muted();
-                } else if !self.status.is_empty() {
-                    ui.text(&self.status).text_sm().muted();
-                } else if self.changed {
-                    ui.text("已保存，重启后生效。").text_sm().muted();
+        ui.column().w_fill().gap(12).children(|ui| {
+            ui.text("应用图标").font_semibold();
+            ui.grid_cols(3).w_fill().gap(8).children(|ui| {
+                for (index, ((label, _), preview)) in PRESETS.iter().zip(&self.previews).enumerate()
+                {
+                    ui.column().items_center().gap(4).children(|ui| {
+                        ui.image(preview).size(42, 42).alt(*label);
+                        let button = ui.button(*label).small().disabled(disabled);
+                        let button = if current == Some(index) {
+                            button
+                        } else {
+                            button.ghost()
+                        };
+                        if button.clicked() {
+                            action = Some(Action::Preset(index));
+                        }
+                    });
                 }
-                ui.row().w_fill().gap(8).children(|ui| {
-                    if ui
-                        .button("导入 PNG / ICO…")
-                        .outline()
+            });
+            let feedback = if self.importing.is_some() {
+                Some("正在读取图标…")
+            } else if self.directory.is_none() {
+                Some("无法访问本机设置目录。")
+            } else if !self.status.is_empty() {
+                Some(self.status.as_str())
+            } else if self.changed {
+                Some("已保存，重启后生效。")
+            } else if current.is_none() {
+                Some("当前使用自定义图标")
+            } else {
+                None
+            };
+            if let Some(feedback) = feedback {
+                ui.text(feedback).w_fill().text_sm().muted();
+            }
+            ui.flow().w_fill().gap(6).children(|ui| {
+                if ui
+                    .button("导入 PNG / ICO…")
+                    .small()
+                    .outline()
+                    .disabled(disabled)
+                    .clicked()
+                {
+                    action = Some(Action::Import);
+                }
+                if self.changed
+                    && ui
+                        .button("重启应用")
+                        .small()
+                        .primary()
                         .disabled(disabled)
                         .clicked()
-                    {
-                        action = Some(Action::Import);
-                    }
-                    if self.changed && ui.button("重启应用").primary().disabled(disabled).clicked()
-                    {
-                        action = Some(Action::Restart);
-                    }
-                    if ui.button("完成").ghost().clicked() {
-                        action = Some(Action::Close);
-                    }
-                });
+                {
+                    action = Some(Action::Restart);
+                }
             });
         });
         match action {
@@ -164,9 +162,11 @@ impl AppIcon {
                     .title("导入应用图标")
                     .filter("PNG / ICO", &["png", "ico"]),
             ),
-            Some(Action::Close) => ui.close_dialog(PANEL),
             Some(Action::Restart) => return true,
             None => {}
+        }
+        if action.is_some() {
+            ui.request_repaint();
         }
         false
     }
@@ -198,7 +198,6 @@ impl AppIcon {
 enum Action {
     Preset(usize),
     Import,
-    Close,
     Restart,
 }
 
