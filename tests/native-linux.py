@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import struct
 import subprocess
 import tempfile
 import time
@@ -12,6 +13,16 @@ from Xlib import X, Xatom
 from Xlib.display import Display
 from Xlib.error import BadWindow
 from Xlib.protocol.event import ClientMessage
+
+
+def check_icon(window, icon_atom, png):
+    with png.open("rb") as image:
+        width, height = struct.unpack(">II", image.read(24)[16:])
+    prop = window.get_full_property(icon_atom, Xatom.CARDINAL)
+    if not prop or tuple(prop.value[:2]) != (width, height) or len(prop.value) != 2 + width * height:
+        raise RuntimeError("Native window is missing the packaged icon.")
+    if prop.value[2] >> 24 != 0 or prop.value[2 + (height // 2) * width + width // 2] >> 24 != 255:
+        raise RuntimeError("The window icon did not preserve transparency.")
 
 
 def main():
@@ -28,6 +39,7 @@ def main():
     root = display.screen().root
     pid_atom = display.intern_atom("_NET_WM_PID")
     title_atom = display.intern_atom("_NET_WM_NAME")
+    icon_atom = display.intern_atom("_NET_WM_ICON")
     utf8 = display.intern_atom("UTF8_STRING")
     protocols = display.intern_atom("WM_PROTOCOLS")
     delete_window = display.intern_atom("WM_DELETE_WINDOW")
@@ -55,6 +67,7 @@ def main():
                     time.sleep(0.1)
             if window is None:
                 raise RuntimeError(f"Native window did not open (exit status: {primary.poll()})")
+            check_icon(window, icon_atom, package / "quireloft.png")
 
             subprocess.run([executable, samples[1]], env=env, check=True, timeout=15)
             deadline = time.monotonic() + 30

@@ -33,7 +33,7 @@ mod word_layout;
 mod workbook;
 
 use cad_document::CadDocument;
-use cpui::{App, FileDialog, Frame, Options, Rect, Shortcut, Ui, Window};
+use cpui::{App, Bitmap, FileDialog, Frame, Options, Rect, Shortcut, Ui, Window};
 use csv_document::CsvDocument;
 use files::{FileVersion, SaveTarget};
 use library::Library;
@@ -1622,10 +1622,19 @@ fn main() -> Result<(), cpui::Error> {
     }
     let app = Quireloft::start(paths, store);
     let restart = Arc::clone(&app.restart);
+    let icon = image::load_from_memory_with_format(
+        include_bytes!("../assets/icon.png"),
+        image::ImageFormat::Png,
+    )
+    .expect("the bundled Quireloft icon is a PNG")
+    .into_rgba8();
+    let bitmap = Bitmap::from_rgba(icon.width(), icon.height(), icon.into_raw())
+        .expect("the bundled Quireloft icon has valid RGBA dimensions");
     cpui::run(
         Options::new("页间 · Quireloft Native")
             .size(1100, 760)
-            .min_size(600, 440),
+            .min_size(600, 440)
+            .icon(bitmap),
         app,
     )?;
     update::restart_after_exit(restart);

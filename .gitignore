@@ -1,17 +1,7 @@
-node_modules/
-dist/
-src-tauri/target/
-src-tauri/gen/
-native/target/
-office/target/
-pdf/target/
-cad/target/
-raster/target/
-text/target/
+**/target/
+**/__pycache__/
 
-# Local deliveries can contain private customer drawings and test reports.
+# Locally downloaded releases and documents
 /交付/
 .env
 .env.*
-!.env.example
-__pycache__/

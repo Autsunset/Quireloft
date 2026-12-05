@@ -8,6 +8,23 @@ $packagePath = (Resolve-Path -LiteralPath $Package).Path
 $exe = Join-Path $packagePath 'quireloft-native.exe'
 if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing executable: $exe" }
 
+Add-Type -AssemblyName System.Drawing
+$shellIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
+if (!$shellIcon) { throw 'The application has no Explorer icon.' }
+try {
+    $iconBitmap = $shellIcon.ToBitmap()
+    try {
+        $center = $iconBitmap.GetPixel([int]($iconBitmap.Width / 2), [int]($iconBitmap.Height / 2))
+        if ($center.A -ne 255 -or $center.B -lt 235 -or $center.R -ge $center.G -or $center.G -ge $center.B) {
+            throw 'The application executable is missing the Quireloft document icon.'
+        }
+    } finally {
+        $iconBitmap.Dispose()
+    }
+} finally {
+    $shellIcon.Dispose()
+}
+
 # Select by extension since the package contains one sample of each type.
 $samples = @(Get-ChildItem -LiteralPath $packagePath -Directory |
     Get-ChildItem -File | Where-Object Extension -In '.xlsx', '.pdf' | Sort-Object Extension)

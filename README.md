@@ -4,10 +4,6 @@
 
 Quireloft is a local document reader and editor. Open documents side by side, search their contents, and edit text, Word files and spreadsheets in one workspace.
 
-## 开发
-
-安装 Node.js 22.12 或更高版本后，在项目根目录执行 `npm ci` 和 `npm run dev` 启动浏览器版。构建前端执行 `npm run build`，运行回归测试执行 `npm test` 和 `npm run test:browser`。
-
 ## 原生桌面版
 
 Windows x64 提供安装包和便携包，Linux x64 提供便携包。安装后，页间会在后台检查新版本。[下载与版本记录](https://github.com/Autsunset/Quireloft/releases)
@@ -20,7 +16,7 @@ Windows 和 Linux 共用 Rust 和 CPUI 的原生桌面入口。原生版直接�
 cargo run --manifest-path native/Cargo.toml --release --locked -- "验收样本/物资清单.xlsx"
 ```
 
-在 Windows x64 和 Linux x64 上均可用 `cargo build --manifest-path native/Cargo.toml --release --locked` 构建。`npm run desktop` 和 `npm run desktop:build` 分别启动和构建原生版。程序位于 `native/target/release/`，Windows 文件名是 `quireloft-native.exe`，Linux 文件名是 `quireloft-native`。Linux 的文件对话框使用 `zenity` 或 `kdialog`，打印使用 CUPS 的 `lp` 命令。安装包和便携包的构建方法见开发文档。
+在 Windows x64 和 Linux x64 上均可用 `cargo build --manifest-path native/Cargo.toml --release --locked` 构建。程序位于 `native/target/release/`，Windows 文件名是 `quireloft-native.exe`，Linux 文件名是 `quireloft-native`。Linux 的文件对话框使用 `zenity` 或 `kdialog`，打印使用 CUPS 的 `lp` 命令。
 
 通过「文件栏」浏览文件夹、按名称筛选或重开最近 30 个文件和文件夹。Ctrl+Shift+O 打开系统目录选择器，也可以拖入文件夹或直接输入路径。目录在后台读取，界面只渲染可见行。正常退出时保存最近记录和上次浏览的目录。
 
@@ -66,4 +62,4 @@ PDF 可连续滚动、缩放和跳页。原生版按需绘制当前视口附近�
 
 Pages、Numbers 和 Keynote 文件内嵌的 PDF 可用原生阅读器滚动、查找、打印、合并或导出。只有图片预览的文件可查看预览图。
 
-[支持的格式](支持格式.md) · [开发与构建说明](开发文档.md) · [许可证](LICENSE)
+[构建与发布说明](native/README.md) · [许可证](LICENSE)

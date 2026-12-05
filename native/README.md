@@ -2,6 +2,8 @@
 
 Windows x64 和 Linux x64 共用 Rust 与 CPUI 界面及 Rust 文档引擎。Windows 可执行文件可直接启动，无需 WebView2。
 
+Windows 构建需要 MSVC C++ 构建工具和 Windows SDK。Ubuntu 构建需要 `libfontconfig1-dev`。
+
 在源码目录根部运行以下命令。
 
 ```sh
