@@ -54,7 +54,16 @@ impl LineMap {
 
 /// 转换 LaTeX 原文 `text`；有 `\begin{document}` 时导言区只取标题、作者、日期和定理名。
 pub fn to_markdown(text: &str) -> Converted {
+    convert(text, false)
+}
+
+pub fn to_markdown_with_dollar_math(text: &str) -> String {
+    convert(text, true).markdown
+}
+
+fn convert(text: &str, dollar_math: bool) -> Converted {
     let mut conv = Conv::new(text, 0);
+    conv.dollar_math = dollar_math;
     if text.contains("\\begin{document}") {
         conv.preamble = true;
         conv.bufs.push(Buf::default());
@@ -122,6 +131,7 @@ struct Conv<'a> {
     depth: usize,
     /// 是否还在导言区。
     preamble: bool,
+    dollar_math: bool,
     /// 遇到了 `\end{document}`，后面的不再转换。
     stopped: bool,
     title: Option<String>,
@@ -148,6 +158,7 @@ impl<'a> Conv<'a> {
             lists: Vec::new(),
             depth,
             preamble: false,
+            dollar_math: false,
             stopped: false,
             title: None,
             author: None,
@@ -163,6 +174,7 @@ impl<'a> Conv<'a> {
             return escape(text);
         }
         let mut conv = Conv::new(text, self.depth + 1);
+        conv.dollar_math = self.dollar_math;
         conv.theorems.clone_from(&self.theorems);
         conv.run(Until::End);
         one_line(&conv.bufs.swap_remove(0).text)
@@ -610,7 +622,14 @@ impl<'a> Conv<'a> {
 
     /// 写一个公式：`open`，原文到 `end` 为止（去掉 `%` 注释），`close`。
     fn math(&mut self, open: &str, end: usize, close: &str) {
-        self.push_raw(open);
+        let delimiter = self.dollar_math.then_some(match open {
+            "\\(" => "$",
+            _ => "$$",
+        });
+        self.push_raw(delimiter.unwrap_or(open));
+        if delimiter.is_some() && open.starts_with("\\begin{") {
+            self.push_raw(open);
+        }
         while self.pos < end {
             let rest = &self.src[self.pos..end];
             let cut = rest.find(['\n', '%', '\\']).map_or(end, |i| self.pos + i);
@@ -639,7 +658,10 @@ impl<'a> Conv<'a> {
                 _ => {}
             }
         }
-        self.push_raw(close);
+        if delimiter.is_some() && close.starts_with("\\end{") {
+            self.push_raw(close);
+        }
+        self.push_raw(delimiter.unwrap_or(close));
     }
 
     /// 读到 `\` 开始的控制序列；返回是否到了 `until` 的结尾。

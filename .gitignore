@@ -2,10 +2,12 @@ node_modules/
 dist/
 src-tauri/target/
 src-tauri/gen/
+native/target/
 office/target/
 pdf/target/
 cad/target/
 raster/target/
+text/target/
 
 # Local deliveries can contain private customer drawings and test reports.
 /交付/

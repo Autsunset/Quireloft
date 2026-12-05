@@ -45,7 +45,7 @@ impl Format {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Segment {
     pub from: usize,
     pub to: usize,

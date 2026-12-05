@@ -404,6 +404,11 @@ impl Reader<'_> {
             match node.tag_name().name() {
                 "p" => result.push(self.paragraph(node)),
                 "tbl" => {
+                    let grid: Vec<_> = child(node, "tblGrid")
+                        .into_iter()
+                        .flat_map(|grid| grid.children().filter(|cell| cell.has_tag_name("gridCol")))
+                        .map(|cell| number(attr(cell, "w"), 20.0))
+                        .collect();
                     let mut rows: Vec<Vec<Value>> = Vec::new();
                     let mut vertical: HashMap<usize, (usize, usize)> = HashMap::new();
                     for tr in node
@@ -449,14 +454,14 @@ impl Reader<'_> {
                                     .filter(|v| {
                                         v.len() == 6 && v.bytes().all(|c| c.is_ascii_hexdigit())
                                     });
-                                cells.push(json!({"span":span,"rowSpan":1,"width":width,"fill":fill,"blocks":blocks}));
+                                cells.push(json!({"column":column,"span":span,"rowSpan":1,"width":width,"fill":fill,"blocks":blocks}));
                             }
                             column = column.saturating_add(span.max(1));
                         }
                         rows.push(cells);
                         vertical = next_vertical;
                     }
-                    result.push(json!({"type":"table","rows":rows}));
+                    result.push(json!({"type":"table","rows":rows,"grid":grid}));
                 }
                 "sdt" | "sdtContent" | "ins" | "customXml" => {
                     result.extend(self.blocks(node, depth + 1))

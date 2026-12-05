@@ -1,9 +1,16 @@
 use crate::format::{CellFormats, Format};
-use crate::formula::{self, address, label, Pos, Value};
+use crate::formula::{self, address, label, Pos, SharedText, Value};
 use crate::package::{self, attr, child, escape, parse, Archive, Result};
 use roxmltree::Node;
 use serde_json::{json, Value as Json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
+type Shared<T> = std::sync::Arc<T>;
+#[cfg(target_arch = "wasm32")]
+use std::rc::Rc as Shared;
+
+mod grid;
+use grid::{read_sheet, Cells};
 
 pub type Edits = BTreeMap<usize, BTreeMap<String, String>>;
 #[derive(Clone, Default)]
@@ -26,8 +33,9 @@ struct Cell {
     style: usize,
     shared: bool,
 }
+#[derive(Default)]
 struct Grid {
-    cells: BTreeMap<Pos, Cell>,
+    cells: Cells,
     merges: Vec<(Pos, Pos)>,
     rows: u32,
     cols: u32,
@@ -35,20 +43,82 @@ struct Grid {
     heights: HashMap<u32, f64>,
     grouped_formulas: Vec<(Pos, Pos, String)>,
 }
+#[cfg_attr(not(target_arch = "wasm32"), derive(Clone))]
 struct Sheet {
     name: String,
     path: String,
     hidden: bool,
-    grid: Option<Grid>,
+    grid: Option<Shared<Grid>>,
 }
+#[cfg_attr(not(target_arch = "wasm32"), derive(Clone))]
 pub struct Workbook {
     pub path: String,
     sheets: Vec<Sheet>,
-    shared: Vec<String>,
-    styles: Vec<Style>,
+    shared: Shared<Vec<SharedText>>,
+    styles: Shared<Vec<Style>>,
     style_path: Option<String>,
     date1904: bool,
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sheet_snapshots_share_loaded_grids_and_load_other_sheets_independently() {
+        let bytes = include_bytes!("../../验收样本/物资清单.xlsx");
+        let mut archive = package::archive(bytes.to_vec()).unwrap();
+        let mut book = Workbook::open(&mut archive).unwrap();
+        book.grid(&mut archive, 0).unwrap();
+        let mut snapshot = book.clone();
+        let mut archive_snapshot = archive.clone();
+        let grid = book.sheets[0].grid.as_ref().unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            grid,
+            snapshot.sheets[0].grid.as_ref().unwrap()
+        ));
+        assert!(book.sheets[1].grid.is_none());
+        snapshot.grid(&mut archive_snapshot, 1).unwrap();
+        assert!(book.sheets[1].grid.is_none());
+        assert!(snapshot.sheets[1].grid.is_some());
+        snapshot.limit_inactive_cells(1, 0);
+        assert!(snapshot.sheets[0].grid.is_none());
+        assert!(snapshot.sheets[1].grid.is_some());
+        assert!(book.sheets[0].grid.is_some());
+    }
+
+    #[test]
+    fn saved_formulas_cache_values_from_new_cells_and_rows() {
+        let bytes = include_bytes!("../../验收样本/物资清单.xlsx");
+        let mut archive = package::archive(bytes.to_vec()).unwrap();
+        let book = Workbook::open(&mut archive).unwrap();
+        let sheet = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1"/><sheetData><row r="1"><c r="A1"><f>B1+A2</f><v>0</v></c></row></sheetData></worksheet>"#;
+        let parts = HashMap::from([(book.sheets[0].path.clone(), sheet.to_vec())]);
+        let bytes = package::replace_parts(&mut archive, parts, &[]).unwrap();
+        let mut archive = package::archive(bytes).unwrap();
+        let mut book = Workbook::open(&mut archive).unwrap();
+        let changes = BTreeMap::from([(
+            0,
+            BTreeMap::from([
+                ("B1".into(), "7".into()),
+                ("A2".into(), "11".into()),
+                ("B2".into(), "=A1*2".into()),
+            ]),
+        )]);
+        let bytes = book
+            .save(&mut archive, &changes, &CellFormats::new())
+            .unwrap();
+        let mut archive = package::archive(bytes).unwrap();
+        let mut book = Workbook::open(&mut archive).unwrap();
+        let grid = book.grid(&mut archive, 0).unwrap();
+        for (pos, formula, value) in [((1, 1), "B1+A2", 18.), ((2, 2), "A1*2", 36.)] {
+            let cell = grid.cells.get(&pos).unwrap();
+            assert_eq!(cell.formula.as_deref(), Some(formula));
+            assert_eq!(cell.value, Value::Number(value));
+        }
+    }
+}
+
 fn rich_text(node: Node<'_, '_>) -> String {
     node.descendants()
         .filter(|n| {
@@ -319,126 +389,6 @@ fn translate(formula: &str, from: Pos, to: Pos) -> String {
     result
 }
 
-fn read_grid(source: &str, shared: &[String]) -> Result<Grid> {
-    let xml = parse(source)?;
-    let root = xml.root_element();
-    let data = child(root, "sheetData").ok_or("工作表缺少 sheetData。")?;
-    let mut grid = Grid {
-        cells: BTreeMap::new(),
-        rows: 1,
-        cols: 1,
-        merges: Vec::new(),
-        widths: Vec::new(),
-        heights: HashMap::new(),
-        grouped_formulas: Vec::new(),
-    };
-    let mut masters = HashMap::new();
-    let mut dependents = Vec::new();
-    let mut row_no = 0;
-    for row in data
-        .children()
-        .filter(|n| n.is_element() && n.tag_name().name() == "row")
-    {
-        row_no = row
-            .attribute("r")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(row_no + 1);
-        if let Some(h) = row.attribute("ht").and_then(|s| s.parse().ok()) {
-            grid.heights.insert(row_no, h);
-        }
-        let mut col = 0;
-        for c in row
-            .children()
-            .filter(|n| n.is_element() && n.tag_name().name() == "c")
-        {
-            let pos = c
-                .attribute("r")
-                .and_then(address)
-                .unwrap_or((row_no, col + 1));
-            col = pos.1;
-            grid.rows = grid.rows.max(pos.0);
-            grid.cols = grid.cols.max(pos.1);
-            let v = child(c, "v").and_then(|v| v.text()).unwrap_or("");
-            let value = match c.attribute("t").unwrap_or("n") {
-                "s" => Value::Text(
-                    v.parse::<usize>()
-                        .ok()
-                        .and_then(|i| shared.get(i))
-                        .cloned()
-                        .ok_or("共享字符串引用无效。")?,
-                ),
-                "inlineStr" => Value::Text(child(c, "is").map(rich_text).unwrap_or_default()),
-                "str" | "d" => Value::Text(v.into()),
-                "b" => Value::Bool(v == "1" || v == "true"),
-                "e" => Value::Error(v.into()),
-                _ if v.is_empty() => Value::Blank,
-                _ => v
-                    .parse()
-                    .ok()
-                    .map(Value::Number)
-                    .unwrap_or_else(|| Value::Text(v.into())),
-            };
-            let f = child(c, "f");
-            if let Some(group) =
-                f.filter(|f| matches!(f.attribute("t"), Some("array" | "dataTable")))
-            {
-                let (first, last) = group
-                    .attribute("ref")
-                    .and_then(region)
-                    .unwrap_or((pos, pos));
-                grid.grouped_formulas
-                    .push((first, last, group.attribute("t").unwrap().into()));
-            }
-            let formula = f.and_then(|x| x.text()).map(String::from);
-            let group = f
-                .filter(|x| x.attribute("t") == Some("shared"))
-                .and_then(|x| x.attribute("si"));
-            if let Some(si) = group {
-                if let Some(formula) = &formula {
-                    masters.insert(si, (pos, formula.clone()));
-                } else {
-                    dependents.push((pos, si));
-                }
-            }
-            grid.cells.insert(
-                pos,
-                Cell {
-                    value,
-                    formula,
-                    shared: group.is_some(),
-                    style: c.attribute("s").and_then(|s| s.parse().ok()).unwrap_or(0),
-                },
-            );
-        }
-    }
-    for (pos, si) in dependents {
-        if let Some((base, f)) = masters.get(si) {
-            grid.cells.get_mut(&pos).unwrap().formula = Some(translate(f, *base, pos));
-        }
-    }
-    if let Some(merges) = child(root, "mergeCells") {
-        for n in merges.children().filter(Node::is_element) {
-            if let Some((a, b)) = n.attribute("ref").and_then(region) {
-                grid.merges.push((a, b));
-                grid.rows = grid.rows.max(b.0);
-                grid.cols = grid.cols.max(b.1)
-            }
-        }
-    }
-    if let Some(cols) = child(root, "cols") {
-        for n in cols.children().filter(Node::is_element) {
-            if let (Some(a), Some(b), Some(w)) = (
-                n.attribute("min").and_then(|v| v.parse().ok()),
-                n.attribute("max").and_then(|v| v.parse().ok()),
-                n.attribute("width").and_then(|v| v.parse().ok()),
-            ) {
-                grid.widths.push((a, b, w))
-            }
-        }
-    }
-    Ok(grid)
-}
-
 #[derive(Default)]
 struct Calculation {
     memo: HashMap<(usize, Pos), Option<Value>>,
@@ -481,6 +431,7 @@ impl Workbook {
                 .children()
                 .filter(|n| n.is_element() && n.tag_name().name() == "si")
                 .map(rich_text)
+                .map(SharedText::from)
                 .collect()
         } else {
             vec![]
@@ -495,8 +446,8 @@ impl Workbook {
         Ok(Self {
             path,
             sheets,
-            shared,
-            styles: formats,
+            shared: Shared::new(shared),
+            styles: Shared::new(formats),
             style_path: rels
                 .values()
                 .find(|s| s.kind == "styles")
@@ -512,15 +463,37 @@ impl Workbook {
                 .collect(),
         )
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn cached_cells(&self) -> usize {
+        self.sheets
+            .iter()
+            .filter_map(|sheet| sheet.grid.as_ref())
+            .map(|grid| grid.cells.len())
+            .sum()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn limit_inactive_cells(&mut self, active: usize, mut budget: usize) {
+        for (index, sheet) in self.sheets.iter_mut().enumerate() {
+            if index == active {
+                continue;
+            }
+            let Some(grid) = &sheet.grid else { continue };
+            if let Some(remaining) = budget.checked_sub(grid.cells.len()) {
+                budget = remaining;
+            } else {
+                sheet.grid = None;
+            }
+        }
+    }
+
     fn grid(&mut self, archive: &mut Archive, index: usize) -> Result<&Grid> {
         let sheet = self.sheets.get_mut(index).ok_or("工作表编号无效。")?;
         if sheet.grid.is_none() {
-            sheet.grid = Some(read_grid(
-                &package::xml(archive, &sheet.path)?,
-                &self.shared,
-            )?);
+            sheet.grid = Some(Shared::new(read_sheet(archive, &sheet.path, &self.shared)?));
         }
-        Ok(sheet.grid.as_ref().unwrap())
+        Ok(sheet.grid.as_deref().unwrap())
     }
     fn value(
         &mut self,
@@ -594,7 +567,8 @@ impl Workbook {
             .collect();
         let mut positions: Vec<_> = grid
             .cells
-            .range((origin.0, 0)..=(last.0, u32::MAX))
+            .in_rows(origin.0, last.0)
+            .iter()
             .filter(|(p, _)| p.1 >= origin.1 && p.1 <= last.1)
             .map(|(p, _)| *p)
             .collect();
@@ -649,7 +623,15 @@ impl Workbook {
                 (_, Some(c)) => c.value.display(),
                 _ => String::new(),
             });
-            let v = self.value(archive, edits, sheet, pos, &mut calc);
+            let v = if f.is_some() {
+                self.value(archive, edits, sheet, pos, &mut calc)
+            } else {
+                Some(
+                    edit.map(|text| formula::entered(text))
+                        .or_else(|| cell.as_ref().map(|cell| cell.value.clone()))
+                        .unwrap_or(Value::Blank),
+                )
+            };
             let fallback = f.is_some() && v.is_none();
             let v = v.unwrap_or_else(|| {
                 if edit.is_none() {
@@ -671,8 +653,12 @@ impl Workbook {
             } else {
                 displayed(&v, Some(&style), self.date1904)
             };
-            data["cells"][key] = json!({"input":raw,"display":display,"formula":f.is_some(),"cached":fallback,"pendingRecalculation":fallback && v == Value::Blank,"number":matches!(v,Value::Number(_)),
+            let mut view = json!({"input":raw,"display":display,"formula":f.is_some(),"cached":fallback,"pendingRecalculation":fallback && v == Value::Blank,"number":matches!(v,Value::Number(_)),
                 "bold":style.bold,"italic":style.italic,"underline":style.underline,"font":style.font,"size":style.size,"fill":style.fill,"color":style.color,"align":style.align,"numberId":style.number_id});
+            if display.contains(['\t', '\n', '\r', '"']) {
+                view["clipboard"] = json!(format!("\"{}\"", display.replace('"', "\"\"")));
+            }
+            data["cells"][key] = view;
         }
         Ok(data)
     }
@@ -684,66 +670,115 @@ impl Workbook {
         formats: &CellFormats,
         sheet: usize,
         query: &str,
-    ) -> Result<Json> {
-        if query.is_empty() {
-            return Ok(json!([]));
-        }
-        let mut positions: std::collections::BTreeSet<Pos> =
-            self.grid(archive, sheet)?.cells.keys().copied().collect();
-        positions.extend(
-            edits
-                .get(&sheet)
-                .into_iter()
-                .flat_map(|m| m.keys())
-                .filter_map(|k| address(k)),
-        );
-        let mut calc = Calculation::default();
+    ) -> Result<Vec<(u32, u32, Vec<usize>)>> {
         let mut hits = Vec::new();
-        for pos in positions {
-            let key = label(pos);
-            let cell = self.grid(archive, sheet)?.cells.get(&pos).cloned();
-            let edit = edits.get(&sheet).and_then(|m| m.get(&key));
+        self.visit_matches(
+            archive,
+            edits,
+            formats,
+            sheet,
+            query,
+            || true,
+            |pos, text| {
+                let (mut previous, mut units) = (0, 0);
+                let indices = text
+                    .match_indices(query)
+                    .map(|(i, _)| {
+                        units += text[previous..i].encode_utf16().count();
+                        previous = i;
+                        units
+                    })
+                    .collect();
+                hits.push((pos.0, pos.1, indices));
+                true
+            },
+        )?;
+        Ok(hits)
+    }
+
+    pub fn visit_matches(
+        &mut self,
+        archive: &mut Archive,
+        edits: &Edits,
+        formats: &CellFormats,
+        sheet: usize,
+        query: &str,
+        keep_going: impl Fn() -> bool,
+        mut hit: impl FnMut(Pos, &str) -> bool,
+    ) -> Result<()> {
+        if query.is_empty() {
+            return Ok(());
+        }
+        let entries = edits.get(&sheet);
+        let styles = formats.get(&sheet);
+        let mut edited: Vec<_> = entries
+            .into_iter()
+            .flat_map(|m| m.keys())
+            .filter_map(|key| address(key))
+            .collect();
+        edited.sort_unstable();
+        edited.dedup();
+        let mut edited = edited.into_iter().peekable();
+        let mut index = 0;
+        let mut calc = Calculation::default();
+        while keep_going() {
+            let unedited = self.grid(archive, sheet)?.cells.at(index);
+            let (pos, cell) = match (unedited, edited.peek().copied()) {
+                (Some((pos, cell)), next) if next.is_none_or(|next| next >= pos) => {
+                    index += 1;
+                    if next == Some(pos) {
+                        edited.next();
+                    }
+                    (pos, Some(cell))
+                }
+                (_, Some(pos)) => {
+                    edited.next();
+                    (pos, None)
+                }
+                _ => break,
+            };
+            let key = (entries.is_some() || styles.is_some()).then(|| label(pos));
+            let edit = entries.zip(key.as_ref()).and_then(|(m, key)| m.get(key));
             let formula = edit
                 .map(|s| s.starts_with('='))
-                .unwrap_or_else(|| cell.as_ref().is_some_and(|c| c.formula.is_some()));
+                .unwrap_or_else(|| cell.is_some_and(|cell| cell.formula.is_some()));
+            let style_index = cell.map_or(0, |cell| cell.style);
+            // Text display is independent of spreadsheet number formatting.
+            if edit.is_none() && !formula {
+                if let Some(text) = cell.and_then(|cell| cell.value.text()) {
+                    if text.contains(query) && !hit(pos, text) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let stored = edit
+                .is_none()
+                .then(|| cell.map(|cell| cell.value.clone()))
+                .flatten();
             let value = if edit.is_some() || formula {
                 self.value(archive, edits, sheet, pos, &mut calc)
             } else {
                 None
             }
-            .or_else(|| {
-                if edit.is_none() {
-                    cell.as_ref().map(|c| c.value.clone())
-                } else {
-                    None
-                }
-            })
+            .or(stored)
             .unwrap_or(Value::Blank);
             let style = self
                 .styles
-                .get(cell.as_ref().map_or(0, |c| c.style))
+                .get(style_index)
                 .cloned()
                 .unwrap_or_default()
-                .effective(formats.get(&sheet).and_then(|m| m.get(&key)));
+                .effective(styles.zip(key.as_ref()).and_then(|(m, key)| m.get(key)));
             let text = if formula && value == Value::Blank {
                 "待重算".into()
             } else {
                 displayed(&value, Some(&style), self.date1904)
             };
-            let (mut previous, mut units) = (0, 0);
-            let indices: Vec<_> = text
-                .match_indices(query)
-                .map(|(i, _)| {
-                    units += text[previous..i].encode_utf16().count();
-                    previous = i;
-                    units
-                })
-                .collect();
-            if !indices.is_empty() {
-                hits.push((pos.0, pos.1, indices));
+            if text.contains(query) && !hit(pos, &text) {
+                break;
             }
         }
-        Ok(json!(hits))
+        Ok(())
     }
     pub fn save(
         &mut self,
@@ -841,10 +876,7 @@ impl Workbook {
             if !changed.is_empty() || !style_ids.is_empty() {
                 let path = self.sheets[i].path.clone();
                 let xml = package::xml(archive, &path)?;
-                parts.insert(
-                    path,
-                    rewrite_sheet(&xml, &changed, &style_ids)?.into_bytes(),
-                );
+                parts.insert(path, rewrite_sheet(xml, &changed, &style_ids)?.into_bytes());
             }
         }
         if !has_values {
@@ -922,13 +954,20 @@ impl Workbook {
 
 pub fn value_xml(prefix: &str, v: &Value, formula: bool) -> (&'static str, String) {
     let p = prefix;
+    let text_xml = |text: &str| {
+        if formula {
+            ("str", format!("<{p}v>{}</{p}v>", escape(text)))
+        } else {
+            (
+                "inlineStr",
+                format!("<{p}is><{p}t>{}</{p}t></{p}is>", escape(text)),
+            )
+        }
+    };
     match v {
         Value::Blank => ("", String::new()),
-        Value::Text(s) if !formula => (
-            "inlineStr",
-            format!("<{p}is><{p}t>{}</{p}t></{p}is>", escape(s)),
-        ),
-        Value::Text(s) => ("str", format!("<{p}v>{}</{p}v>", escape(s))),
+        Value::Text(text) => text_xml(text),
+        Value::SharedText(text) => text_xml(text),
         Value::Bool(b) => ("b", format!("<{p}v>{}</{p}v>", u8::from(*b))),
         Value::Error(s) => ("e", format!("<{p}v>{}</{p}v>", escape(s))),
         Value::Number(n) => ("", format!("<{p}v>{n}</{p}v>")),
@@ -980,6 +1019,159 @@ fn cell_xml(
     format!("{opening}>{f}{value}{extra}</{prefix}c>")
 }
 fn rewrite_sheet(
+    mut source: String,
+    changes: &BTreeMap<Pos, CellWrite>,
+    styles: &BTreeMap<Pos, usize>,
+) -> Result<String> {
+    let mut edits = grid::sparse_save_edits(&source, changes, styles)?;
+    if edits.is_none() {
+        edits = grid::row_save_edits(&source, changes, styles)?;
+    }
+    if let Some(mut edits) = edits {
+        edits.sort_by_key(|(range, _)| (range.start, range.end));
+        if edits.len() <= 16 {
+            for (range, replacement) in edits.into_iter().rev() {
+                source.replace_range(range, &replacement);
+            }
+            return Ok(source);
+        }
+        return patch_sheet_in_place(source, edits);
+    }
+    rewrite_sheet_full(&source, changes, styles)
+}
+
+type RowChanges<'a> = BTreeMap<u32, (Option<&'a CellWrite>, Option<usize>)>;
+
+fn grouped_changes<'a>(
+    changes: &'a BTreeMap<Pos, CellWrite>,
+    styles: &'a BTreeMap<Pos, usize>,
+) -> BTreeMap<u32, RowChanges<'a>> {
+    let mut grouped: BTreeMap<u32, RowChanges> = BTreeMap::new();
+    for &(r, c) in changes.keys().chain(styles.keys()) {
+        grouped
+            .entry(r)
+            .or_default()
+            .insert(c, (changes.get(&(r, c)), styles.get(&(r, c)).copied()));
+    }
+    grouped
+}
+
+fn new_row(prefix: &str, row: u32, cells: RowChanges<'_>) -> String {
+    let values = cells
+        .into_iter()
+        .map(|(col, value)| cell_xml("", None, prefix, (row, col), value))
+        .collect::<String>();
+    format!("<{prefix}row r=\"{row}\">{values}</{prefix}row>")
+}
+
+fn dimension_edit(bounds: &str, positions: impl Iterator<Item = Pos>) -> Option<String> {
+    let (mut lo, mut hi) = region(bounds)?;
+    for (r, c) in positions {
+        lo = (lo.0.min(r), lo.1.min(c));
+        hi = (hi.0.max(r), hi.1.max(c));
+    }
+    Some(format!("{}:{}", label(lo), label(hi)))
+}
+
+fn row_edits(
+    source: &str,
+    row: Node<'_, '_>,
+    row_no: u32,
+    prefix: &str,
+    mut cells: RowChanges<'_>,
+) -> Vec<(usize, usize, String)> {
+    let mut edits = Vec::new();
+    let mut col = 0;
+    for node in row
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "c")
+    {
+        let pos = node
+            .attribute("r")
+            .and_then(address)
+            .unwrap_or((row_no, col + 1));
+        col = pos.1;
+        while cells.first_key_value().is_some_and(|(c, _)| *c < col) {
+            let (c, v) = cells.pop_first().unwrap();
+            edits.push((
+                node.range().start,
+                node.range().start,
+                cell_xml(source, None, prefix, (row_no, c), v),
+            ));
+        }
+        if let Some(v) = cells.remove(&col) {
+            edits.push((
+                node.range().start,
+                node.range().end,
+                cell_xml(source, Some(node), &package::prefix(source, node), pos, v),
+            ));
+        }
+    }
+    if !cells.is_empty() {
+        let extra = cells
+            .into_iter()
+            .map(|(c, v)| cell_xml(source, None, prefix, (row_no, c), v))
+            .collect();
+        edits.push(if let Some(ext) = child(row, "extLst") {
+            (ext.range().start, ext.range().start, extra)
+        } else {
+            package::insert_end(source, row, extra)
+        });
+    }
+    if let Some(spans) = row.attribute_node("spans") {
+        let r = spans.range();
+        edits.push((r.start, r.end, String::new()));
+    }
+    edits
+}
+
+fn patch_sheet_in_place(
+    source: String,
+    mut edits: Vec<(std::ops::Range<usize>, String)>,
+) -> Result<String> {
+    let mut bytes = source.into_bytes();
+    let mut read = 0;
+    let mut written = 0;
+    let mut growth = 0;
+    // Compact shrinking edits first. Keep growing edits as pending source ranges.
+    edits.retain_mut(|(range, replacement)| {
+        let unchanged = range.start - read;
+        bytes.copy_within(read..range.start, written);
+        written += unchanged;
+        read = range.end;
+        let old_len = range.len();
+        if replacement.len() <= old_len {
+            let end = written + replacement.len();
+            bytes[written..end].copy_from_slice(replacement.as_bytes());
+            written = end;
+            false
+        } else {
+            bytes.copy_within(range.clone(), written);
+            *range = written..written + old_len;
+            written += old_len;
+            growth += replacement.len() - old_len;
+            true
+        }
+    });
+    bytes.copy_within(read.., written);
+    let compact_len = written + bytes.len() - read;
+    bytes.resize(compact_len + growth, 0);
+
+    // Work backwards so expanded output cannot overwrite content still to be read.
+    let mut read = compact_len;
+    let mut written = bytes.len();
+    for (range, replacement) in edits.into_iter().rev() {
+        written -= read - range.end;
+        bytes.copy_within(range.end..read, written);
+        written -= replacement.len();
+        bytes[written..written + replacement.len()].copy_from_slice(replacement.as_bytes());
+        read = range.start;
+    }
+    debug_assert_eq!(read, written);
+    String::from_utf8(bytes).map_err(|error| error.to_string())
+}
+
+fn rewrite_sheet_full(
     source: &str,
     changes: &BTreeMap<Pos, CellWrite>,
     styles: &BTreeMap<Pos, usize>,
@@ -988,21 +1180,7 @@ fn rewrite_sheet(
     let root = doc.root_element();
     let data = child(root, "sheetData").ok_or("工作表缺少 sheetData。")?;
     let prefix = package::prefix(source, data);
-    type RowChanges<'a> = BTreeMap<u32, (Option<&'a CellWrite>, Option<usize>)>;
-    let mut grouped: BTreeMap<u32, RowChanges> = BTreeMap::new();
-    for &(r, c) in changes.keys().chain(styles.keys()) {
-        grouped
-            .entry(r)
-            .or_default()
-            .insert(c, (changes.get(&(r, c)), styles.get(&(r, c)).copied()));
-    }
-    let new_row = |r: u32, cells: RowChanges| {
-        let values = cells
-            .into_iter()
-            .map(|(c, v)| cell_xml(source, None, &prefix, (r, c), v))
-            .collect::<String>();
-        format!("<{prefix}row r=\"{r}\">{values}</{prefix}row>")
-    };
+    let mut grouped = grouped_changes(changes, styles);
     let mut edits = Vec::new();
     let mut row_no = 0;
     for row in data
@@ -1015,70 +1193,28 @@ fn rewrite_sheet(
             .unwrap_or(row_no + 1);
         while grouped.first_key_value().is_some_and(|(r, _)| *r < row_no) {
             let (r, cells) = grouped.pop_first().unwrap();
-            edits.push((row.range().start, row.range().start, new_row(r, cells)));
+            edits.push((
+                row.range().start,
+                row.range().start,
+                new_row(&prefix, r, cells),
+            ));
         }
-        let Some(mut cells) = grouped.remove(&row_no) else {
-            continue;
-        };
-        let mut col = 0;
-        for node in row
-            .children()
-            .filter(|n| n.is_element() && n.tag_name().name() == "c")
-        {
-            let pos = node
-                .attribute("r")
-                .and_then(address)
-                .unwrap_or((row_no, col + 1));
-            col = pos.1;
-            while cells.first_key_value().is_some_and(|(c, _)| *c < col) {
-                let (c, v) = cells.pop_first().unwrap();
-                edits.push((
-                    node.range().start,
-                    node.range().start,
-                    cell_xml(source, None, &prefix, (row_no, c), v),
-                ));
-            }
-            if let Some(v) = cells.remove(&col) {
-                edits.push((
-                    node.range().start,
-                    node.range().end,
-                    cell_xml(source, Some(node), &package::prefix(source, node), pos, v),
-                ));
-            }
-        }
-        if !cells.is_empty() {
-            let extra = cells
-                .into_iter()
-                .map(|(c, v)| cell_xml(source, None, &prefix, (row_no, c), v))
-                .collect();
-            let edit = if let Some(ext) = child(row, "extLst") {
-                (ext.range().start, ext.range().start, extra)
-            } else {
-                package::insert_end(source, row, extra)
-            };
-            edits.push(edit);
-        }
-        if let Some(spans) = row.attribute_node("spans") {
-            let r = spans.range();
-            edits.push((r.start, r.end, String::new()));
+        if let Some(cells) = grouped.remove(&row_no) {
+            edits.extend(row_edits(source, row, row_no, &prefix, cells));
         }
     }
     if !grouped.is_empty() {
-        let extra = grouped.into_iter().map(|(r, c)| new_row(r, c)).collect();
+        let extra = grouped
+            .into_iter()
+            .map(|(r, c)| new_row(&prefix, r, c))
+            .collect();
         edits.push(package::insert_end(source, data, extra));
     }
     if let Some(a) = child(root, "dimension").and_then(|d| d.attribute_node("ref")) {
-        if let Some((mut lo, mut hi)) = region(a.value()) {
-            for &(r, c) in changes.keys().chain(styles.keys()) {
-                lo = (lo.0.min(r), lo.1.min(c));
-                hi = (hi.0.max(r), hi.1.max(c));
-            }
+        if let Some(value) = dimension_edit(a.value(), changes.keys().chain(styles.keys()).copied())
+        {
             let range = a.range_value();
-            edits.push((
-                range.start,
-                range.end,
-                format!("{}:{}", label(lo), label(hi)),
-            ));
+            edits.push((range.start, range.end, value));
         }
     }
     package::splice(source, edits)

@@ -6,6 +6,26 @@ use std::{
     io::{Cursor, Read},
 };
 
+const IWORK_PREVIEWS: [&str; 5] = [
+    "QuickLook/Preview.pdf",
+    "preview.pdf",
+    "preview.jpg",
+    "preview.png",
+    "QuickLook/Thumbnail.jpg",
+];
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_iwork_preview(path: &std::path::Path) -> Result<(Vec<u8>, bool)> {
+    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut archive = zip::ZipArchive::new(std::io::BufReader::new(file))
+        .map_err(|_| "无法读取 iWork 文件包。")?;
+    let part = IWORK_PREVIEWS
+        .into_iter()
+        .find(|part| archive.index_for_name(part).is_some())
+        .ok_or("此 iWork 文档没有内嵌预览。")?;
+    Ok((package::bytes(&mut archive, part)?, part.ends_with(".pdf")))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Block {
@@ -480,13 +500,7 @@ impl Publication {
             }
         } else if matches!(ext, "pages" | "numbers" | "key") {
             book = Self::new("iWork 内嵌预览");
-            for file in [
-                "QuickLook/Preview.pdf",
-                "preview.pdf",
-                "preview.jpg",
-                "preview.png",
-                "QuickLook/Thumbnail.jpg",
-            ] {
+            for file in IWORK_PREVIEWS {
                 if z.index_for_name(file).is_none() {
                     continue;
                 }

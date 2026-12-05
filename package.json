@@ -15,7 +15,9 @@
     "test:browser": "npm run build && node tests/browser.mjs",
     "bench": "node tests/performance.mjs",
     "preview": "vite preview",
-    "desktop": "tauri"
+    "desktop": "cargo run --manifest-path native/Cargo.toml --release --locked --",
+    "desktop:build": "cargo build --manifest-path native/Cargo.toml --release --locked",
+    "desktop:legacy": "tauri"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",

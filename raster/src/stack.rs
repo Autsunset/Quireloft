@@ -14,17 +14,17 @@ pub struct Channel {
     pub name: String,
     pub color: Option<[u8; 3]>,
 }
-#[derive(Default, Serialize)]
+#[derive(Clone, Default, Serialize)]
 pub struct Calibration {
     pub x: Option<Scale>,
     pub y: Option<Scale>,
     pub z: Option<Scale>,
     pub time: Option<Scale>,
 }
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct PlanePosition {
-    z: Option<Scale>,
-    time: Option<Scale>,
+    pub z: Option<Scale>,
+    pub time: Option<Scale>,
 }
 #[derive(Serialize)]
 pub struct Series {
