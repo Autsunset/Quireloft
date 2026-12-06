@@ -1,33 +1,35 @@
-# 页间原生桌面版
+# Quireloft native desktop app
 
-Windows x64 和 Linux x64 共用 Rust 与 CPUI 界面及 Rust 文档引擎。Windows 可执行文件可直接启动，无需 WebView2。
+**English** · **[简体中文 →](README.zh-CN.md)** · [Project README](../README.md)
 
-Windows 构建需要 MSVC C++ 构建工具和 Windows SDK。Ubuntu 构建需要 `libfontconfig1-dev`。
+Windows x64 and Linux x64 share the same Rust desktop app. The window, input, and controls use [CPUI](https://github.com/DEEIX-AI/cpui), which draws the interface on the CPU. The Windows executable runs without WebView2.
 
-在源码目录根部运行以下命令。
+The CPUI revision is pinned in [Cargo.toml](Cargo.toml). The desktop app calls the [PDF](../pdf), [Office](../office), [CAD](../cad), [TIFF](../raster), and [text](../text) engines directly through Cargo path dependencies. It parses and renders documents locally.
+
+## Local builds
+
+On Windows, install the MSVC C++ build tools and Windows SDK. On Ubuntu, install `libfontconfig1-dev`. Run these commands from the repository root:
 
 ```sh
 cargo test --manifest-path native/Cargo.toml --locked
 cargo build --manifest-path native/Cargo.toml --release --locked
 ```
 
-程序位于 `native/target/release/`。Windows 运行 `quireloft.exe`，Linux 运行 `quireloft`。可传入 `验收样本/物资清单.xlsx` 等文件路径来打开文档。保存会写回原文件，验收时使用样本副本。
+The executable is in `native/target/release/`: `quireloft.exe` on Windows and `quireloft` on Linux. Pass the path to your own document as an argument to open it. Saving writes back to the original file; work on a copy if you are trying out the editor.
 
-Linux 的文件选择器调用 `zenity` 或 `kdialog`，系统打印调用 CUPS 的 `lp`。
+On Linux, the file picker uses `zenity` or `kdialog`, and printing uses the CUPS `lp` command. Release builds check for updates in the background. When an update is available, use the status bar to download it and confirm the restart. The installation directory must be writable; Linux also needs `curl`.
 
-发行版在后台检查新版本。发现新版后，状态栏可下载更新并在确认后重启。Linux 需要系统的 `curl`，安装目录或便携目录需要当前用户可写。[Quireloft Releases](https://github.com/Autsunset/Quireloft/releases)
+## Release packages
 
-## 发行包
-
-打包脚本使用 Python 3.11 或更新版本。Windows 安装包需要 NSIS 的 `makensis`，Linux 包使用 `readelf` 检查所需的 glibc 版本。
+Packaging requires Python 3.11 or later. The Windows installer uses NSIS `makensis`; the Linux packager uses `readelf` to check the required glibc version.
 
 ```sh
 python scripts/package-windows.py --platform windows
 python3 scripts/package-windows.py --platform linux --max-glibc 2.39
 ```
 
-在对应平台构建后运行该平台的打包命令。Linux 命令适用于 Ubuntu 24.04 发行构建。输出位于 `交付/原生/`，包含便携包、原生源码包和 SHA-256 清单。Windows 另生成安装程序。
+Run the packaging command on the corresponding platform after building. The Linux command targets Ubuntu 24.04 release builds. Output goes to `交付/原生/`, including the portable package, native source archive, and SHA-256 checksums. Windows also gets an installer.
 
-安装程序支持 `/S /ACCEPTLICENSE=1` 静默安装。可用 `/STARTMENU=1`、`/DESKTOP=1` 和 `/ASSOCIATE=1` 启用开始菜单快捷方式、桌面快捷方式和文件关联，传 `0` 关闭对应选项。升级时省略参数会沿用当前安装的选择。安装程序检测到正在使用的旧版本时会中止，关闭应用后可重试。
+Use `/S /ACCEPTLICENSE=1` for a silent Windows install. Set `/STARTMENU=1`, `/DESKTOP=1`, or `/ASSOCIATE=1` to enable Start menu shortcuts, desktop shortcuts, or file associations. Pass `0` to disable an option. Upgrades retain previous choices if you omit the flags. Close Quireloft before running an upgrade.
 
-发布新版时先更新 `native/Cargo.toml` 和 `native/Cargo.lock`，然后推送同版本的 `v<版本号>` 标签。GitHub Actions 会在两端完成测试和打包后发布 Release。`*-app` 或 `*-app.exe` 用于升级已有便携版，新用户下载相应便携包或安装程序。
+To release a new version, update `native/Cargo.toml` and `native/Cargo.lock`, then push the matching `v<version>` tag. GitHub Actions tests and packages the release on both platforms. The `*-app` and `*-app.exe` files update an existing portable install. For a fresh install, use a portable package or the Windows installer from [Quireloft Releases](https://github.com/Autsunset/Quireloft/releases).

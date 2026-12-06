@@ -1,71 +1,87 @@
 # Quireloft · 页间
 
-页间是一款本地文档阅读和编辑器。可在同一窗口分屏查看 PDF、Office 文档、代码、图片和 CAD 图纸。文档解析在本机完成。
+[![Read in Simplified Chinese](docs/assets/zh-cn.svg)](README.zh-CN.md)
 
-Quireloft is a local document reader and editor. Open documents side by side, search their contents, and edit text, Word files and spreadsheets in one workspace.
+Quireloft is a native desktop workspace for reading, comparing, and lightly editing local files. When you just need to check a PDF, fix a few spreadsheet cells, or edit a few lines of code, you can do it in one window without switching among WPS, Office, and VS Code. The desktop app and its document engines are written in **Rust**, with a native interface built on **CPUI**. Files are parsed and rendered on your computer.
 
-## 原生桌面版
+**[Download for Windows or Linux](https://github.com/Autsunset/Quireloft/releases)** · [Supported formats](docs/formats.md) · [Build and release guide](native/README.md)
 
-Windows x64 提供安装包和便携包，Linux x64 提供便携包。安装后，页间会在后台检查新版本。[下载与版本记录](https://github.com/Autsunset/Quireloft/releases)
+[![Quireloft workspace with an XLSX workbook, a PDF, a Word document, and an SVG open in four panes](docs/screenshots/mixed-workspace.png)](docs/screenshots/mixed-workspace.png)
 
-Windows 和 Linux 共用 Rust 和 CPUI 的原生桌面入口。原生版直接调用 Rust 文档引擎，支持多文件标签、可拖动分隔线的左右分屏、Excel 框选复制与编辑、文本编辑、Word 文本段编辑，以及 PDF、图片、TIFF 和二维 CAD 预览。科研 TIFF 支持 C/Z/T、通道叠加、原始灰度、带标定的矩形测量和 ImageJ ROI 导出。超过 2 MiB 的 UTF-8 和带 BOM 的 UTF-16 文本按块编辑。正常退出时保存标签、分屏和未保存草稿。PDF 支持多页拼版、小册子、水印和导出打印版 PDF。PDF 和图片也可通过系统打印。保存会写回打开的文件，试用时可以打开样本的副本。
+*An XLSX workbook, a PDF, a DOCX document, and an SVG in one window. Click any screenshot to open the full-size PNG.*
 
-在项目根目录启动原生版。
+## What you can do
+
+- **Compare files in any layout.** Drag a tab to any pane edge for a side-by-side or stacked view. Split a pane again to mix both directions. A PDF and a Word document are one example; you can combine any supported file types.
+- **Read and make quick edits.** Search, merge, split, or print PDFs. Edit text and basic formatting in Word documents, select and edit ranges in Excel or CSV, and work with plain text and source code.
+- **Preview as you write.** Markdown, LaTeX, SVG, and Mermaid have source, preview, and live split views. Jump from the JSON outline to the matching location in the source.
+- **Inspect drawings and scientific images.** Pan and zoom through 2D DWG and DXF drawings. In TIFF and OME-TIFF, switch channels, Z slices, and time points, overlay channels, read raw intensities, measure calibrated rectangles, and export ImageJ ROIs.
+
+**Version 0.1.29 explicitly recognizes 93 file extensions**, including aliases such as `.jpg` and `.jpeg`. It also opens plain text and many source files. Preview, editing, and save options vary by format; see the [full list](docs/formats.md).
+
+## Technology stack
+
+The Windows and Linux app shares one Rust codebase. [CPUI](https://github.com/DEEIX-AI/cpui) is the native desktop framework behind the window and controls, and it draws the interface on the CPU. The app calls its Rust document engines directly. The Windows build runs without WebView2.
+
+| Component | Libraries and responsibilities |
+| --- | --- |
+| [Desktop](native/Cargo.toml) | `cpui` for the interface and input; `syntect` for syntax highlighting |
+| [PDF](pdf/Cargo.toml) | `hayro` for rendering; `lopdf` for PDF structure and page operations |
+| [Office](office/Cargo.toml) | `calamine` for importing workbooks such as XLS, XLSB, and ODS; `quick-xml` for worksheet XML |
+| [CAD](cad/Cargo.toml) and [scientific images](raster/Cargo.toml) | `acadrust` for DWG and DXF; `tiff` for TIFF decoding |
+| [Text](text/Cargo.toml) and [previews](native/Cargo.toml) | `quireloft-text` for chunked text; `pulldown-cmark`, `latex-rust`, `resvg`, and `mermaid-rs-renderer` for markup and graphics |
+
+## Performance and footprint
+
+Quireloft renders PDF pages near the viewport, loads worksheets on demand, evicts sheet data over its cache budget, and reads large text files in chunks. Search and saves can run in the background.
+
+In one v0.1.29 test on Windows 11 x64 (Core i7-12800HX, 24 logical processors), a PDF, DOCX, XLSX, and SVG stayed visible in four panes for about 15 seconds after loading. The process used **about 84 MiB of private working set** (median) and **less than 0.01% average CPU** across all logical processors while idle. Files in the Windows installation directory totaled **about 70 MiB**. Resource use varies with the files and what you do with them.
+
+## More screenshots
+
+| Live Markdown preview | DWG construction drawing |
+| --- | --- |
+| [![Markdown source beside a live preview with a table, Mermaid diagram, and LaTeX equations](docs/screenshots/markdown-live-preview.png)](docs/screenshots/markdown-live-preview.png) | [![Detail of a DWG construction drawing, with wiring routes, device positions, and annotations](docs/screenshots/cad-construction-detail.png)](docs/screenshots/cad-construction-detail.png) |
+| Edit the source while checking the layout, diagrams, and equations. | Zoom in on wiring routes, equipment, and annotations. |
+
+## Installation and build
+
+The [Releases page](https://github.com/Autsunset/Quireloft/releases) has an installer and a portable package for Windows x64, and a portable package for Linux x64. Quireloft checks for updates in the background.
+
+Run from the repository root. You can pass a file path after `--` to open it at startup.
 
 ```sh
-cargo run --manifest-path native/Cargo.toml --release --locked -- "验收样本/物资清单.xlsx"
+cargo run --manifest-path native/Cargo.toml --release --locked
 ```
 
-在 Windows x64 和 Linux x64 上均可用 `cargo build --manifest-path native/Cargo.toml --release --locked` 构建。程序位于 `native/target/release/`，Windows 文件名是 `quireloft.exe`，Linux 文件名是 `quireloft`。Linux 的文件对话框使用 `zenity` 或 `kdialog`，打印使用 CUPS 的 `lp` 命令。
+Use `cargo build --manifest-path native/Cargo.toml --release --locked` to build on Windows or Linux x64. The executable is in `native/target/release/`: `quireloft.exe` on Windows and `quireloft` on Linux. Linux uses `zenity` or `kdialog` for file dialogs and the CUPS `lp` command for printing.
 
-通过文件栏上方的图标打开文件或添加文件夹。各文件夹独立展开和收起，可按名称筛选或重开最近 30 个项目。按 Ctrl+Shift+O 或拖入文件夹也能添加。正常退出时保存文件夹分组、展开状态及最近记录。
+On Windows you can choose Start menu and desktop shortcuts, and whether to add Quireloft to **Open with**. Your default apps stay in place. The installer removes detected older versions while keeping documents, drafts, and workspaces. On Linux, run `python3 install-desktop.py` in the extracted portable directory to register a desktop entry, or add `--uninstall` to remove it. Files opened from the system or command line go to the running window if there is one.
 
-原生版首次启动时会读取旧版的本地工作区，恢复已打开的文件、活动标签、文件栏目录和最近记录。旧版已保存的草稿以独立副本打开，原件及旧版草稿保留在原处。已有原生工作区时沿用该工作区。
+## Usage notes
 
-Windows 安装时可以分别选择开始菜单快捷方式、桌面快捷方式和文件关联。全新安装默认勾选开始菜单快捷方式，升级沿用上次的选择。选择文件关联会将页间添加到系统的「打开方式」，并保留现有默认应用。安装器会在安装前移除检测到的旧原生版和旧 JS 版，并保留文档、草稿和工作区。Linux 便携包可在解压目录运行 `python3 install-desktop.py` 注册桌面入口，运行同一脚本并加上 `--uninstall` 可移除。从系统或命令行再次打开文件时，文件进入已有的页间窗口。
+### Workspace
 
-顶栏的下拉菜单可切换已打开的标签。横向拖动标签可调整顺序，拖到窗格边缘可分屏，拖到中央可放入该窗格。分隔线可调整，窗格可放大、移动或收起。中键点击标签可以关闭它，未保存的更改会先提示确认。
+Use the sidebar buttons to open files or add folders. Folders can be expanded, collapsed, and filtered by name. Reopen up to 30 recent items, or add a folder by dropping it into the window or pressing **Ctrl+Shift+O**. Quireloft remembers folder groups, open tabs, splits, and drafts.
 
-状态栏的「应用图标」可以在五款内置图标中切换，也可以导入自己的 PNG 或 ICO。选择保存在本机，按「重启应用」后生效。
+Drag a tab along the tab bar to reorder it, to an edge to split the pane, or to the center to place it in that pane. Resize panes by dragging their dividers. Middle-click a tab to close it; Quireloft prompts if there are unsaved changes. The status bar lets you pick a built-in app icon or import a PNG or ICO.
 
-在工作表中，拖动鼠标可选中矩形区域。按住 Shift 点击或按方向键可延伸选区，拖到视口边缘可继续滚动选择。Ctrl+C 复制选区，Ctrl+V 从选区左上角粘贴表格，Delete 清空选区。Ctrl+Z / Ctrl+Y 撤销和重做本次保存前的操作。Ctrl+F 会在后台查找当前工作表，结果可跳转到对应单元格。对选区应用的格式会随保存写入工作簿。
+**Ctrl+Shift+S** saves an editable file to a new path. Quireloft saves Word documents and workbooks imported through conversion as `.docx` or `.xlsx`. Regular saves write to the original file. Drafts are saved in the background and can be restored after an unexpected exit.
 
-切换工作表时，原生版会在后台加载目标工作表，并释放非当前工作表中超出缓存预算的解析数据。未保存修改和撤销历史随工作簿保留。
+### Spreadsheets and text
 
-原生版可在表格和源码之间切换查看 CSV、TSV 和 TAB。表格支持拖动框选、复制及单元格编辑。大文件按记录分块，跨块的长记录可在源码视图编辑。表格编辑保留其他字段的引号、换行和原文件 BOM。
+Drag to select a rectangular range. Use **Ctrl+C** to copy it, **Ctrl+V** to paste from the top left, **Delete** to clear it, and **Ctrl+Z / Ctrl+Y** to undo or redo. **Ctrl+F** searches the current sheet. CSV, TSV, and TAB can switch between grid and source views, and cell edits preserve quoting and line breaks in untouched fields.
 
-原生文本编辑可自动识别 UTF-8、带 BOM 的 UTF-16 和 GB18030。普通文本、Markdown 和分块文本提供 22 种重读及保存编码，并可设置 LF、CRLF 或 CR。重读只重新解释磁盘字节，保存时逐块转换大文本。Ctrl+F 查找全文，大文本在后台逐块搜索，结果显示匹配行号和上下文，并切换到对应的文本块。
+Text files support full-text search and syntax highlighting for common source languages. Quireloft can detect UTF-8, UTF-16 with a BOM, and GB18030; it offers 22 encodings and lets you choose LF, CRLF, or CR line endings. Supported UTF-8 and UTF-16 files over 2 MiB can be edited in chunks. Start a new Markdown or text document with **Ctrl+N**.
 
-原生版在后台保存文档，大文本边写入边更新分块索引。保存期间可以切换并编辑其他标签。普通文本和 Markdown 的当前标签也可继续编辑，后续修改会保持为未保存。
+### Word, PDF, and other documents
 
-可编辑的文档支持「另存为」和 Ctrl+Shift+S。另存会保留原文件，并在成功后让当前标签指向新文件。导入的旧格式 Word 文档和工作簿可编辑后保存为 `.docx` 或 `.xlsx`。其他文档另存时沿用原扩展名。
+Use **Edit text** or right-click a paragraph in Word. Character formatting and paragraph alignment can be saved back to DOCX, including edits to headers and footers. Word, PowerPoint, and EPUB support full-text search.
 
-点击标签栏右侧的 `+` 或按 Ctrl+N 可开始写未命名文档。首次保存时选择 `.md` 或 `.txt` 文件名。未命名文档也会写入工作区草稿。
+PDF supports continuous scrolling, zoom, page jumps, and text layer search. Merge unencrypted PDFs, rearrange pages, split a document, or export page images. Print layouts include multiple pages per sheet, booklets, and watermarks. Quireloft can also open PDFs or preview images embedded in Apple Pages, Numbers, and Keynote files.
 
-有未保存修改时，原生版会在后台更新工作区草稿。异常退出后重开会尝试恢复最近一次写入的草稿，原件已变化的草稿可在「待恢复草稿」中导出。
+## Community links
 
-Markdown 提供源码、阅读和实时分栏三种视图。阅读视图支持标题目录跳转、表格、列表、引用与代码块。HTML 按原文显示，图片显示替代文字。
+[CPUI](https://github.com/DEEIX-AI/cpui) · [Rust](https://www.rust-lang.org/) · [LINUX DO](https://linux.do/)
 
-LaTeX 源码可切换到阅读或实时分栏预览。原生版在后台提取章节和正文，并绘制支持的公式。Markdown 阅读视图也支持 `$…$` 和 `$$…$$`。预览使用内置数学字体，未能排版的公式显示原始表达式。
-
-SVG 提供源码、图像和实时分栏视图。预览在后台本地绘制，最长边为 2048 像素，隐藏标签后释放位图。仅加载 SVG 内嵌的受支持位图资源。
-
-Mermaid 的 `.mmd`、`.mermaid` 文件可切换源码、图像和实时分栏，Markdown 的 `mermaid` 代码块也能显示图表。单图预览最多支持 32 KiB 和 400 行。解析失败时保留源码并显示提示。
-
-代码文件打开后可直接编辑，支持等宽字体、行号和语法高亮。HTML 可从文档右上角用默认浏览器打开已保存的文件。
-
-JSON 编辑器可展开「JSON 结构」侧栏。点击对象或数组中的节点可在源码中定位，结构栏保留键的原始顺序、重复键和长整数的原始写法。
-
-在 Word 中，点「编辑文字」选择文字段，也可以右键点击段落。可在正文、页眉和页脚之间切换。格式可应用到整段文字或指定字符范围。字体、字号、粗体、斜体、下划线、字色和段落对齐会随保存写回 DOCX。修改和格式可随工作区草稿恢复。
-
-Word 阅读视图按文档纸张和边距显示，保留显式分页，并按内容估算自动分页。表格显示合并单元格、列宽和底色。当前页面按需加载内嵌图片。
-
-在 Word、PPT 和 EPUB 中按 `Ctrl+F` 可查找全文，并跳到匹配位置。Word 查找覆盖正文、表格、页眉和页脚。
-
-PDF 可连续滚动、缩放和跳页。原生版按需绘制当前视口附近的页面。Ctrl+F 可查找文档的文字层，按上一处或下一处跳到匹配文字。可用「合并 PDF」添加其他未加密的 PDF，跨文件调整页面顺序并移除不需要的页面。输出保留选入页面的文字和矢量内容，可保存为新的 PDF。
-
-对未加密的 PDF，「PDF 导出」可逐页、按固定页数或按指定范围拆分，也可把指定页面导出为 PNG、JPEG 或合成长图。图片可选彩色、灰度和黑白。批量导出到同一目录，已有同名文件时会提示。
-
-Pages、Numbers 和 Keynote 文件内嵌的 PDF 可用原生阅读器滚动、查找、打印、合并或导出。只有图片预览的文件可查看预览图。
-
-[构建与发布说明](native/README.md) · [许可证](LICENSE)
+[Build and release guide](native/README.md) · [License](LICENSE)
