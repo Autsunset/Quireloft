@@ -12,6 +12,9 @@ const BACKGROUND: Color = Color::hex(0x17221e);
 const RASTER_MARGIN: f32 = 128.0;
 const MAX_RASTER_EDGE: f32 = 8192.0;
 const MAX_RASTER_PIXELS: f32 = 16_777_216.0;
+const MAX_CAD_THREADS: usize = 4;
+const PARALLEL_PRIMITIVES: usize = 100_000;
+const TILE_MARGIN: u32 = 3;
 
 pub struct CadDocument {
     drawing: Arc<Drawing>,
@@ -323,23 +326,28 @@ impl RasterWorker {
         let (requests, views) = mpsc::channel::<(CadView, Arc<AtomicBool>)>();
         let (send, results) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut painter = CadPaint {
-                drawing,
-                stop: Arc::new(AtomicBool::new(false)),
-                origin: (0.0, 0.0),
-                scale: 1.0,
-                scratch: Vec::new(),
-                strokes: Vec::new(),
+            let mut painter = CadPaint::new(drawing, Arc::new(AtomicBool::new(false)));
+            let threads = if painter.drawing.primitives() >= PARALLEL_PRIMITIVES {
+                std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(MAX_CAD_THREADS)
+            } else {
+                1
             };
-            let mut context = Context::new(cpui::Theme::dark());
-            context.set_text_antialias(cpui::TextAntialias::Grayscale);
+            let mut context = CadPaint::context();
             let mut target = None;
             while let Ok((view, cancel)) = views.recv() {
                 if cancel.load(Ordering::Relaxed) {
                     continue;
                 }
                 painter.stop = Arc::clone(&cancel);
-                let result = painter.render(view, &mut context, &mut target);
+                let result = if threads == 1 {
+                    painter.render(view, &mut context, &mut target)
+                } else {
+                    // Spare cores render different regions without sharing a
+                    // renderer or changing the order of overlapping geometry.
+                    painter.render_parallel(view, threads)
+                };
                 if painter.stop.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -389,21 +397,122 @@ struct CadPaint {
 }
 
 impl CadPaint {
+    fn new(drawing: Arc<Drawing>, stop: Arc<AtomicBool>) -> Self {
+        Self {
+            drawing,
+            stop,
+            origin: (0.0, 0.0),
+            scale: 1.0,
+            scratch: Vec::new(),
+            strokes: Vec::new(),
+        }
+    }
+
+    fn render_parallel(&self, view: CadView, threads: usize) -> RasterResult {
+        let (w, h, dpi) = view.raster_size();
+        let (width, height) = ((w * dpi) as u32, (h * dpi) as u32);
+        let rows = (threads as u32).min(height.max(1));
+        let stride = width as usize * 4;
+        let mut pixels = vec![0; stride * height as usize];
+        std::thread::scope(|scope| {
+            let mut tasks = Vec::new();
+            let mut bands = pixels.as_mut_slice();
+            for row in 0..rows {
+                let top = height * row / rows;
+                let bottom = height * (row + 1) / rows;
+                let (band, rest) = bands.split_at_mut((bottom - top) as usize * stride);
+                bands = rest;
+                tasks.push(
+                    scope.spawn(move || self.render_band(view, dpi, width, height, top, band)),
+                );
+            }
+            for task in tasks {
+                task.join().unwrap()?;
+            }
+            Ok::<(), cpui::Error>(())
+        })?;
+        Ok(Raster {
+            view,
+            dpi,
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    fn render_band(
+        &self,
+        view: CadView,
+        dpi: f32,
+        width: u32,
+        height: u32,
+        top: u32,
+        pixels: &mut [u8],
+    ) -> Result<(), cpui::Error> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let stride = width as usize * 4;
+        let rows = pixels.len() / stride;
+        let first = top.saturating_sub(TILE_MARGIN);
+        let end = (top + rows as u32 + TILE_MARGIN).min(height);
+        // Offscreen truncates physical sizes. The extra fraction ensures the
+        // requested number of pixels also survives fractional display scales.
+        let mut target = Self::target(
+            (width as f32 + 0.25) / dpi,
+            ((end - first) as f32 + 0.25) / dpi,
+            dpi,
+        )?;
+        let mut painter = Self::new(Arc::clone(&self.drawing), Arc::clone(&self.stop));
+        painter.origin = (
+            view.origin.0 + RASTER_MARGIN,
+            view.origin.1 + RASTER_MARGIN - first as f32 / dpi,
+        );
+        painter.scale = view.scale;
+        let mut context = Self::context();
+        context.frame(&mut target, &mut painter);
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let image = target.snapshot();
+        let start = (top - first) as usize * width as usize;
+        let source = &image.pixels[start..start + rows * width as usize];
+        for (dest, pixel) in pixels.chunks_exact_mut(4).zip(source) {
+            dest.copy_from_slice(&Self::rgba(pixel));
+        }
+        Ok(())
+    }
+
+    fn context() -> Context {
+        let mut context = Context::new(cpui::Theme::dark());
+        context.set_text_antialias(cpui::TextAntialias::Grayscale);
+        context
+    }
+
+    fn target(w: f32, h: f32, dpi: f32) -> Result<Offscreen, cpui::Error> {
+        static FONTS: OnceLock<cpui::FontSet> = OnceLock::new();
+        // The view is already split across workers; do not spawn helpers
+        // inside every tile.
+        Ok(
+            Offscreen::with_fonts(w, h, dpi, FONTS.get_or_init(crate::theme::fonts))?
+                .with_threads(1),
+        )
+    }
+
+    fn rgba(pixel: &u32) -> [u8; 4] {
+        [(*pixel >> 16) as u8, (*pixel >> 8) as u8, *pixel as u8, 255]
+    }
+
     fn render(
         &mut self,
         view: CadView,
         context: &mut Context,
         target: &mut Option<((f32, f32, f32), Offscreen)>,
     ) -> RasterResult {
-        static FONTS: OnceLock<cpui::FontSet> = OnceLock::new();
         let (w, h, dpi) = view.raster_size();
         let key = (w, h, dpi);
         if target.as_ref().is_none_or(|(size, _)| *size != key) {
-            *target = Some((
-                key,
-                Offscreen::with_fonts(w, h, dpi, FONTS.get_or_init(crate::theme::fonts))?
-                    .with_threads(1),
-            ));
+            *target = Some((key, Self::target(w, h, dpi)?));
         }
         let (_, target) = target.as_mut().unwrap();
         self.origin = (view.origin.0 + RASTER_MARGIN, view.origin.1 + RASTER_MARGIN);
@@ -414,11 +523,7 @@ impl CadPaint {
         let pixels = if self.stop.load(Ordering::Relaxed) {
             Vec::new()
         } else {
-            image
-                .pixels
-                .iter()
-                .flat_map(|pixel| [(*pixel >> 16) as u8, (*pixel >> 8) as u8, *pixel as u8, 255])
-                .collect()
+            image.pixels.iter().flat_map(Self::rgba).collect()
         };
         Ok(Raster {
             view,

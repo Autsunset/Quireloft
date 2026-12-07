@@ -28,6 +28,7 @@ struct Block {
     items: Vec<Item>,
     bounds: Bounds,
     depth: usize,
+    primitives: usize,
 }
 
 struct Item {
@@ -122,6 +123,10 @@ fn invalid() -> String {
 }
 
 impl Drawing {
+    pub(super) fn primitives(&self) -> usize {
+        self.blocks[0].primitives
+    }
+
     pub(super) fn open(path: &Path, extension: &str) -> Result<(Self, String), String> {
         let mut drawing =
             quireloft_cad::preview_drawing(fs::read(path).map_err(|e| e.to_string())?, extension)?;
@@ -152,6 +157,7 @@ impl Drawing {
                         items: Vec::new(),
                         bounds: Bounds::empty(),
                         depth: 0,
+                        primitives: 0,
                     })
                 })
                 .collect(),
@@ -185,6 +191,7 @@ impl Drawing {
             items: Vec::new(),
             bounds: Bounds::empty(),
             depth: 0,
+            primitives: 0,
         };
         while let [mode, ink, ..] = commands {
             let color = drawing_ink(*ink as u32);
@@ -277,6 +284,11 @@ impl Drawing {
                 _ => return Err(invalid()),
             };
             if bounds.valid() {
+                let primitives = match shape {
+                    Shape::Insert { block, .. } => blocks[block].as_ref().unwrap().primitives,
+                    _ => 1,
+                };
+                block.primitives = block.primitives.saturating_add(primitives);
                 block.bounds.union(bounds);
                 block.items.push(Item { bounds, shape });
             }
@@ -472,6 +484,37 @@ mod tests {
     use super::*;
     use crate::cad_document::{CadPaint, CadView, BACKGROUND, RASTER_MARGIN};
     use std::sync::Arc;
+
+    #[test]
+    fn parallel_bands_preserve_strokes_across_boundaries_at_fractional_dpi() {
+        let points = vec![0.0, 0x00ff00 as f64, 2.0, 0.0, -200.0, 0.0, 200.0];
+        let drawing = Drawing::from_geometry(&[[0, points.len()]], Vec::new(), points).unwrap();
+        let mut painter = CadPaint::new(Arc::new(drawing), Arc::new(AtomicBool::new(false)));
+        let view = CadView {
+            size: (280.0, 220.0),
+            origin: (140.0, 110.0),
+            scale: 1.0,
+            dpi: 1.25,
+        };
+        let serial = painter
+            .render(view, &mut CadPaint::context(), &mut None)
+            .unwrap();
+        let parallel = painter.render_parallel(view, 4).unwrap();
+        assert_eq!(
+            (parallel.width, parallel.height),
+            (serial.width, serial.height)
+        );
+        let differing = parallel
+            .pixels
+            .chunks_exact(4)
+            .zip(serial.pixels.chunks_exact(4))
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 1))
+            .count();
+        assert!(
+            differing <= 4,
+            "{differing} pixels changed across render bands"
+        );
+    }
 
     #[test]
     fn repeated_blocks_exceed_the_old_vertex_limit_and_render_at_their_insertion_points() {
