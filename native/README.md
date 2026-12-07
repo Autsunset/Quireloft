@@ -17,7 +17,7 @@ cargo build --manifest-path native/Cargo.toml --release --locked
 
 The executable is in `native/target/release/`: `quireloft.exe` on Windows and `quireloft` on Linux. Pass the path to your own document as an argument to open it. Saving writes back to the original file; work on a copy if you are trying out the editor.
 
-On Linux, the file picker uses `zenity` or `kdialog`, and printing uses the CUPS `lp` command. Release builds check for updates in the background. When an update is available, use the status bar to download it and confirm the restart. The installation directory must be writable; Linux also needs `curl`.
+On Linux, the file picker uses `zenity` or `kdialog`, and printing uses the CUPS `lp` command. Release builds download updates automatically and install them when you quit. In **Settings → About → Updates**, you can switch off automatic updates, update manually, or choose a download source. Automatic source selection tries the quickest responding source first. You can also use GitHub directly, choose a listed mirror, or enter an HTTPS mirror prefix that accepts the full GitHub download URL. Quireloft always gets version and checksum information from GitHub. The installation directory must be writable; Linux also needs `curl`.
 
 ## Release packages
 

@@ -708,6 +708,10 @@ impl Quireloft {
         app.preferences.language.activate();
         if let Ok(error) = std::env::var("QUIRELOFT_UPDATE_ERROR") {
             app.updater.report(error);
+        } else if app.store.is_some() && app.updater.supported() {
+            if let Some(error) = update::take_error() {
+                app.updater.report(error);
+            }
         }
         app
     }
@@ -2276,10 +2280,11 @@ impl Quireloft {
                     });
                 }
                 let has_update = self.updater.available();
-                let label = if has_update {
-                    tr("设置 · 有可用更新")
-                } else {
-                    tr("设置")
+                let attention = self.updater.needs_attention();
+                let label = match (has_update, attention) {
+                    (true, _) => tr("设置 · 有可用更新"),
+                    (_, true) => tr("设置 · 更新失败"),
+                    _ => tr("设置"),
                 };
                 if ui
                     .button(tr("设置"))
@@ -2291,12 +2296,12 @@ impl Quireloft {
                     .clicked()
                 {
                     self.settings_query.clear();
-                    if has_update {
+                    if attention {
                         self.settings_page = SettingsPage::About;
                     }
                     ui.open_dialog(SETTINGS);
                 }
-                if has_update {
+                if attention {
                     ui.row()
                         .w(5)
                         .h(5)
@@ -2313,6 +2318,7 @@ impl Quireloft {
         let theme = ui.theme();
         let height = (ui.window_size().1 - 112.0).clamp(230.0, 350.0);
         let writable = self.store.is_some();
+        let mut update_source_changed = false;
         ui.dialog(SETTINGS).children(|ui| {
             ui.row().w_fill().h(28).gap(6).children(|ui| {
                 ui.heading(tr("设置"));
@@ -2443,15 +2449,39 @@ impl Quireloft {
                                                 .muted();
                                             });
                                         ui.text(tr("更新")).text_sm().muted();
-                                        ui.row()
+                                        if self.updater.supported() {
+                                            ui.column()
+                                                .w_fill()
+                                                .gap(8)
+                                                .disabled(!writable)
+                                                .children(|ui| {
+                                                    changed |= settings::preferences_row(
+                                                        ui,
+                                                        tr("自动更新"),
+                                                        tr("后台下载更新，正常退出后安装"),
+                                                        &mut self.preferences.auto_update,
+                                                    );
+                                                    update_source_changed = settings::update_source_row(
+                                                        ui,
+                                                        &mut self.preferences,
+                                                    );
+                                                    changed |= update_source_changed;
+                                                });
+                                        }
+                                        ui.column()
                                             .w_fill()
                                             .p(12)
-                                            .gap(10)
+                                            .gap(6)
                                             .rounded(8)
                                             .bg(theme.muted)
                                             .children(|ui| {
                                                 ui.text(tr("软件更新")).w_fill();
-                                                update = self.updater.show(ui);
+                                                update = self.updater.show(
+                                                    ui,
+                                                    self.preferences.auto_update,
+                                                    self.preferences.update_source,
+                                                    &self.preferences.update_mirror,
+                                                );
                                             });
                                         ui.text(tr("链接")).text_sm().muted();
                                         ui.column()
@@ -2498,6 +2528,9 @@ impl Quireloft {
                     });
                 });
         });
+        if update_source_changed {
+            self.updater.source_changed();
+        }
         if changed {
             self.preferences.language.activate();
             if let Some(store) = &self.store {
@@ -2679,7 +2712,7 @@ impl App for Quireloft {
 
         self.app_icon.sync_window();
         self.app_icon.poll(ui);
-        self.updater.poll(ui);
+        self.updater.receive(ui);
         let theme = ui.theme();
         #[cfg(windows)]
         {
@@ -2728,10 +2761,7 @@ impl App for Quireloft {
         let (update, restart_for_icon) = self.settings(ui);
         if let Some(update) = update {
             // CPUI's programmatic close bypasses close_requested.
-            if self.store.is_some()
-                && !self.session_write_failed
-                && self.close_requested(ui.window())
-            {
+            if self.store.is_some() && !self.session_write_failed && self.prepare_close() {
                 if let Ok(mut pending) = self.restart.lock() {
                     *pending = Some(update);
                     ui.close_window();
@@ -2744,10 +2774,7 @@ impl App for Quireloft {
             self.updater.restore(update);
         }
         if restart_for_icon {
-            if self.store.is_some()
-                && !self.session_write_failed
-                && self.close_requested(ui.window())
-            {
+            if self.store.is_some() && !self.session_write_failed && self.prepare_close() {
                 self.restart_for_icon.store(true, Ordering::Relaxed);
                 ui.close_window();
                 return;
@@ -2780,6 +2807,12 @@ impl App for Quireloft {
                 self.pdf_export = None;
             }
         }
+        self.updater.poll(
+            ui,
+            self.preferences.auto_update && self.store.is_some(),
+            self.preferences.update_source,
+            &self.preferences.update_mirror,
+        );
         self.checkpoint(ui);
     }
 
@@ -2803,6 +2836,22 @@ impl App for Quireloft {
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
+        if !self.prepare_close() {
+            return false;
+        }
+        if self.preferences.auto_update && self.store.is_some() && !self.session_write_failed {
+            if let Ok(mut pending) = self.restart.lock() {
+                if let Some(update) = self.updater.take_for_exit() {
+                    *pending = Some(update);
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Quireloft {
+    fn prepare_close(&mut self) -> bool {
         if self
             .pdf_export
             .as_ref()

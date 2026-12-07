@@ -1,5 +1,6 @@
 use crate::locale::tr;
 use crate::locale::Language;
+use crate::update::{self, Source};
 use cpui::{FontKind, IconName, Key, Shortcut, Ui};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
@@ -53,6 +54,10 @@ impl SettingsPage {
         query.is_empty()
             || self.label().to_lowercase().contains(query)
             || words.to_lowercase().contains(query)
+            || (self == Self::About
+                && ["自动更新", "更新来源", "自定义镜像"]
+                    .iter()
+                    .any(|label| tr(label).to_lowercase().contains(query)))
     }
 }
 
@@ -63,6 +68,9 @@ pub struct Preferences {
     pub show_library: bool,
     pub reduce_motion: bool,
     pub language: Language,
+    pub auto_update: bool,
+    pub update_source: Source,
+    pub update_mirror: String,
 }
 
 impl Default for Preferences {
@@ -72,6 +80,9 @@ impl Default for Preferences {
             show_library: false,
             reduce_motion: false,
             language: Language::System,
+            auto_update: true,
+            update_source: Source::Auto,
+            update_mirror: String::new(),
         }
     }
 }
@@ -121,6 +132,26 @@ impl Preferences {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn update_settings_default_to_on_for_existing_profiles_and_remember_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join(FILE), r#"{"show_library":true}"#).unwrap();
+    let mut preferences = Preferences::load(directory.path());
+    assert!(preferences.show_library);
+    assert!(preferences.auto_update);
+    assert!(preferences.update_source == Source::Auto);
+
+    preferences.auto_update = false;
+    preferences.update_source = Source::Custom;
+    preferences.update_mirror = "https://mirror.example/proxy".into();
+    preferences.save(directory.path()).unwrap();
+    let saved = Preferences::load(directory.path());
+    assert!(!saved.auto_update);
+    assert!(saved.update_source == Source::Custom);
+    assert_eq!(saved.update_mirror, preferences.update_mirror);
+}
+
 pub fn preferences_row(ui: &mut Ui<'_>, label: &str, description: &str, value: &mut bool) -> bool {
     let theme = ui.theme();
     ui.row()
@@ -135,6 +166,88 @@ pub fn preferences_row(ui: &mut Ui<'_>, label: &str, description: &str, value: &
                 ui.text(description).w_fill().text_sm().muted();
             });
             ui.switch(value, "").aria_label(label).changed()
+        })
+}
+
+pub fn update_source_row(ui: &mut Ui<'_>, preferences: &mut Preferences) -> bool {
+    let theme = ui.theme();
+    ui.column()
+        .w_fill()
+        .p(12)
+        .gap(8)
+        .rounded(8)
+        .bg(theme.muted)
+        .children(|ui| {
+            let mut changed = ui.row().w_fill().gap(8).children(|ui| {
+                ui.text(tr("更新来源")).w_fill();
+                ui.select(
+                    &mut preferences.update_source,
+                    &[
+                        (Source::Auto, tr("自动（按延迟选择）")),
+                        (Source::GitHub, tr("GitHub 官方源")),
+                        (Source::GhProxy, "gh-proxy.com"),
+                        (Source::GhFast, "ghfast.top"),
+                        (Source::Custom, tr("自定义镜像")),
+                    ],
+                )
+                .small()
+                .w(172)
+                .aria_label(tr("更新来源"))
+                .changed()
+            });
+            ui.text(tr("版本与校验信息始终来自 GitHub，镜像只用于下载。"))
+                .text_sm()
+                .muted();
+            let show_mirror = match preferences.update_source {
+                Source::Custom => true,
+                Source::Auto => !preferences.update_mirror.is_empty(),
+                _ => false,
+            };
+            if show_mirror {
+                let mut draft =
+                    ui.local("update-mirror-input", || preferences.update_mirror.clone());
+                let saved = ui.row().w_fill().gap(6).children(|ui| {
+                    let input = ui
+                        .text_input(&mut draft)
+                        .small()
+                        .w_fill()
+                        .placeholder("https://mirror.example")
+                        .aria_label(tr("自定义镜像"))
+                        .response();
+                    let candidate = if draft.trim().is_empty() {
+                        Some(String::new())
+                    } else {
+                        update::mirror_prefix(&draft)
+                    };
+                    let pending = candidate
+                        .as_ref()
+                        .is_some_and(|url| *url != preferences.update_mirror);
+                    let save = ui
+                        .button(tr("保存镜像"))
+                        .small()
+                        .disabled(!pending)
+                        .clicked();
+                    candidate.filter(|_| pending && (save || input.submitted()))
+                });
+                if let Some(value) = saved {
+                    draft.clone_from(&value);
+                    preferences.update_mirror = value;
+                    changed = true;
+                }
+                if !draft.trim().is_empty() && update::mirror_prefix(&draft).is_none() {
+                    ui.text(tr("请输入不含账号、查询参数或片段的 HTTPS 地址。"))
+                        .text_sm()
+                        .muted();
+                } else {
+                    ui.text(tr(
+                        "镜像地址应为 HTTPS 前缀，应用会追加完整的 GitHub 下载地址。",
+                    ))
+                    .text_sm()
+                    .muted();
+                }
+                ui.local_mut("update-mirror-input", String::new, |value| *value = draft);
+            }
+            changed
         })
 }
 

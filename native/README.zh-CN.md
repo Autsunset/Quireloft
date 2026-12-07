@@ -21,7 +21,7 @@ cargo build --manifest-path native/Cargo.toml --release --locked
 
 Linux 的文件选择器调用 `zenity` 或 `kdialog`，系统打印调用 CUPS 的 `lp`。
 
-发行版在后台检查新版本。发现新版后，状态栏可下载更新并在确认后重启。Linux 需要系统的 `curl`，安装目录或便携目录需要当前用户可写。[Quireloft Releases](https://github.com/Autsunset/Quireloft/releases)
+发行版默认在后台下载更新，正常退出后安装。可在「设置 → 关于 → 更新」关闭自动更新、手动更新或更改下载来源。自动模式优先尝试响应最快的来源，也可以直连 GitHub、指定内置镜像，或填写能接收完整 GitHub 下载地址的 HTTPS 镜像前缀。版本与校验信息始终来自 GitHub。Linux 需要系统的 `curl`，安装目录或便携目录需要当前用户可写。[Quireloft Releases](https://github.com/Autsunset/Quireloft/releases)
 
 ## 发行包
 

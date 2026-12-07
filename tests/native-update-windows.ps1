@@ -12,6 +12,8 @@ try {
         QUIRELOFT_UPDATE_STAGE = $stage
         QUIRELOFT_UPDATE_TARGET = $target
         QUIRELOFT_UPDATE_INSTALLER = '0'
+        QUIRELOFT_UPDATE_RELAUNCH = '1'
+        QUIRELOFT_UPDATE_ERROR_FILE = (Join-Path $work 'update-error')
     }
     foreach ($name in (@($environment.Keys) + @('QUIRELOFT_UPDATE_SIZE', 'QUIRELOFT_UPDATE_DIGEST'))) {
         $previous[$name] = [Environment]::GetEnvironmentVariable($name)
@@ -45,6 +47,23 @@ try {
     }
     if ((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath "$stage.previous")) {
         throw 'The update helper left a staged or backup executable behind.'
+    }
+    $env:QUIRELOFT_UPDATE_RELAUNCH = '0'
+    $env:QUIRELOFT_UPDATE_DIGEST = $oldDigest
+    Copy-Item (Join-Path $env:SystemRoot 'System32/cmd.exe') $stage
+    $env:QUIRELOFT_UPDATE_SIZE = (Get-Item -LiteralPath $stage).Length
+    # In automatic mode the helper must apply the update without starting the app.
+    $script = $worker.Replace('Start-Process -FilePath $target', 'throw "Automatic update relaunched the app"')
+    & $windowsPowerShell -NoProfile -NonInteractive -Command $script
+    if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $target).Hash -ne $oldDigest) {
+        throw 'The verified automatic update did not install without relaunching.'
+    }
+    Copy-Item $new $stage
+    $env:QUIRELOFT_UPDATE_SIZE = (Get-Item -LiteralPath $stage).Length
+    & $windowsPowerShell -NoProfile -NonInteractive -Command $script
+    if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $target).Hash -ne $oldDigest -or
+        !(Test-Path -LiteralPath $env:QUIRELOFT_UPDATE_ERROR_FILE -PathType Leaf)) {
+        throw 'A corrupted automatic update did not preserve the app and record its failure.'
     }
     Write-Output 'The Windows update helper rejected the invalid digest and applied the verified replacement.'
 } finally {

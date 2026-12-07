@@ -32,8 +32,15 @@ try {
     }
 } catch {
     $env:QUIRELOFT_UPDATE_ERROR = $_.Exception.Message
+    if ($env:QUIRELOFT_UPDATE_RELAUNCH -eq '0' -and $env:QUIRELOFT_UPDATE_ERROR_FILE) {
+        try {
+            [IO.File]::WriteAllText($env:QUIRELOFT_UPDATE_ERROR_FILE, $env:QUIRELOFT_UPDATE_ERROR)
+        } catch { }
+    }
 } finally {
     Remove-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue
     if ($installer) { Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue }
 }
-Start-Process -FilePath $target
+if ($env:QUIRELOFT_UPDATE_RELAUNCH -ne '0') {
+    Start-Process -FilePath $target
+}

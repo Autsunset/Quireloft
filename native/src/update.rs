@@ -7,14 +7,21 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tempfile::NamedTempFile;
+
+mod source;
+pub use source::{mirror_prefix, Source};
 
 pub const REPOSITORY: &str = "Autsunset/Quireloft";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_RELEASE: u64 = 512 * 1024;
 const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
+const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const UPDATE_ERROR_FILE: &str = ".quireloft-update-error";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Delivery {
@@ -65,6 +72,7 @@ struct Asset {
     digest: Option<String>,
 }
 
+#[derive(Clone)]
 struct Available {
     version: Version,
     url: String,
@@ -135,10 +143,10 @@ fn curl() -> Command {
     let mut command = Command::new("curl");
     command.args([
         "--disable",
+        "--globoff",
         "--fail",
         "--silent",
         "--show-error",
-        "--location",
         "--proto",
         "=https",
         "--proto-redir",
@@ -198,6 +206,23 @@ fn lookup(delivery: Delivery) -> Result<Option<Available>, String> {
     )
 }
 
+fn update_error_path(executable: &Path) -> PathBuf {
+    executable.with_file_name(UPDATE_ERROR_FILE)
+}
+
+pub fn take_error() -> Option<String> {
+    let executable = std::env::current_exe().ok()?;
+    let path = update_error_path(&executable);
+    let mut error = String::new();
+    File::open(&path)
+        .ok()?
+        .take(4097)
+        .read_to_string(&mut error)
+        .ok()?;
+    let _ = std::fs::remove_file(path);
+    (!error.is_empty() && error.len() <= 4096).then_some(error)
+}
+
 fn verify(path: &Path, length: u64, digest: &[u8; 32]) -> Result<(), String> {
     let mut file = File::open(path).map_err(|error| error.to_string())?;
     if file.metadata().map_err(|error| error.to_string())?.len() != length {
@@ -230,7 +255,12 @@ struct Staged {
     digest: [u8; 32],
 }
 
-fn download(candidate: &Available, directory: &Path) -> Result<Staged, String> {
+fn download(
+    candidate: &Available,
+    directory: &Path,
+    url: &str,
+    cancelled: &AtomicBool,
+) -> Result<Staged, String> {
     let mut file = tempfile::Builder::new()
         .prefix(".quireloft-update-")
         .tempfile_in(directory)
@@ -241,13 +271,18 @@ fn download(candidate: &Available, directory: &Path) -> Result<Staged, String> {
                 "無法寫入更新目錄，請確認有寫入權限 · {error}"
             )
         })?;
-    let mut request = curl()
+    let mut request = source::asset_request()
         .args([
             "--max-time",
             "600",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "10",
             "--max-filesize",
             &candidate.length.to_string(),
-            &candidate.url,
+            "--",
+            url,
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -259,11 +294,22 @@ fn download(candidate: &Available, directory: &Path) -> Result<Staged, String> {
                 "無法下載更新 · {error}"
             )
         })?;
-    let mut stream = request.stdout.take().expect("piped curl output");
-    let copied = io::copy(
-        &mut (&mut stream).take(candidate.length + 1),
-        file.as_file_mut(),
-    );
+    let stream = request.stdout.take().expect("piped curl output");
+    let mut stream = stream.take(candidate.length + 1);
+    let copied = (|| -> io::Result<u64> {
+        use std::io::Write;
+        let mut buffer = [0; 64 * 1024];
+        let mut size = 0;
+        while !cancelled.load(Ordering::Relaxed) {
+            let read = stream.read(&mut buffer)?;
+            if read == 0 {
+                return Ok(size);
+            }
+            file.write_all(&buffer[..read])?;
+            size += read as u64;
+        }
+        Err(io::Error::from(io::ErrorKind::Interrupted))
+    })();
     drop(stream);
     if !matches!(copied, Ok(bytes) if bytes == candidate.length) {
         let _ = request.kill();
@@ -276,7 +322,7 @@ fn download(candidate: &Available, directory: &Path) -> Result<Staged, String> {
         )
     })?;
     if !status.success() || !matches!(copied, Ok(bytes) if bytes == candidate.length) {
-        return Err(tr("从 GitHub 下载更新失败。").into());
+        return Err(tr("从所选来源下载更新失败。").into());
     }
     verify(file.path(), candidate.length, &candidate.digest)?;
     file.as_file()
@@ -288,6 +334,26 @@ fn download(candidate: &Available, directory: &Path) -> Result<Staged, String> {
         length: candidate.length,
         digest: candidate.digest,
     })
+}
+
+fn download_from_source(
+    candidate: &Available,
+    directory: &Path,
+    source: Source,
+    custom: &str,
+    cancelled: &AtomicBool,
+) -> Result<Staged, String> {
+    let mut result = Err(tr("从所选来源下载更新失败。").into());
+    for url in source.ranked_urls(&candidate.url, custom)? {
+        if cancelled.load(Ordering::Relaxed) {
+            break;
+        }
+        result = download(candidate, directory, &url, cancelled);
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
 }
 
 type Background<T> = Receiver<Result<T, String>>;
@@ -322,9 +388,14 @@ enum State {
     Current,
     UpToDate,
     Offered(Available),
-    Downloading(Background<Staged>, Version),
+    Downloading {
+        task: Background<Staged>,
+        candidate: Available,
+        cancelled: Arc<AtomicBool>,
+        automatic: bool,
+    },
     Ready(Staged),
-    Failed(String),
+    Failed(String, Option<Available>),
 }
 
 #[derive(Default)]
@@ -332,6 +403,7 @@ pub struct Updater {
     delivery: Option<Delivery>,
     executable: PathBuf,
     state: State,
+    next_check: Duration,
 }
 
 impl Updater {
@@ -340,50 +412,148 @@ impl Updater {
         Self {
             delivery: Delivery::detect(&executable),
             executable,
-            state: State::Start,
+            ..Self::default()
         }
+    }
+
+    pub fn supported(&self) -> bool {
+        self.delivery.is_some()
     }
 
     pub fn available(&self) -> bool {
         matches!(self.state, State::Offered(_) | State::Ready(_))
     }
 
-    pub fn poll(&mut self, ui: &Ui<'_>) {
+    pub fn needs_attention(&self) -> bool {
+        self.available() || matches!(self.state, State::Failed(..))
+    }
+
+    pub fn receive(&mut self, ui: &Ui<'_>) {
+        self.state = match std::mem::take(&mut self.state) {
+            State::Checking(task, manual) => match ready(&task) {
+                Some(Ok(Some(candidate))) => State::Offered(candidate),
+                Some(Ok(None)) if manual => State::UpToDate,
+                Some(Err(error)) if manual => State::Failed(error, None),
+                Some(Ok(None) | Err(_)) => State::Current,
+                None => State::Checking(task, manual),
+            },
+            State::Downloading {
+                task,
+                candidate,
+                cancelled,
+                automatic,
+            } => match ready(&task) {
+                Some(Ok(staged)) => State::Ready(staged),
+                Some(Err(error)) => {
+                    self.next_check = ui.elapsed() + CHECK_INTERVAL;
+                    State::Failed(error, Some(candidate))
+                }
+                None => State::Downloading {
+                    task,
+                    candidate,
+                    cancelled,
+                    automatic,
+                },
+            },
+            state => state,
+        };
+    }
+
+    pub fn poll(&mut self, ui: &mut Ui<'_>, automatic: bool, source: Source, custom: &str) {
         let Some(delivery) = self.delivery else {
             return;
         };
-        match &self.state {
-            State::Start => self.check(ui, false, delivery),
-            State::Checking(task, manual) => {
-                if let Some(result) = ready(task) {
-                    self.state = match result {
-                        Ok(Some(candidate)) => State::Offered(candidate),
-                        Ok(None) if *manual => State::UpToDate,
-                        Ok(None) => State::Current,
-                        Err(error) if *manual => State::Failed(error),
-                        Err(_) => State::Current,
-                    };
-                }
+        self.state = match std::mem::take(&mut self.state) {
+            State::Checking(_, false) if !automatic => State::Current,
+            State::Downloading {
+                candidate,
+                cancelled,
+                automatic: true,
+                ..
+            } if !automatic => {
+                cancelled.store(true, Ordering::Relaxed);
+                State::Offered(candidate)
             }
-            State::Downloading(task, _) => {
-                if let Some(result) = ready(task) {
-                    self.state = match result {
-                        Ok(staged) => State::Ready(staged),
-                        Err(error) => State::Failed(error),
-                    };
+            state => state,
+        };
+        match self.state {
+            State::Start if automatic => {
+                self.check(ui, false, delivery);
+                ui.request_repaint();
+            }
+            State::Offered(_) if automatic => {
+                self.start_download(ui, true, source, custom);
+                ui.request_repaint();
+            }
+            State::Current | State::UpToDate | State::Failed(..) if automatic => {
+                let delay = self.next_check.saturating_sub(ui.elapsed());
+                if delay.is_zero() {
+                    self.check(ui, false, delivery);
+                    ui.request_repaint();
+                } else {
+                    ui.request_repaint_after(delay);
                 }
             }
             _ => {}
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui<'_>) -> Option<Pending> {
+    pub fn source_changed(&mut self) {
+        match std::mem::take(&mut self.state) {
+            State::Downloading {
+                candidate,
+                cancelled,
+                ..
+            } => {
+                cancelled.store(true, Ordering::Relaxed);
+                self.state = State::Offered(candidate);
+            }
+            State::Failed(_, Some(candidate)) => self.state = State::Offered(candidate),
+            state => self.state = state,
+        }
+    }
+
+    fn start_download(&mut self, ui: &Ui<'_>, automatic: bool, source: Source, custom: &str) {
+        let candidate = match std::mem::take(&mut self.state) {
+            State::Offered(candidate) | State::Failed(_, Some(candidate)) => candidate,
+            state => {
+                self.state = state;
+                return;
+            }
+        };
+        let directory = self
+            .executable
+            .parent()
+            .expect("delivery directory")
+            .to_path_buf();
+        let requested = candidate.clone();
+        let custom = custom.to_owned();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&cancelled);
+        let task = background(ui, move || {
+            download_from_source(&requested, &directory, source, &custom, &cancel)
+        });
+        self.state = State::Downloading {
+            task,
+            candidate,
+            cancelled,
+            automatic,
+        };
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui<'_>,
+        automatic: bool,
+        source: Source,
+        custom: &str,
+    ) -> Option<Pending> {
         let Some(delivery) = self.delivery else {
             ui.text(tr("当前构建未启用应用内更新。")).muted();
             return None;
         };
         match &self.state {
-            State::Offered(candidate)
+            State::Offered(candidate) => {
                 if ui
                     .button(localized!(
                         "下载更新 {}",
@@ -392,21 +562,13 @@ impl Updater {
                         candidate.version
                     ))
                     .outline()
-                    .clicked() =>
-            {
-                let State::Offered(candidate) = std::mem::take(&mut self.state) else {
-                    unreachable!()
-                };
-                let version = candidate.version.clone();
-                let directory = self
-                    .executable
-                    .parent()
-                    .expect("delivery directory")
-                    .to_path_buf();
-                let task = background(ui, move || download(&candidate, &directory));
-                self.state = State::Downloading(task, version);
+                    .clicked()
+                {
+                    self.start_download(ui, false, source, custom);
+                }
             }
-            State::Downloading(_, version) => {
+            State::Downloading { candidate, .. } => {
+                let version = &candidate.version;
                 ui.text(localized!(
                     "正在下载 {version}",
                     "Downloading {version}",
@@ -414,33 +576,34 @@ impl Updater {
                 ))
                 .muted();
             }
-            State::Ready(staged)
+            State::Ready(staged) => {
+                let version = &staged.version;
                 if ui
                     .button(localized!(
-                        "重启更新 {}",
-                        "Restart to update to {}",
-                        "重啓更新 {}",
-                        staged.version
+                        "重启更新 {version}",
+                        "Restart to update to {version}",
+                        "重新啟動以更新至 {version}"
                     ))
                     .outline()
-                    .clicked() =>
-            {
-                let State::Ready(staged) = std::mem::take(&mut self.state) else {
-                    unreachable!()
-                };
-                return Some(Pending {
-                    delivery,
-                    executable: self.executable.clone(),
-                    staged,
-                });
-            }
-            State::Failed(error) => {
-                ui.text(error).muted();
-                if ui.button(tr("重试更新")).ghost().clicked() {
-                    self.check(ui, true, delivery);
+                    .clicked()
+                {
+                    return self.take_ready();
+                }
+                if automatic {
+                    ui.text(tr("也可在退出时安装。")).text_sm().muted();
                 }
             }
-            State::Current | State::UpToDate => {
+            State::Failed(error, candidate) => {
+                ui.text(error).muted();
+                if ui.button(tr("重试更新")).ghost().clicked() {
+                    if candidate.is_some() {
+                        self.start_download(ui, false, source, custom);
+                    } else {
+                        self.check(ui, true, delivery);
+                    }
+                }
+            }
+            State::Start | State::Current | State::UpToDate => {
                 if matches!(self.state, State::UpToDate) {
                     ui.text(localized!(
                         "已是最新版 {VERSION}",
@@ -456,13 +619,38 @@ impl Updater {
             State::Checking(..) => {
                 ui.text(tr("正在检查更新…")).muted();
             }
-            _ => {}
         }
         None
     }
 
     fn check(&mut self, ui: &Ui<'_>, manual: bool, delivery: Delivery) {
+        self.next_check = ui.elapsed() + CHECK_INTERVAL;
         self.state = State::Checking(background(ui, move || lookup(delivery)), manual);
+    }
+
+    fn take_ready(&mut self) -> Option<Pending> {
+        let delivery = self.delivery?;
+        match std::mem::take(&mut self.state) {
+            State::Ready(staged) => Some(Pending {
+                delivery,
+                executable: self.executable.clone(),
+                staged,
+                relaunch: true,
+            }),
+            state => {
+                self.state = state;
+                None
+            }
+        }
+    }
+
+    pub fn take_for_exit(&mut self) -> Option<Pending> {
+        if let State::Downloading { task, .. } = &self.state {
+            if let Some(Ok(staged)) = ready(task) {
+                self.state = State::Ready(staged);
+            }
+        }
+        self.take_ready().map(Pending::on_exit)
     }
 
     pub fn restore(&mut self, pending: Pending) {
@@ -470,11 +658,15 @@ impl Updater {
     }
 
     pub fn report(&mut self, error: String) {
-        self.state = State::Failed(localized!(
-            "自动更新失败 · {error}",
-            "Automatic update failed · {error}",
-            "自動更新失敗 · {error}"
-        ));
+        self.next_check = CHECK_INTERVAL;
+        self.state = State::Failed(
+            localized!(
+                "更新失败 · {error}",
+                "Update failed · {error}",
+                "更新失敗 · {error}"
+            ),
+            None,
+        );
     }
 }
 
@@ -482,6 +674,7 @@ pub struct Pending {
     delivery: Delivery,
     executable: PathBuf,
     staged: Staged,
+    relaunch: bool,
 }
 
 pub type Restart = Arc<Mutex<Option<Pending>>>;
@@ -491,10 +684,18 @@ pub fn restart_after_exit(restart: Restart) {
     if let Some(pending) = pending {
         let executable = pending.executable.clone();
         let mut launch = Command::new(&executable);
-        if let Err(error) = pending.apply() {
-            let _ = launch.env("QUIRELOFT_UPDATE_ERROR", error).spawn();
-        } else if !cfg!(windows) {
-            let _ = launch.spawn();
+        let relaunch = pending.relaunch;
+        match pending.apply() {
+            Err(error) if relaunch => {
+                let _ = launch.env("QUIRELOFT_UPDATE_ERROR", error).spawn();
+            }
+            Err(error) => {
+                let _ = std::fs::write(update_error_path(&executable), error);
+            }
+            Ok(()) if relaunch && !cfg!(windows) => {
+                let _ = launch.spawn();
+            }
+            _ => {}
         }
     }
 }
@@ -597,6 +798,73 @@ mod tests {
         assert!(verify(file.path(), 3, &[0; 32]).is_err());
     }
 
+    #[test]
+    fn disabling_auto_update_cancels_auto_downloads_but_keeps_manual_downloads() {
+        struct App(Updater);
+        impl cpui::App for App {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0.poll(ui, false, Source::Auto, "");
+            }
+        }
+
+        let mut surface = cpui::Offscreen::new(200.0, 100.0, 1.0).unwrap();
+        let mut context = cpui::Context::new(cpui::Theme::light());
+        for automatic in [true, false] {
+            let (_send, task) = mpsc::channel();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let mut app = App(Updater {
+                delivery: Some(Delivery::LinuxPortable),
+                state: State::Downloading {
+                    task,
+                    candidate: Available {
+                        version: Version::new(1, 0, 0),
+                        url: String::new(),
+                        length: 3,
+                        digest: [0; 32],
+                    },
+                    cancelled: Arc::clone(&cancelled),
+                    automatic,
+                },
+                ..Updater::default()
+            });
+            context.frame(&mut surface, &mut app);
+            assert_eq!(cancelled.load(Ordering::Relaxed), automatic);
+            assert_eq!(matches!(app.0.state, State::Offered(_)), automatic);
+            assert_eq!(matches!(app.0.state, State::Downloading { .. }), !automatic);
+        }
+    }
+
+    #[test]
+    fn normal_exit_can_install_a_download_completed_since_the_last_frame() {
+        let (send, task) = mpsc::channel();
+        let candidate = Available {
+            version: Version::new(1, 0, 0),
+            url: String::new(),
+            length: 3,
+            digest: [0; 32],
+        };
+        let mut updater = Updater {
+            delivery: Some(Delivery::LinuxPortable),
+            state: State::Downloading {
+                task,
+                candidate: candidate.clone(),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                automatic: true,
+            },
+            ..Updater::default()
+        };
+        assert!(updater.take_for_exit().is_none());
+        send.send(Ok(Staged {
+            file: NamedTempFile::new().unwrap(),
+            version: candidate.version,
+            length: candidate.length,
+            digest: candidate.digest,
+        }))
+        .unwrap();
+        assert!(!updater.take_for_exit().unwrap().relaunch);
+        assert!(updater.take_for_exit().is_none());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn installs_verified_binary_and_preserves_executable_mode() {
@@ -612,6 +880,7 @@ mod tests {
             let update = Pending {
                 delivery: Delivery::LinuxPortable,
                 executable: executable.clone(),
+                relaunch: true,
                 staged: Staged {
                     file,
                     length: 3,
@@ -637,6 +906,11 @@ mod tests {
 }
 
 impl Pending {
+    fn on_exit(mut self) -> Self {
+        self.relaunch = false;
+        self
+    }
+
     #[cfg(not(windows))]
     fn apply(self) -> Result<(), String> {
         verify(
@@ -690,6 +964,14 @@ impl Pending {
         .env("QUIRELOFT_UPDATE_TARGET", &self.executable)
         .env("QUIRELOFT_UPDATE_SIZE", self.staged.length.to_string())
         .env("QUIRELOFT_UPDATE_DIGEST", digest)
+        .env(
+            "QUIRELOFT_UPDATE_RELAUNCH",
+            if self.relaunch { "1" } else { "0" },
+        )
+        .env(
+            "QUIRELOFT_UPDATE_ERROR_FILE",
+            update_error_path(&self.executable),
+        )
         .env(
             "QUIRELOFT_UPDATE_INSTALLER",
             if self.delivery == Delivery::WinInstaller {
