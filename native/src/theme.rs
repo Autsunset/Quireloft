@@ -60,14 +60,34 @@ pub fn word_font(name: Option<&str>) -> FontKind {
 }
 
 pub fn icon_action(ui: &mut Ui<'_>, icon: IconName, label: &str, enabled: bool) -> Response {
-    ui.button(label)
-        .small()
-        .ghost()
-        .icon(icon)
-        .icon_only()
-        .tooltip(label)
-        .disabled(!enabled)
-        .response()
+    icon_action_with_tooltip(ui, icon, label, label, enabled)
+}
+
+pub fn icon_action_with_tooltip(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    label: &str,
+    tooltip: &str,
+    enabled: bool,
+) -> Response {
+    with_button_hover(ui, |ui| {
+        ui.button(label)
+            .small()
+            .ghost()
+            .icon(icon)
+            .icon_only()
+            .tooltip(tooltip)
+            .disabled(!enabled)
+            .response()
+    })
+}
+
+pub fn with_button_hover<R>(ui: &mut Ui<'_>, show: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    let mut theme = ui.theme();
+    // CPUI uses `muted` as the ghost button's hover fill. Tint only the
+    // button so it remains visible on the muted toolbars and status bar.
+    theme.muted = theme.muted.mix(theme.foreground, 0.09);
+    ui.with_theme(theme, show)
 }
 
 pub fn file_icon(ui: &mut Ui<'_>, path: &Path, folder: bool) {

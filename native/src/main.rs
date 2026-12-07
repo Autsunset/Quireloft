@@ -1791,25 +1791,17 @@ impl Quireloft {
                     .truncate()
                     .w_fill();
                 let copy = workbook_loaded.is_some_and(|loaded| {
-                    ui.button(tr("复制选区"))
-                        .small()
-                        .ghost()
-                        .icon(IconName::Copy)
-                        .icon_only()
-                        .tooltip(tr("复制选区"))
-                        .disabled(!loaded)
-                        .clicked()
+                    theme::icon_action(ui, IconName::Copy, tr("复制选区"), loaded).clicked()
                 });
                 let print = can_print
-                    && ui
-                        .button(tr("打印"))
-                        .small()
-                        .ghost()
-                        .icon(IconName::Printer)
-                        .icon_only()
-                        .tooltip(tr("打印 (Ctrl+P)"))
-                        .disabled(self.printing.is_some() || self.preparing_print.is_some())
-                        .clicked();
+                    && theme::icon_action_with_tooltip(
+                        ui,
+                        IconName::Printer,
+                        tr("打印"),
+                        tr("打印 (Ctrl+P)"),
+                        self.printing.is_none() && self.preparing_print.is_none(),
+                    )
+                    .clicked();
                 let merge = pdf
                     && theme::icon_action(
                         ui,
@@ -1828,24 +1820,22 @@ impl Quireloft {
                     .clicked();
                 let mut split = None;
                 if can_split {
-                    let horizontal = ui
-                        .button(tr("左右分屏"))
-                        .small()
-                        .ghost()
-                        .icon(IconName::PanelRight)
-                        .icon_only()
-                        .tooltip(tr("左右分屏 · 也可拖动标签到窗格边缘"))
-                        .disabled(candidate.is_none())
-                        .clicked();
-                    let vertical = ui
-                        .button(tr("上下分屏"))
-                        .small()
-                        .ghost()
-                        .icon(IconName::PanelBottom)
-                        .icon_only()
-                        .tooltip(tr("上下分屏 · 也可拖动标签到窗格边缘"))
-                        .disabled(candidate.is_none())
-                        .clicked();
+                    let horizontal = theme::icon_action_with_tooltip(
+                        ui,
+                        IconName::PanelRight,
+                        tr("左右分屏"),
+                        tr("左右分屏 · 也可拖动标签到窗格边缘"),
+                        candidate.is_some(),
+                    )
+                    .clicked();
+                    let vertical = theme::icon_action_with_tooltip(
+                        ui,
+                        IconName::PanelBottom,
+                        tr("上下分屏"),
+                        tr("上下分屏 · 也可拖动标签到窗格边缘"),
+                        candidate.is_some(),
+                    )
+                    .clicked();
                     if horizontal || vertical {
                         split = Some(if horizontal {
                             Side::Right
@@ -2007,15 +1997,12 @@ fn tab_card(
                 button
             });
             let label = localized!("关闭 {name}", "Close {name}", "關閉 {name}");
-            let dismiss = ui
-                .button(&label)
-                .small()
-                .ghost()
-                .icon(IconName::Close)
-                .icon_only()
-                .tooltip(&label)
-                .disabled(doc.saving.is_some() || floating)
-                .response();
+            let dismiss = theme::icon_action(
+                ui,
+                IconName::Close,
+                &label,
+                doc.saving.is_none() && !floating,
+            );
             (tab, dismiss)
         })
 }
@@ -2123,24 +2110,16 @@ impl PaneView<'_> {
                             } else {
                                 (tr("放大窗格"), IconName::WindowMaximize)
                             };
-                            if ui
-                                .button(label)
-                                .small()
-                                .ghost()
-                                .icon(icon)
-                                .icon_only()
-                                .tooltip(label)
-                                .clicked()
-                            {
+                            if theme::icon_action(ui, icon, label, true).clicked() {
                                 Some(PaneAction::Zoom(index))
-                            } else if ui
-                                .button(tr("收起窗格"))
-                                .small()
-                                .ghost()
-                                .icon(IconName::Close)
-                                .icon_only()
-                                .tooltip(tr("收起窗格，保留标签"))
-                                .clicked()
+                            } else if theme::icon_action_with_tooltip(
+                                ui,
+                                IconName::Close,
+                                tr("收起窗格"),
+                                tr("收起窗格，保留标签"),
+                                true,
+                            )
+                            .clicked()
                             {
                                 Some(PaneAction::Close(index))
                             } else {
@@ -2265,13 +2244,13 @@ impl Quireloft {
                             Document::Tiff(tiff) => tiff.zoom_level(),
                             _ => doc.zoom,
                         };
-                        if ui
-                            .button(format_args!("{:.0}%", zoom * 100.0))
-                            .small()
-                            .ghost()
-                            .tooltip(tr("恢复 100% (Ctrl+0)"))
-                            .clicked()
-                        {
+                        if theme::with_button_hover(ui, |ui| {
+                            ui.button(format_args!("{:.0}%", zoom * 100.0))
+                                .small()
+                                .ghost()
+                                .tooltip(tr("恢复 100% (Ctrl+0)"))
+                                .clicked()
+                        }) {
                             doc.zoom_action = Some(ZoomAction::Reset);
                             ui.request_repaint();
                         }
@@ -2286,13 +2265,7 @@ impl Quireloft {
                     (_, true) => tr("设置 · 更新失败"),
                     _ => tr("设置"),
                 };
-                if ui
-                    .button(tr("设置"))
-                    .small()
-                    .ghost()
-                    .icon(IconName::Gear)
-                    .icon_only()
-                    .tooltip(label)
+                if theme::icon_action_with_tooltip(ui, IconName::Gear, tr("设置"), label, true)
                     .clicked()
                 {
                     self.settings_query.clear();

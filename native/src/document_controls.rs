@@ -11,13 +11,7 @@ pub fn mode_button(ui: &mut Ui<'_>, label: &str, icon: IconName, selected: bool)
         theme.surface.alpha(0.0)
     };
     ui.row().rounded(5).bg(background).children(|ui| {
-        ui.button(label)
-            .small()
-            .ghost()
-            .icon(icon)
-            .icon_only()
-            .tooltip(label)
-            .clicked()
+        crate::theme::icon_action(ui, icon, label, true).clicked()
     })
 }
 
@@ -33,18 +27,19 @@ pub fn encoding_menu(
     can_read: bool,
     can_save: bool,
 ) -> Option<EncodingAction> {
-    let button = ui
-        .button(target.label())
-        .small()
-        .ghost()
-        .aria_label(tr("文档编码"))
-        .tooltip(localized!(
-            "当前读取编码 {} · 点击可重读或设置保存编码",
-            "Current encoding {} · Click to reopen or set save encoding",
-            "目前讀取編碼 {} · 點擊可重讀或設定保存編碼",
-            source.label()
-        ))
-        .response();
+    let button = crate::theme::with_button_hover(ui, |ui| {
+        ui.button(target.label())
+            .small()
+            .ghost()
+            .aria_label(tr("文档编码"))
+            .tooltip(localized!(
+                "当前读取编码 {} · 点击可重读或设置保存编码",
+                "Current encoding {} · Click to reopen or set save encoding",
+                "目前讀取編碼 {} · 點擊可重讀或設定保存編碼",
+                source.label()
+            ))
+            .response()
+    });
     ui.dropdown_menu(&button)
         .side(Side::Top)
         .align(Align::End)
@@ -90,14 +85,15 @@ pub fn ending_menu(
     preserve: bool,
     enabled: bool,
 ) -> Option<Option<Ending>> {
-    let button = ui
-        .button(chosen.unwrap_or(current).label())
-        .small()
-        .ghost()
-        .tooltip(tr("文档换行符"))
-        .aria_label(tr("文档换行符"))
-        .disabled(!enabled)
-        .response();
+    let button = crate::theme::with_button_hover(ui, |ui| {
+        ui.button(chosen.unwrap_or(current).label())
+            .small()
+            .ghost()
+            .tooltip(tr("文档换行符"))
+            .aria_label(tr("文档换行符"))
+            .disabled(!enabled)
+            .response()
+    });
     ui.dropdown_menu(&button)
         .side(Side::Top)
         .align(Align::End)
