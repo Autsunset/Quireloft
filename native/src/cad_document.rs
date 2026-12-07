@@ -10,6 +10,8 @@ use scene::{Bounds, Drawing, Point, IDENTITY};
 
 const BACKGROUND: Color = Color::hex(0x17221e);
 const RASTER_MARGIN: f32 = 128.0;
+const MAX_RASTER_EDGE: f32 = 8192.0;
+const MAX_RASTER_PIXELS: f32 = 16_777_216.0;
 
 pub struct CadDocument {
     drawing: Arc<Drawing>,
@@ -63,29 +65,37 @@ impl CadDocument {
         let worker = self
             .worker
             .get_or_insert_with(|| RasterWorker::start(Arc::clone(&self.drawing), ui.waker()));
-        match worker.results.try_recv() {
-            Ok(raster) => {
-                worker.busy = false;
-                self.render_failed = raster.is_err();
-                if let Ok(raster) = raster {
-                    self.raster = Some(raster);
-                    self.revision = self.revision.wrapping_add(1);
-                }
-                ui.request_repaint();
-            }
-            Err(mpsc::TryRecvError::Disconnected) => return,
-            Err(mpsc::TryRecvError::Empty) => {}
-        }
-        if !worker.busy
-            && self.requested != Some(view)
-            && self
-                .raster
+        while let Ok((completed, result)) = worker.results.try_recv() {
+            if !worker
+                .cancel
                 .as_ref()
-                .is_none_or(|raster| !raster.covers(view))
-            && worker.requests.send(view).is_ok()
+                .is_some_and(|current| Arc::ptr_eq(current, &completed))
+            {
+                continue;
+            }
+            worker.cancel = None;
+            self.render_failed = result.is_err();
+            if let Ok(raster) = result {
+                self.raster = Some(raster);
+                self.revision = self.revision.wrapping_add(1);
+            }
+            ui.request_repaint();
+        }
+        if self
+            .raster
+            .as_ref()
+            .is_some_and(|raster| raster.covers(view))
         {
+            worker.cancel();
+            self.requested = None;
+            self.render_failed = false;
+        } else if self.requested != Some(view)
+            && !self
+                .requested
+                .is_some_and(|pending| worker.cancel.is_some() && pending.covers(view))
+        {
+            self.render_failed = !worker.request(view);
             self.requested = Some(view);
-            worker.busy = true;
         }
     }
 
@@ -98,6 +108,50 @@ impl CadDocument {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_dpi_drawing_keeps_the_display_resolution_up_to_4k() {
+        for (size, dpi) in [
+            ((3840.0, 2160.0), 1.0),
+            ((2560.0, 1440.0), 1.5),
+            ((1920.0, 1080.0), 2.0),
+        ] {
+            let view = CadView {
+                size,
+                origin: (0.0, 0.0),
+                scale: 1.0,
+                dpi,
+            };
+            let (width, height, raster_dpi) = view.raster_size();
+            assert_eq!(raster_dpi, dpi);
+            assert!((width * raster_dpi) * (height * raster_dpi) <= MAX_RASTER_PIXELS);
+        }
+    }
+
+    #[test]
+    fn a_pending_raster_covers_small_pans_but_not_a_different_zoom_or_dpi() {
+        let view = CadView {
+            size: (1000.0, 700.0),
+            origin: (500.0, 350.0),
+            scale: 1.5,
+            dpi: 2.0,
+        };
+        assert!(view.covers(CadView {
+            origin: (550.0, 345.0),
+            ..view
+        }));
+        assert!(!view.covers(CadView {
+            origin: (650.0, 350.0),
+            ..view
+        }));
+        assert!(!view.covers(CadView { scale: 2.0, ..view }));
+        assert!(!view.covers(CadView { dpi: 1.0, ..view }));
+    }
+}
+
 impl CadDocument {
     pub fn zoom_level(&self) -> f32 {
         self.zoom
@@ -105,9 +159,6 @@ impl CadDocument {
 
     pub fn show(&mut self, ui: &mut Ui<'_>, tag: u32, zoom: Option<ZoomAction>) {
         use crate::theme::icon_action;
-        if let Some(raster) = self.view(self.viewport, ui.scale_factor()) {
-            self.update_raster(ui, raster);
-        }
         let before = (self.zoom, self.pan);
         ui.row().w_fill().px(9).py(4).gap(4).children(|ui| {
             if icon_action(ui, IconName::Minus, tr("缩小"), self.zoom > 0.1).clicked() {
@@ -121,7 +172,13 @@ impl CadDocument {
                 self.pan = (0.0, 0.0);
             }
             ui.text(&self.version).text_sm().muted();
-            if self.raster.is_none() {
+            if self.raster.is_none()
+                || self.render_failed
+                || self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.cancel.is_some())
+            {
                 ui.text(if self.render_failed {
                     tr("无法绘制图纸。")
                 } else {
@@ -167,6 +224,9 @@ impl CadDocument {
             self.revision = self.revision.wrapping_add(1);
             ui.request_repaint();
         }
+        if let Some(view) = self.view(rect, ui.scale_factor()) {
+            self.update_raster(ui, view);
+        }
     }
 
     pub fn paint(&self, frame: &mut Frame<'_>, rect: Rect) {
@@ -198,6 +258,34 @@ struct CadView {
     dpi: f32,
 }
 
+impl CadView {
+    fn raster_size(self) -> (f32, f32, f32) {
+        let width = self.size.0 + 2.0 * RASTER_MARGIN;
+        let height = self.size.1 + 2.0 * RASTER_MARGIN;
+        let dpi = self
+            .dpi
+            .min(MAX_RASTER_EDGE / width.max(height))
+            .min((MAX_RASTER_PIXELS / width / height).sqrt());
+        (width, height, dpi)
+    }
+
+    fn covers(self, view: Self) -> bool {
+        let (width, height, dpi) = self.raster_size();
+        let (x, y) = (
+            view.origin.0 - self.origin.0 - RASTER_MARGIN,
+            view.origin.1 - self.origin.1 - RASTER_MARGIN,
+        );
+        let padding = RASTER_MARGIN / 4.0;
+        self.dpi == view.dpi
+            && self.scale == view.scale
+            && dpi >= view.raster_size().2
+            && x <= -padding
+            && y <= -padding
+            && x + width >= view.size.0 + padding
+            && y + height >= view.size.1 + padding
+    }
+}
+
 struct Raster {
     view: CadView,
     dpi: f32,
@@ -218,34 +306,26 @@ impl Raster {
     }
 
     fn covers(&self, view: CadView) -> bool {
-        let region = self.destination(view);
-        let padding = RASTER_MARGIN / 4.0;
-        self.view.dpi == view.dpi
-            && self.view.scale == view.scale
-            && region.x <= -padding
-            && region.y <= -padding
-            && region.right() >= view.size.0 + padding
-            && region.bottom() >= view.size.1 + padding
+        self.view.covers(view)
     }
 }
 
+type RasterResult = Result<Raster, cpui::Error>;
+
 struct RasterWorker {
-    requests: mpsc::Sender<CadView>,
-    results: mpsc::Receiver<Result<Raster, cpui::Error>>,
-    stop: Arc<AtomicBool>,
-    busy: bool,
+    requests: mpsc::Sender<(CadView, Arc<AtomicBool>)>,
+    results: mpsc::Receiver<(Arc<AtomicBool>, RasterResult)>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl RasterWorker {
     fn start(drawing: Arc<Drawing>, wake: Waker) -> Self {
-        let (requests, views) = mpsc::channel::<CadView>();
+        let (requests, views) = mpsc::channel::<(CadView, Arc<AtomicBool>)>();
         let (send, results) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let cancel = Arc::clone(&stop);
         std::thread::spawn(move || {
             let mut painter = CadPaint {
                 drawing,
-                stop: Arc::clone(&cancel),
+                stop: Arc::new(AtomicBool::new(false)),
                 origin: (0.0, 0.0),
                 scale: 1.0,
                 scratch: Vec::new(),
@@ -254,12 +334,16 @@ impl RasterWorker {
             let mut context = Context::new(cpui::Theme::dark());
             context.set_text_antialias(cpui::TextAntialias::Grayscale);
             let mut target = None;
-            while let Ok(view) = views.recv() {
+            while let Ok((view, cancel)) = views.recv() {
                 if cancel.load(Ordering::Relaxed) {
-                    break;
+                    continue;
                 }
+                painter.stop = Arc::clone(&cancel);
                 let result = painter.render(view, &mut context, &mut target);
-                if cancel.load(Ordering::Relaxed) || send.send(result).is_err() {
+                if painter.stop.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if send.send((cancel, result)).is_err() {
                     break;
                 }
                 wake.wake();
@@ -268,15 +352,30 @@ impl RasterWorker {
         Self {
             requests,
             results,
-            stop,
-            busy: false,
+            cancel: None,
+        }
+    }
+
+    fn request(&mut self, view: CadView) -> bool {
+        self.cancel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        if self.requests.send((view, Arc::clone(&cancel))).is_err() {
+            return false;
+        }
+        self.cancel = Some(cancel);
+        true
+    }
+
+    fn cancel(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
         }
     }
 }
 
 impl Drop for RasterWorker {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.cancel();
     }
 }
 
@@ -295,14 +394,9 @@ impl CadPaint {
         view: CadView,
         context: &mut Context,
         target: &mut Option<((f32, f32, f32), Offscreen)>,
-    ) -> Result<Raster, cpui::Error> {
+    ) -> RasterResult {
         static FONTS: OnceLock<cpui::FontSet> = OnceLock::new();
-        let w = view.size.0 + 2.0 * RASTER_MARGIN;
-        let h = view.size.1 + 2.0 * RASTER_MARGIN;
-        let dpi = view
-            .dpi
-            .min(6144.0 / w.max(h))
-            .min((5_000_000.0 / w / h).sqrt());
+        let (w, h, dpi) = view.raster_size();
         let key = (w, h, dpi);
         if target.as_ref().is_none_or(|(size, _)| *size != key) {
             *target = Some((
@@ -317,11 +411,15 @@ impl CadPaint {
         target.invalidate();
         context.frame(target, self);
         let image = target.snapshot();
-        let pixels = image
-            .pixels
-            .iter()
-            .flat_map(|pixel| [(*pixel >> 16) as u8, (*pixel >> 8) as u8, *pixel as u8, 255])
-            .collect();
+        let pixels = if self.stop.load(Ordering::Relaxed) {
+            Vec::new()
+        } else {
+            image
+                .pixels
+                .iter()
+                .flat_map(|pixel| [(*pixel >> 16) as u8, (*pixel >> 8) as u8, *pixel as u8, 255])
+                .collect()
+        };
         Ok(Raster {
             view,
             dpi,

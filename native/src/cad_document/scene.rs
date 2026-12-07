@@ -413,7 +413,10 @@ impl<F> Paint<'_, '_, F> {
                     .windows(2)
                     .map(|p| Stroke::Line(p[0].0, p[0].1, p[1].0, p[1].1)),
             );
-            self.frame.stroke(self.strokes, 1.0, color, self.clip);
+            // CAD centerlines should stay thin on high-DPI screens so nearby
+            // parallel lines remain distinguishable in the overview.
+            self.frame
+                .stroke(self.strokes, 1.0 / self.frame.scale(), color, self.clip);
         }
     }
 }
