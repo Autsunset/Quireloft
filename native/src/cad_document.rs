@@ -1,42 +1,15 @@
 use crate::document_zoom::ZoomAction;
 use crate::locale::tr;
-use cpui::{
-    App, Color, Context, Font, Frame, IconName, Offscreen, Rect, Sizing, Stroke, Ui, Waker,
-};
-use serde::Deserialize;
-use std::fs;
+use cpui::{App, Color, Context, Frame, IconName, Offscreen, Rect, Sizing, Stroke, Ui, Waker};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 
-type Point = [f64; 2];
-type Matrix = [f64; 6];
-const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-const MAX_VERTICES: usize = 1_000_000;
+mod scene;
+use scene::{Bounds, Drawing, Point, IDENTITY};
+
 const BACKGROUND: Color = Color::hex(0x17221e);
 const RASTER_MARGIN: f32 = 128.0;
-
-#[derive(Deserialize)]
-struct Metadata {
-    version: String,
-    blocks: Vec<[usize; 2]>,
-    texts: Vec<String>,
-}
-
-enum Item {
-    Path {
-        points: Vec<Point>,
-        fill: bool,
-        color: Color,
-    },
-    Label {
-        point: Point,
-        height: f64,
-        text: String,
-        alignment: f64,
-        color: Color,
-    },
-}
 
 pub struct CadDocument {
     drawing: Arc<Drawing>,
@@ -54,23 +27,10 @@ pub struct CadDocument {
 
 impl CadDocument {
     pub fn open(path: &Path, extension: &str) -> Result<Self, String> {
-        let mut drawing =
-            quireloft_cad::preview_drawing(fs::read(path).map_err(|e| e.to_string())?, extension)?;
-        let meta: Metadata =
-            serde_json::from_str(&drawing.metadata()?).map_err(|e| e.to_string())?;
-        let geometry = drawing.take_geometry();
-        let mut scene = Drawing {
-            items: Vec::new(),
-            bounds: Bounds::empty(),
-        };
-        let mut remaining = MAX_VERTICES;
-        scene.add_block(0, IDENTITY, &meta, &geometry, 0, &mut remaining)?;
-        if scene.items.is_empty() || !scene.bounds.valid() {
-            return Err(tr("这份图纸没有可显示的二维图元。").into());
-        }
+        let (scene, version) = Drawing::open(path, extension)?;
         Ok(Self {
             drawing: Arc::new(scene),
-            version: meta.version,
+            version,
             zoom: 1.0,
             pan: (0.0, 0.0),
             drag: None,
@@ -135,190 +95,6 @@ impl CadDocument {
         self.worker = None;
         self.drag = None;
         self.render_failed = false;
-    }
-}
-
-struct Drawing {
-    items: Vec<(Bounds, Item)>,
-    bounds: Bounds,
-}
-
-#[derive(Clone, Copy)]
-struct Bounds([f64; 4]);
-
-impl Bounds {
-    fn empty() -> Self {
-        Self([
-            f64::INFINITY,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            f64::NEG_INFINITY,
-        ])
-    }
-
-    fn include(&mut self, p: Point) {
-        if p.iter().all(|n| n.is_finite()) {
-            let [x, y, right, top] = &mut self.0;
-            *x = x.min(p[0]);
-            *y = y.min(p[1]);
-            *right = right.max(p[0]);
-            *top = top.max(p[1]);
-        }
-    }
-
-    fn valid(self) -> bool {
-        self.0.iter().all(|n| n.is_finite())
-    }
-
-    fn intersects(self, other: Self) -> bool {
-        let [left, bottom, right, top] = self.0;
-        let [x, y, b, t] = other.0;
-        left <= b && right >= x && bottom <= t && top >= y
-    }
-}
-
-impl Drawing {
-    fn add_block(
-        &mut self,
-        block: usize,
-        transform: Matrix,
-        meta: &Metadata,
-        data: &[f64],
-        depth: usize,
-        remaining: &mut usize,
-    ) -> Result<(), String> {
-        let invalid = || tr("CAD 图元数据无效。").to_owned();
-        let [from, to] = *meta.blocks.get(block).ok_or_else(invalid)?;
-        let mut commands = data.get(from..to).ok_or_else(invalid)?;
-        while !commands.is_empty() {
-            if depth > 48 || *remaining == 0 {
-                return Err(tr("图纸复杂度超过原生预览的上限。").into());
-            }
-            *remaining -= 1;
-            let ink = drawing_ink(*commands.get(1).ok_or_else(invalid)? as u32);
-            let (item, size) = match commands[0] as u32 {
-                mode @ (0 | 1) => {
-                    let len = *commands.get(2).ok_or_else(invalid)? as usize;
-                    let size = len
-                        .checked_mul(2)
-                        .and_then(|len| len.checked_add(3))
-                        .ok_or_else(invalid)?;
-                    let points = commands.get(3..size).ok_or_else(invalid)?;
-                    *remaining = remaining
-                        .checked_sub(len)
-                        .ok_or(tr("图纸复杂度超过原生预览的上限。"))?;
-                    let points = points
-                        .chunks_exact(2)
-                        .map(|p| point(transform, [p[0], p[1]]))
-                        .collect();
-                    (
-                        Item::Path {
-                            points,
-                            fill: mode == 1,
-                            color: ink,
-                        },
-                        size,
-                    )
-                }
-                2 => {
-                    let [_, _, x, y, ux, uy, vx, vy, start, sweep, ..] = commands else {
-                        return Err(invalid());
-                    };
-                    let segments = (sweep.abs() * 20.0).ceil().clamp(8.0, 128.0) as usize;
-                    *remaining = remaining
-                        .checked_sub(segments + 1)
-                        .ok_or(tr("图纸复杂度超过原生预览的上限。"))?;
-                    let points = (0..=segments)
-                        .map(|i| {
-                            let t = start + sweep * i as f64 / segments as f64;
-                            let (s, c) = t.sin_cos();
-                            point(transform, [x + ux * c + vx * s, y + uy * c + vy * s])
-                        })
-                        .collect();
-                    (
-                        Item::Path {
-                            points,
-                            fill: false,
-                            color: ink,
-                        },
-                        10,
-                    )
-                }
-                3 => {
-                    let [_, _, tid, x, y, _, _, vx, vy, align, _, ..] = commands else {
-                        return Err(invalid());
-                    };
-                    let text = meta.texts.get(*tid as usize).ok_or_else(invalid)?.clone();
-                    let at = point(transform, [*x, *y]);
-                    let end = point(transform, [x + vx, y + vy]);
-                    let height = (end[0] - at[0]).hypot(end[1] - at[1]);
-                    (
-                        Item::Label {
-                            point: at,
-                            height,
-                            text,
-                            alignment: *align,
-                            color: ink,
-                        },
-                        11,
-                    )
-                }
-                4 => {
-                    let [_, id, a, b, c, d, x, y, ..] = commands else {
-                        return Err(invalid());
-                    };
-                    self.add_block(
-                        *id as usize,
-                        combine(transform, [*a, *b, *c, *d, *x, *y]),
-                        meta,
-                        data,
-                        depth + 1,
-                        remaining,
-                    )?;
-                    commands = &commands[8..];
-                    continue;
-                }
-                _ => return Err(invalid()),
-            };
-            let mut bounds = Bounds::empty();
-            match &item {
-                Item::Path { points, .. } => {
-                    for &point in points {
-                        bounds.include(point);
-                    }
-                }
-                Item::Label {
-                    point,
-                    height,
-                    text,
-                    alignment,
-                    ..
-                } => {
-                    let width = height
-                        * text
-                            .lines()
-                            .map(|line| line.chars().count())
-                            .max()
-                            .unwrap_or(0) as f64;
-                    bounds.include([
-                        point[0] - width * alignment / 2.0,
-                        point[1] - height * text.lines().count() as f64,
-                    ]);
-                    bounds.include([
-                        point[0] + width * (1.0 - alignment / 2.0),
-                        point[1] + height,
-                    ]);
-                }
-            }
-            if bounds.valid() {
-                let [left, bottom, right, top] = bounds.0;
-                self.bounds.include([left, bottom]);
-                self.bounds.include([right, top]);
-                self.items.push((bounds, item));
-            }
-            commands = &commands[size..];
-        }
-        Ok(())
     }
 }
 
@@ -579,89 +355,16 @@ impl App for CadPaint {
             center.0 + f64::from(rect.w + 2.0 - x) / scale,
             center.1 + f64::from(y + 2.0) / scale,
         ]);
-        for (index, (bounds, item)) in self.drawing.items.iter().enumerate() {
-            if index % 256 == 0 && self.stop.load(Ordering::Relaxed) {
-                return;
-            }
-            if !bounds.intersects(visible) {
-                continue;
-            }
-            match item {
-                Item::Path {
-                    points,
-                    fill,
-                    color,
-                } => {
-                    self.scratch.clear();
-                    self.scratch.extend(points.iter().copied().map(project));
-                    if self
-                        .scratch
-                        .iter()
-                        .any(|p| !p.0.is_finite() || !p.1.is_finite())
-                    {
-                        continue;
-                    }
-                    if *fill {
-                        frame.polygon(&self.scratch, *color, rect);
-                    } else {
-                        self.strokes.clear();
-                        self.strokes.extend(
-                            self.scratch
-                                .windows(2)
-                                .map(|p| Stroke::Line(p[0].0, p[0].1, p[1].0, p[1].1)),
-                        );
-                        frame.stroke(&self.strokes, 1.0, *color, rect);
-                    }
-                }
-                Item::Label {
-                    point,
-                    height,
-                    text,
-                    alignment,
-                    color,
-                } => {
-                    let size = (*height * scale) as f32;
-                    let (x, y) = project(*point);
-                    if size < 5.0 || !size.is_finite() {
-                        continue;
-                    }
-                    let font = Font::ui(size.min(128.0));
-                    for (index, line) in text.lines().enumerate() {
-                        let w = frame.measure(font, line);
-                        frame.text(
-                            font,
-                            (x - w * *alignment as f32 / 2.0, y + index as f32 * size),
-                            line,
-                            *color,
-                            rect,
-                        );
-                    }
-                }
-            }
-        }
+        let mut view = scene::Paint {
+            frame,
+            clip: rect,
+            visible,
+            project,
+            scale,
+            stop: &self.stop,
+            scratch: &mut self.scratch,
+            strokes: &mut self.strokes,
+        };
+        self.drawing.paint_block(0, IDENTITY, &mut view);
     }
-}
-
-fn point([a, b, c, d, x, y]: Matrix, [px, py]: Point) -> Point {
-    [a * px + c * py + x, b * px + d * py + y]
-}
-
-fn combine([a, b, c, d, x, y]: Matrix, [e, f, g, h, px, py]: Matrix) -> Matrix {
-    [
-        a * e + c * f,
-        b * e + d * f,
-        a * g + c * h,
-        b * g + d * h,
-        a * px + c * py + x,
-        b * px + d * py + y,
-    ]
-}
-
-fn drawing_ink(rgb: u32) -> Color {
-    let light = |channel: u32| (channel + 255) / 2;
-    Color::hex(
-        (light((rgb >> 16) & 255_u32) << 16)
-            | (light((rgb >> 8) & 255_u32) << 8)
-            | light(rgb & 255_u32),
-    )
 }
