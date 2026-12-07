@@ -77,3 +77,7 @@ try {
         Remove-Item -LiteralPath $work -Recurse -Force
     }
 }
+
+# The last worker invocation is expected to reject a corrupt package. Report
+# success to CI only after the assertions and cleanup above have completed.
+exit 0
