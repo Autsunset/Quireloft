@@ -662,6 +662,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wheel_scrolls_markdown_source_and_plain_text_without_editing() {
+        struct EditorApp(TextDocument);
+        impl cpui::App for EditorApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0.show(ui, false, 1.0);
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let text: String = (1..=100)
+            .map(|row| format!("Document line {row}\n"))
+            .collect();
+        for filename in ["note.md", "note.txt"] {
+            let path = dir.path().join(filename);
+            fs::write(&path, &text).unwrap();
+            let mut doc = TextDocument::open(&path, None).unwrap();
+            if let Some(markdown) = &mut doc.markdown {
+                markdown.mode = Mode::Source;
+            }
+            let mut app = EditorApp(doc);
+
+            let mut surface = cpui::Offscreen::new(480.0, 320.0, 1.0).unwrap();
+            let mut context = cpui::Context::new(cpui::Theme {
+                motion: 0.0,
+                ..cpui::Theme::light()
+            });
+            context.input.pointer = Some((50.0, 65.0));
+            for _ in 0..3 {
+                context.frame(&mut surface, &mut app);
+            }
+            // Sample the text, away from the field border and scrollbar.
+            let body = |surface: &cpui::Offscreen| {
+                surface
+                    .snapshot()
+                    .pixels
+                    .chunks_exact(480)
+                    .skip(35)
+                    .take(220)
+                    .flat_map(|row| row[25..220].iter().copied())
+                    .collect::<Vec<_>>()
+            };
+            let before = body(&surface);
+            context.input.scroll_notches = true;
+            context.input.scroll = 120.0;
+            context.frame(&mut surface, &mut app);
+            assert_ne!(body(&surface), before, "{filename} did not scroll down");
+
+            context.input.scroll_notches = true;
+            context.input.scroll = -120.0;
+            context.frame(&mut surface, &mut app);
+            assert!(body(&surface) == before, "{filename} did not scroll back");
+            assert!(!app.0.dirty());
+        }
+    }
+
+    #[test]
     fn edits_during_save_remain_dirty_until_the_next_write() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("笔记.md");

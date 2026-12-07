@@ -6,7 +6,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
-cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "3b6677a15e038d70239e98792c002d9a9f5b075e" }
+cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "4ea6b9f500aca0d21bd0ae814363fe6ee94479d2" }
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 latex-rust = "=2.1.1"
