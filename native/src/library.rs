@@ -1,5 +1,5 @@
 use crate::locale::{localized, tr};
-use cpui::{Font, IconName, Response, Side, Ui};
+use cpui::{CursorIcon, Font, IconName, Response, Side, Ui};
 
 use crate::library_actions::{Actions, Command, Event, Item, MenuTarget};
 use crate::picker::Picker;
@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
-pub const SIDEBAR_WIDTH: f32 = 244.0;
+const DEFAULT_SIDEBAR_WIDTH: f32 = 245.0;
+const MIN_SIDEBAR_WIDTH: f32 = 190.0;
+const SIDEBAR_DIVIDER_WIDTH: f32 = 6.0;
 const MAX_RECENT: usize = 30;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -92,6 +94,7 @@ pub struct Library {
     opening_file: Option<PathBuf>,
     list_revision: u64,
     actions: Actions,
+    sidebar_width: Option<f32>,
     pub sidebar_requested: bool,
 }
 
@@ -566,6 +569,47 @@ impl Library {
         }
     }
 
+    pub fn sidebar_width(&self, window_width: f32) -> f32 {
+        Self::clamp_sidebar_width(
+            self.sidebar_width.unwrap_or(DEFAULT_SIDEBAR_WIDTH),
+            window_width,
+        )
+    }
+
+    fn clamp_sidebar_width(width: f32, window_width: f32) -> f32 {
+        width.clamp(MIN_SIDEBAR_WIDTH, (window_width / 2.).max(MIN_SIDEBAR_WIDTH))
+    }
+
+    fn sidebar_divider(&mut self, ui: &mut Ui<'_>, panel_width: f32, enabled: bool) {
+        let theme = ui.theme();
+        let (_, divider) = ui
+            .row()
+            .w(SIDEBAR_DIVIDER_WIDTH)
+            .h_fill()
+            .justify_end()
+            .bg(theme.muted)
+            .hover(|style| style.bg(theme.muted.mix(theme.accent, 0.20)))
+            .disabled(!enabled)
+            .children_with_response(|ui| {
+                ui.row().w(1).h_fill().bg(theme.border).children(|_| {});
+            });
+        if !enabled {
+            return;
+        }
+        ui.grab(&divider);
+        if divider.hovered() || divider.pressed() {
+            ui.set_cursor(CursorIcon::ResizeHorizontal);
+        }
+        if let Some((x, _)) = ui.pointer().filter(|_| divider.pressed()) {
+            let origin = ui.local("sidebar-resize-origin", || x - panel_width);
+            let width = Self::clamp_sidebar_width(x - origin, ui.window_size().0);
+            if width != panel_width {
+                self.sidebar_width = Some(width);
+                ui.request_repaint();
+            }
+        }
+    }
+
     pub fn show_sidebar(
         &mut self,
         ui: &mut Ui<'_>,
@@ -582,7 +626,7 @@ impl Library {
             return None;
         }
         let theme = ui.theme();
-        let panel = SIDEBAR_WIDTH + 1.;
+        let panel = self.sidebar_width(ui.window_size().0);
         let action = ui
             .stack()
             .w(sidebar.width)
@@ -598,7 +642,7 @@ impl Library {
                     .children(|ui| {
                         let action = ui
                             .column()
-                            .w(SIDEBAR_WIDTH)
+                            .w(panel - SIDEBAR_DIVIDER_WIDTH)
                             .h_fill()
                             .p(10)
                             .gap(8)
@@ -617,7 +661,7 @@ impl Library {
                                     None
                                 }
                             });
-                        ui.row().w(1).h_fill().bg(theme.border).children(|_| {});
+                        self.sidebar_divider(ui, panel, sidebar.width >= panel - 0.5);
                         action
                     })
             });

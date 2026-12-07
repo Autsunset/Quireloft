@@ -1640,7 +1640,7 @@ impl Quireloft {
         if std::mem::take(&mut self.library.sidebar_requested) {
             self.library_open = true;
         }
-        let panel = library::SIDEBAR_WIDTH + 1.;
+        let panel = self.library.sidebar_width(ui.window_size().0);
         let target = if self.library_open { 1. } else { 0. };
         let reduce_motion = self.reduce_motion();
         let motion = if reduce_motion { 0. } else { 0.20 };
