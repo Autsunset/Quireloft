@@ -1286,6 +1286,7 @@ impl Quireloft {
             .w_fill()
             .h(38)
             .overflow_hidden()
+            .drag_window()
             .children_with_response(|ui| {
                 let old_offset = self
                     .tab_scroll
