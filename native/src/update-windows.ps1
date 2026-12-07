@@ -2,6 +2,7 @@ $ErrorActionPreference = 'Stop'
 $stage = $env:QUIRELOFT_UPDATE_STAGE
 $target = $env:QUIRELOFT_UPDATE_TARGET
 $installer = $null
+$failed = $false
 try {
     if ([int]$env:QUIRELOFT_OLD_PROCESS -gt 0) {
         $parent = Get-Process -Id ([int]$env:QUIRELOFT_OLD_PROCESS) -ErrorAction SilentlyContinue
@@ -31,6 +32,7 @@ try {
         Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
     }
 } catch {
+    $failed = $true
     $env:QUIRELOFT_UPDATE_ERROR = $_.Exception.Message
     if ($env:QUIRELOFT_UPDATE_RELAUNCH -eq '0' -and $env:QUIRELOFT_UPDATE_ERROR_FILE) {
         try {
@@ -43,4 +45,8 @@ try {
 }
 if ($env:QUIRELOFT_UPDATE_RELAUNCH -ne '0') {
     Start-Process -FilePath $target
+} elseif ($failed) {
+    exit 1
+} else {
+    exit 0
 }

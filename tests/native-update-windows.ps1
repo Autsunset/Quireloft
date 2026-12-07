@@ -55,13 +55,16 @@ try {
     # In automatic mode the helper must apply the update without starting the app.
     $script = $worker.Replace('Start-Process -FilePath $target', 'throw "Automatic update relaunched the app"')
     & $windowsPowerShell -NoProfile -NonInteractive -Command $script
-    if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $target).Hash -ne $oldDigest) {
-        throw 'The verified automatic update did not install without relaunching.'
+    $exitCode = $LASTEXITCODE
+    $actualDigest = (Get-FileHash -LiteralPath $target).Hash
+    if ($exitCode -ne 0 -or $actualDigest -ne $oldDigest) {
+        $detail = Get-Content -Raw -LiteralPath $env:QUIRELOFT_UPDATE_ERROR_FILE -ErrorAction SilentlyContinue
+        throw "Verified automatic update failed (exit $exitCode, expected $oldDigest, actual $actualDigest). $detail"
     }
     Copy-Item $new $stage
     $env:QUIRELOFT_UPDATE_SIZE = (Get-Item -LiteralPath $stage).Length
     & $windowsPowerShell -NoProfile -NonInteractive -Command $script
-    if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $target).Hash -ne $oldDigest -or
+    if ($LASTEXITCODE -ne 1 -or (Get-FileHash -LiteralPath $target).Hash -ne $oldDigest -or
         !(Test-Path -LiteralPath $env:QUIRELOFT_UPDATE_ERROR_FILE -PathType Leaf)) {
         throw 'A corrupted automatic update did not preserve the app and record its failure.'
     }
