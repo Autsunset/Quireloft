@@ -1,5 +1,6 @@
-use crate::locale::tr;
+use crate::cad_document;
 use crate::locale::Language;
+use crate::locale::{localized, tr};
 use crate::update::{self, Source};
 use cpui::{FontKind, IconName, Key, Shortcut, Ui};
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,7 @@ impl SettingsPage {
 
     pub fn matches(self, query: &str) -> bool {
         let words = match self {
-            Self::General => tr("启动 工作区 文件栏 恢复"),
+            Self::General => tr("启动 工作区 文件栏 恢复 CAD 线程 性能"),
             Self::Appearance => tr("应用图标 减少动画 动效"),
             Self::Shortcuts => tr("键盘 打印 查找 Ctrl 缩放"),
             Self::About => tr("GitHub 开源许可 更新 版本"),
@@ -71,6 +72,7 @@ pub struct Preferences {
     pub auto_update: bool,
     pub update_source: Source,
     pub update_mirror: String,
+    pub cad_threads: usize,
 }
 
 impl Default for Preferences {
@@ -83,6 +85,7 @@ impl Default for Preferences {
             auto_update: true,
             update_source: Source::Auto,
             update_mirror: String::new(),
+            cad_threads: cad_document::DEFAULT_THREADS,
         }
     }
 }
@@ -114,6 +117,42 @@ pub fn language_row(ui: &mut Ui<'_>, language: &mut Language, writable: bool) ->
         })
 }
 
+pub fn cad_threads_row(ui: &mut Ui<'_>, threads: &mut usize, writable: bool) -> bool {
+    let theme = ui.theme();
+    let available = cad_document::available_threads();
+    let mut value = (*threads).clamp(1, available);
+    let before = value;
+    ui.column()
+        .w_fill()
+        .p(12)
+        .gap(8)
+        .rounded(8)
+        .bg(theme.muted)
+        .children(|ui| {
+            ui.row().w_fill().gap(8).children(|ui| {
+                ui.text(tr("CAD 绘图线程数")).w_fill();
+                ui.number_input(&mut value, 1..=available)
+                    .small()
+                    .w(64)
+                    .aria_label(tr("CAD 绘图线程数"))
+                    .disabled(!writable || available == 1);
+            });
+            ui.text(localized!(
+                "复杂图纸绘制上限，当前可用 {available} 个逻辑线程",
+                "Limit for complex drawings · {available} logical CPU threads available",
+                "複雜圖紙繪圖上限，目前可用 {available} 個邏輯執行緒"
+            ))
+            .w_fill()
+            .text_sm()
+            .muted();
+        });
+    if value != before {
+        *threads = value;
+        return true;
+    }
+    false
+}
+
 impl Preferences {
     pub fn load(directory: &Path) -> Self {
         std::fs::read(directory.join(FILE))
@@ -140,16 +179,19 @@ fn update_settings_default_to_on_for_existing_profiles_and_remember_changes() {
     let mut preferences = Preferences::load(directory.path());
     assert!(preferences.show_library);
     assert!(preferences.auto_update);
+    assert_eq!(preferences.cad_threads, 4);
     assert!(preferences.update_source == Source::Auto);
 
     preferences.auto_update = false;
     preferences.update_source = Source::Custom;
     preferences.update_mirror = "https://mirror.example/proxy".into();
+    preferences.cad_threads = 7;
     preferences.save(directory.path()).unwrap();
     let saved = Preferences::load(directory.path());
     assert!(!saved.auto_update);
     assert!(saved.update_source == Source::Custom);
     assert_eq!(saved.update_mirror, preferences.update_mirror);
+    assert_eq!(saved.cad_threads, 7);
 }
 
 pub fn preferences_row(ui: &mut Ui<'_>, label: &str, description: &str, value: &mut bool) -> bool {

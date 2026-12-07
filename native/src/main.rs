@@ -1911,6 +1911,7 @@ impl Quireloft {
             reset_zoom: ui.shortcut_pressed(Shortcut::command('0')),
             zoomed: self.panes.zoomed,
             multiple: matches!(self.panes.root, Some(Pane::Split { .. })),
+            cad_threads: self.preferences.cad_threads,
             action: None,
         };
         let width = ui.available_width();
@@ -2022,6 +2023,7 @@ struct PaneView<'a> {
     reset_zoom: bool,
     zoomed: bool,
     multiple: bool,
+    cad_threads: usize,
     action: Option<PaneAction>,
 }
 
@@ -2155,6 +2157,7 @@ impl PaneView<'_> {
                         self.find && focused,
                         zoom_action,
                         focused,
+                        self.cad_threads,
                     );
                 });
                 if let Some(mut pinch) = ui.pinch_on(&body) {
@@ -2368,6 +2371,11 @@ impl Quireloft {
                                             &mut self.preferences.language,
                                             writable,
                                         );
+                                        changed |= settings::cad_threads_row(
+                                            ui,
+                                            &mut self.preferences.cad_threads,
+                                            writable,
+                                        );
                                         ui.text(tr("启动")).text_sm().muted();
                                         ui.column().w_fill().gap(6).disabled(!writable).children(
                                             |ui| {
@@ -2536,6 +2544,7 @@ fn document_ui(
     find_shortcut: bool,
     zoom_action: Option<ZoomAction>,
     focused: bool,
+    cad_threads: usize,
 ) {
     let tag = index as u32;
     let zoom = doc.zoom;
@@ -2555,7 +2564,7 @@ fn document_ui(
         Document::Office(office) => {
             office.show(ui, &doc.path, &doc.version, find_shortcut, zoom, focused)
         }
-        Document::Cad(cad) => cad.show(ui, tag, zoom_action),
+        Document::Cad(cad) => cad.show(ui, tag, zoom_action, cad_threads),
         Document::Saving => {
             ui.column().fill().center().children(|ui| {
                 ui.text(if doc.saving.is_some() {

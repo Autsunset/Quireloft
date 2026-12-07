@@ -12,9 +12,13 @@ const BACKGROUND: Color = Color::hex(0x17221e);
 const RASTER_MARGIN: f32 = 128.0;
 const MAX_RASTER_EDGE: f32 = 8192.0;
 const MAX_RASTER_PIXELS: f32 = 16_777_216.0;
-const MAX_CAD_THREADS: usize = 4;
+pub const DEFAULT_THREADS: usize = 4;
 const PARALLEL_PRIMITIVES: usize = 100_000;
 const TILE_MARGIN: u32 = 3;
+
+pub fn available_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
 
 pub struct CadDocument {
     drawing: Arc<Drawing>,
@@ -64,7 +68,12 @@ impl CadDocument {
         })
     }
 
-    fn update_raster(&mut self, ui: &mut Ui<'_>, view: CadView) {
+    fn update_raster(&mut self, ui: &mut Ui<'_>, view: CadView, threads: usize) {
+        let threads = if self.drawing.primitives() >= PARALLEL_PRIMITIVES {
+            threads.clamp(1, available_threads())
+        } else {
+            1
+        };
         let worker = self
             .worker
             .get_or_insert_with(|| RasterWorker::start(Arc::clone(&self.drawing), ui.waker()));
@@ -92,12 +101,13 @@ impl CadDocument {
             worker.cancel();
             self.requested = None;
             self.render_failed = false;
-        } else if self.requested != Some(view)
-            && !self
-                .requested
-                .is_some_and(|pending| worker.cancel.is_some() && pending.covers(view))
+        } else if worker.threads != threads
+            || (self.requested != Some(view)
+                && !self
+                    .requested
+                    .is_some_and(|pending| worker.cancel.is_some() && pending.covers(view)))
         {
-            self.render_failed = !worker.request(view);
+            self.render_failed = !worker.request(view, threads);
             self.requested = Some(view);
         }
     }
@@ -160,7 +170,7 @@ impl CadDocument {
         self.zoom
     }
 
-    pub fn show(&mut self, ui: &mut Ui<'_>, tag: u32, zoom: Option<ZoomAction>) {
+    pub fn show(&mut self, ui: &mut Ui<'_>, tag: u32, zoom: Option<ZoomAction>, threads: usize) {
         use crate::theme::icon_action;
         let before = (self.zoom, self.pan);
         ui.row().w_fill().px(9).py(4).gap(4).children(|ui| {
@@ -228,7 +238,7 @@ impl CadDocument {
             ui.request_repaint();
         }
         if let Some(view) = self.view(rect, ui.scale_factor()) {
-            self.update_raster(ui, view);
+            self.update_raster(ui, view, threads);
         }
     }
 
@@ -315,28 +325,33 @@ impl Raster {
 
 type RasterResult = Result<Raster, cpui::Error>;
 
+struct RasterRequest {
+    view: CadView,
+    threads: usize,
+    cancel: Arc<AtomicBool>,
+}
+
 struct RasterWorker {
-    requests: mpsc::Sender<(CadView, Arc<AtomicBool>)>,
+    requests: mpsc::Sender<RasterRequest>,
     results: mpsc::Receiver<(Arc<AtomicBool>, RasterResult)>,
     cancel: Option<Arc<AtomicBool>>,
+    threads: usize,
 }
 
 impl RasterWorker {
     fn start(drawing: Arc<Drawing>, wake: Waker) -> Self {
-        let (requests, views) = mpsc::channel::<(CadView, Arc<AtomicBool>)>();
+        let (requests, views) = mpsc::channel::<RasterRequest>();
         let (send, results) = mpsc::channel();
         std::thread::spawn(move || {
             let mut painter = CadPaint::new(drawing, Arc::new(AtomicBool::new(false)));
-            let threads = if painter.drawing.primitives() >= PARALLEL_PRIMITIVES {
-                std::thread::available_parallelism()
-                    .map_or(1, usize::from)
-                    .min(MAX_CAD_THREADS)
-            } else {
-                1
-            };
             let mut context = CadPaint::context();
             let mut target = None;
-            while let Ok((view, cancel)) = views.recv() {
+            while let Ok(RasterRequest {
+                view,
+                threads,
+                cancel,
+            }) = views.recv()
+            {
                 if cancel.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -346,6 +361,7 @@ impl RasterWorker {
                 } else {
                     // Spare cores render different regions without sharing a
                     // renderer or changing the order of overlapping geometry.
+                    target = None;
                     painter.render_parallel(view, threads)
                 };
                 if painter.stop.load(Ordering::Relaxed) {
@@ -361,13 +377,20 @@ impl RasterWorker {
             requests,
             results,
             cancel: None,
+            threads: 1,
         }
     }
 
-    fn request(&mut self, view: CadView) -> bool {
+    fn request(&mut self, view: CadView, threads: usize) -> bool {
         self.cancel();
+        self.threads = threads;
         let cancel = Arc::new(AtomicBool::new(false));
-        if self.requests.send((view, Arc::clone(&cancel))).is_err() {
+        let request = RasterRequest {
+            view,
+            threads,
+            cancel: Arc::clone(&cancel),
+        };
+        if self.requests.send(request).is_err() {
             return false;
         }
         self.cancel = Some(cancel);
