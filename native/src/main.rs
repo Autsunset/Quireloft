@@ -8,6 +8,7 @@ mod code_editor;
 mod csv_document;
 mod document_controls;
 mod document_zoom;
+mod editor_find;
 mod encoding;
 mod files;
 mod grid;
@@ -1908,6 +1909,7 @@ impl Quireloft {
             docking: &mut self.docking,
             focus: self.panes.active.unwrap_or(active),
             find: ui.shortcut_pressed(Shortcut::command('f')),
+            replace: ui.shortcut_pressed(Shortcut::command('r')),
             reset_zoom: ui.shortcut_pressed(Shortcut::command('0')),
             zoomed: self.panes.zoomed,
             multiple: matches!(self.panes.root, Some(Pane::Split { .. })),
@@ -2020,6 +2022,7 @@ struct PaneView<'a> {
     docking: &'a mut Docking,
     focus: usize,
     find: bool,
+    replace: bool,
     reset_zoom: bool,
     zoomed: bool,
     multiple: bool,
@@ -2155,6 +2158,7 @@ impl PaneView<'_> {
                         doc,
                         self.status,
                         self.find && focused,
+                        self.replace && focused,
                         zoom_action,
                         focused,
                         self.cad_threads,
@@ -2542,10 +2546,18 @@ fn document_ui(
     doc: &mut OpenDocument,
     status: &mut String,
     find_shortcut: bool,
+    replace_shortcut: bool,
     zoom_action: Option<ZoomAction>,
     focused: bool,
     cad_threads: usize,
 ) {
+    let open = if replace_shortcut {
+        editor_find::Open::Replace
+    } else if find_shortcut {
+        editor_find::Open::Find
+    } else {
+        editor_find::Open::None
+    };
     let tag = index as u32;
     let zoom = doc.zoom;
     ui.key(&doc.path, |ui| match &mut doc.content {
@@ -2555,9 +2567,9 @@ fn document_ui(
             }
         }
         Document::Csv(csv) => csv.show(ui, tag, &doc.path, &doc.version, status, zoom),
-        Document::Text(text) => text.show(ui, find_shortcut, zoom),
+        Document::Text(text) => text.show(ui, open, focused, zoom),
         Document::PagedText(text) => {
-            text.show(ui, &doc.path, &doc.version, status, find_shortcut, zoom)
+            text.show(ui, &doc.path, &doc.version, status, open, focused, zoom)
         }
         Document::Preview(preview) => preview.show(ui, tag, find_shortcut, zoom_action),
         Document::Tiff(tiff) => tiff.show(ui, tag, &doc.path, &doc.version, status, zoom_action),

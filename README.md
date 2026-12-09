@@ -72,7 +72,7 @@ Drag a tab along the tab bar to reorder it, to an edge to split the pane, or to 
 
 Drag to select a rectangular range. Use **Ctrl+C** to copy it, **Ctrl+V** to paste from the top left, **Delete** to clear it, and **Ctrl+Z / Ctrl+Y** to undo or redo. **Ctrl+F** searches the current sheet. CSV, TSV, and TAB can switch between grid and source views, and cell edits preserve quoting and line breaks in untouched fields.
 
-Text files support full-text search and syntax highlighting for common source languages. Quireloft can detect UTF-8, UTF-16 with a BOM, and GB18030; it offers 22 encodings and lets you choose LF, CRLF, or CR line endings. Supported UTF-8 and UTF-16 files over 2 MiB can be edited in chunks. Start a new Markdown or text document with **Ctrl+N**.
+Text files support syntax highlighting for common source languages. **Ctrl+F** searches as you type, **Ctrl+R** opens replacement, and **F3 / Shift+F3** move between matches. Search supports case sensitivity, whole words, and regular expressions. Quireloft can detect UTF-8, UTF-16 with a BOM, and GB18030; it offers 22 encodings and lets you choose LF, CRLF, or CR line endings. Supported UTF-8 and UTF-16 files over 2 MiB can be edited in chunks. Start a new Markdown or text document with **Ctrl+N**.
 
 ### Word, PDF, and other documents
 

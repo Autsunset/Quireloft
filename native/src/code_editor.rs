@@ -1,3 +1,4 @@
+use crate::editor_find::EditorView;
 use crate::encoding::normalize_lines;
 use crate::locale::tr;
 use cpui::{Color, CursorIcon, Font, FontSystem, Key, Painter, Rect, Response, Shortcut, Ui};
@@ -85,10 +86,15 @@ impl CodeEditor {
         text: &mut String,
         first_line: u64,
         zoom: f32,
-        reveal: Option<Range<usize>>,
+        search: &mut EditorView,
         focus: &mut bool,
         colors: impl Fn(usize, &str) -> &'a [Span],
     ) -> bool {
+        let revision = self.revision;
+        let mut redraw = false;
+        if let Some(edit) = search.edit.take() {
+            redraw = self.replace_range(text, edit.range, &edit.value);
+        }
         let theme = ui.theme();
         let font = Font::mono(theme.font_size * zoom);
         let metrics = ui.font_system().metrics(font);
@@ -118,8 +124,11 @@ impl CodeEditor {
         let width = (layout.gutter + self.lines.columns as f32 * cell + 3. * PADDING).max(size.0);
         let height =
             (2. * PADDING + self.lines.starts.len() as f32 * layout.line_height).max(size.1);
-        let mut redraw = false;
-        if let Some(range) = reveal.filter(|range| text.get(range.clone()).is_some()) {
+        if let Some(range) = search
+            .reveal
+            .take()
+            .filter(|range| text.get(range.clone()).is_some())
+        {
             self.selection = Selection {
                 anchor: range.start,
                 caret: range.end,
@@ -143,7 +152,15 @@ impl CodeEditor {
                             .aria_role(cpui::accesskit::Role::MultilineTextInput)
                             .aria_label(tr("文档正文"))
                             .paint(|painter| {
-                                self.paint(painter, text, layout, offset, size, &colors)
+                                self.paint(
+                                    painter,
+                                    text,
+                                    layout,
+                                    offset,
+                                    size,
+                                    &colors,
+                                    &search.highlights,
+                                )
                             })
                     })
                 })
@@ -216,7 +233,6 @@ impl CodeEditor {
             }
         }
         self.dragging &= ui.input().down && !ui.input().cancel;
-        let revision = self.revision;
         if area.focused() {
             redraw |= self.keys(ui, &area, text, layout, size.1);
         }
@@ -233,6 +249,8 @@ impl CodeEditor {
             }
             ui.request_repaint();
         }
+        search.selection = Some(self.selection.range());
+        search.focused = area.focused();
         revision != self.revision
     }
 
@@ -244,6 +262,7 @@ impl CodeEditor {
         offset: (f32, f32),
         size: (f32, f32),
         colors: &impl Fn(usize, &str) -> &'a [Span],
+        highlights: &[Range<usize>],
     ) {
         let theme = *painter.theme();
         let visible = offset.1 / layout.line_height;
@@ -272,6 +291,46 @@ impl CodeEditor {
                     theme.muted_foreground
                 };
                 painter.text(layout.font, (x, y + layout.text_top), number, color);
+            }
+            let plain_ascii = source.len() > 8192
+                && !highlights.is_empty()
+                && source.bytes().all(|byte| matches!(byte, b' '..=b'~'));
+            let first_visible = if plain_ascii {
+                line.start + (((offset.0 - left) / layout.cell).floor() as usize).min(source.len())
+            } else {
+                line.start
+            };
+            let first = highlights.partition_point(|range| {
+                range.end < first_visible || (range.end == first_visible && !range.is_empty())
+            });
+            let mut x = left;
+            let mut measured = 0;
+            for range in highlights[first..]
+                .iter()
+                .take_while(|range| range.start <= line.end)
+            {
+                let from = range.start.max(line.start) - line.start;
+                let to = range.end.min(line.end) - line.start;
+                let width = if plain_ascii {
+                    x = left + from as f32 * layout.cell;
+                    (to - from) as f32 * layout.cell
+                } else {
+                    x += text_width(&source[measured..from], |text| {
+                        painter.measure(layout.font, text)
+                    });
+                    text_width(&source[from..to], |text| painter.measure(layout.font, text))
+                };
+                if x > offset.0 + size.0 {
+                    break;
+                }
+                if x + width >= offset.0 {
+                    painter.rect(
+                        Rect::new(x, y, width.max(2.), layout.line_height),
+                        theme.warning.alpha(0.32),
+                    );
+                }
+                x += width;
+                measured = to;
             }
             if !selection.is_empty() && selection.start <= line.end && selection.end > line.start {
                 let from = selection.start.max(line.start) - line.start;
@@ -398,11 +457,14 @@ impl CodeEditor {
         viewport: f32,
     ) -> bool {
         let mut redraw = false;
-        if ui.shortcut_pressed(Shortcut::command('z').shift())
+        if ui.input().keys.contains(&Key::Redo)
+            || ui.shortcut_pressed(Shortcut::command('z').shift())
             || ui.shortcut_pressed(Shortcut::command('y'))
         {
             redraw |= self.undo(text, true);
-        } else if ui.shortcut_pressed(Shortcut::command('z')) {
+        } else if ui.input().keys.contains(&Key::Undo)
+            || ui.shortcut_pressed(Shortcut::command('z'))
+        {
             redraw |= self.undo(text, false);
         }
         if let Some(ime) = ui.ime_on(area) {
@@ -804,8 +866,15 @@ mod tests {
         impl cpui::App for Sample {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 ui.column().fill().children(|ui| {
-                    self.editor
-                        .show(ui, &mut self.text, 1, 1., None, &mut self.focus, |_, _| &[]);
+                    self.editor.show(
+                        ui,
+                        &mut self.text,
+                        1,
+                        1.,
+                        &mut EditorView::default(),
+                        &mut self.focus,
+                        |_, _| &[],
+                    );
                 });
             }
         }

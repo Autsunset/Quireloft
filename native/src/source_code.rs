@@ -1,4 +1,5 @@
 use crate::code_editor::{CodeEditor, Span};
+use crate::editor_find::EditorView;
 use cpui::{Color, Ui};
 use std::ops::Range;
 use std::path::Path;
@@ -110,7 +111,7 @@ impl SourceCode {
         page: usize,
         first_line: u64,
         zoom: f32,
-        reveal: Option<Range<usize>>,
+        search: &mut EditorView,
         focus: &mut bool,
     ) -> bool {
         if self.input != Some((generation, page)) {
@@ -138,16 +139,17 @@ impl SourceCode {
             .cache
             .as_ref()
             .filter(|(cached, _)| cached.dark == key.dark);
+        let replacing = search.edit.is_some();
         let changed = self
             .editor
-            .show(ui, text, first_line, zoom, reveal, focus, |row, line| {
+            .show(ui, text, first_line, zoom, search, focus, |row, line| {
                 let Some((version, cached)) = cached else {
                     return &[];
                 };
                 let Some(saved) = cached.lines.get(row) else {
                     return &[];
                 };
-                if *version == key || &cached.source[saved.bytes.clone()] == line {
+                if (!replacing && *version == key) || &cached.source[saved.bytes.clone()] == line {
                     &cached.spans[saved.spans.clone()]
                 } else {
                     &[]

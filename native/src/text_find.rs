@@ -1,4 +1,4 @@
-use crate::locale::{localized, tr};
+use crate::locale::tr;
 use cpui::{Key, Ui};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -256,83 +256,4 @@ impl<T: Copy + Send + 'static> Find<T> {
             ui.text(label).muted();
         });
     }
-}
-
-impl Find {
-    pub fn summary(&self, ui: &mut Ui<'_>, text: &str, first_line: u64, page: usize, utf16: bool) {
-        if !self.open {
-            return;
-        }
-        if self.task.is_some() || !self.message.is_empty() {
-            let label = if self.task.is_some() {
-                tr("正在查找…")
-            } else {
-                &self.message
-            };
-            ui.row().w_fill().px(16).pb(6).children(|ui| {
-                ui.text(label).muted();
-            });
-        } else if let Some(matches) = &self.matches {
-            if let Some(hit) = matches
-                .hits
-                .get(self.current)
-                .filter(|hit| hit.page == page)
-            {
-                let at = if utf16 {
-                    byte_offset(text, hit.offset)
-                } else {
-                    hit.offset
-                };
-                let end =
-                    text.floor_char_boundary(at.saturating_add(self.query.len()).min(text.len()));
-                let from = text.ceil_char_boundary(at.saturating_sub(72));
-                let to = text.floor_char_boundary((end + 72).min(text.len()));
-                let line = first_line
-                    + text.as_bytes()[..at]
-                        .iter()
-                        .filter(|&&b| b == b'\n')
-                        .count() as u64;
-                let suffix = if matches.capped { "+" } else { "" };
-                ui.row().w_fill().px(16).pb(6).gap(8).children(|ui| {
-                    ui.text(localized!(
-                        "{}/{}{suffix} · 第 {line} 行",
-                        "{}/{}{suffix} · Line {line}",
-                        "{}/{}{suffix} · 第 {line} 行",
-                        self.current + 1,
-                        matches.hits.len()
-                    ))
-                    .muted();
-                    ui.rich_text::<()>(|t| {
-                        t.text(text[from..at].replace('\n', " ↵ "));
-                        t.bold(text[at..end].replace('\n', " ↵ "));
-                        t.text(text[end..to].replace('\n', " ↵ "));
-                    })
-                    .w_fill();
-                });
-            } else {
-                let message = if matches.hits.is_empty() {
-                    tr("未找到匹配项。")
-                } else {
-                    tr("可用上一处或下一处查看匹配项。")
-                };
-                ui.row().w_fill().px(16).pb(6).children(|ui| {
-                    ui.text(message).muted();
-                });
-            }
-        }
-    }
-}
-
-fn byte_offset(text: &str, utf16: usize) -> usize {
-    if text.is_ascii() {
-        return utf16.min(text.len());
-    }
-    let mut units = 0;
-    for (offset, ch) in text.char_indices() {
-        if units >= utf16 {
-            return offset;
-        }
-        units += ch.len_utf16();
-    }
-    text.len()
 }

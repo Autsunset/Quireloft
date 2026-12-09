@@ -1,12 +1,15 @@
 use crate::document_controls::{encoding_menu, ending_menu, EncodingAction};
+use crate::editor_find::{
+    merge_edits, replaced, Action, Edit, EditorFind, EditorView, Hit, Open, Pattern, Position,
+    Results,
+};
 use crate::encoding::{normalize_lines, Encoding};
 use crate::files::{FileVersion, SaveTarget};
 use crate::locale::{localized, tr};
 use crate::source_code::SourceCode;
 use crate::text_document::Ending;
-use crate::text_find::{Find, Matches};
-use cpui::Ui;
-use quireloft_text::{LineIndex, TextSearch};
+use cpui::{Shortcut, Ui};
+use quireloft_text::LineIndex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -44,7 +47,10 @@ pub struct PagedText {
     bom: usize,
     pub newline: String,
     csv: bool,
-    find: Find,
+    find: EditorFind,
+    find_task: Option<FindTask>,
+    replacement: Option<PageChanges>,
+    editor_focused: bool,
     target_encoding: Option<Encoding>,
     target_ending: Option<Ending>,
     read_error: Option<String>,
@@ -109,7 +115,10 @@ impl PagedText {
             bom,
             newline: index.ending(),
             csv,
-            find: Find::default(),
+            find: EditorFind::default(),
+            find_task: None,
+            replacement: None,
+            editor_focused: false,
             target_encoding: None,
             target_ending: None,
             read_error: None,
@@ -149,6 +158,7 @@ impl PagedText {
             .clone_from(self.edits.get(&index).unwrap_or(&original));
         self.original = original;
         self.index = index;
+        self.find.selection = None;
         self.read_error = None;
         Ok(())
     }
@@ -240,6 +250,8 @@ impl PagedText {
         self.original = original;
         self.read_error = None;
         self.edits.clone_from(edits);
+        self.invalidate_find();
+        self.replacement = None;
         Ok(())
     }
 
@@ -325,7 +337,8 @@ impl PagedText {
         self.bom = bom;
         self.target_encoding = None;
         self.target_ending = None;
-        self.find.invalidate();
+        self.invalidate_find();
+        self.replacement = None;
         self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
@@ -459,7 +472,8 @@ impl PagedText {
         path: &Path,
         version: &FileVersion,
         status: &mut String,
-        find_shortcut: bool,
+        open: Open,
+        focused: bool,
         zoom: f32,
     ) {
         if let Some(result) = self.poll_encoding() {
@@ -512,37 +526,87 @@ impl PagedText {
                 *status = error;
             }
         }
-        let mut hit = self.find.poll();
-        if let Some(forward) = self.find.controls(ui, find_shortcut) {
-            if self.find.needs_search() {
-                let job = self.search_job(path, version);
-                self.find
-                    .start(ui, forward, move |query, cancel| job.run(query, cancel));
-                ui.request_repaint();
-            } else {
-                hit = self.find.step(forward);
+        let replacing = self.find_task.is_some() && self.find.results.is_some();
+        let action = self.find.controls(ui, open, focused, &self.text, replacing);
+        if action == Some(Action::Close) {
+            self.focus_editor = true;
+        }
+        let undo = ui.input().keys.contains(&cpui::Key::Undo)
+            || ui.input().shortcuts.contains(&Shortcut::command('z'));
+        let redo = ui.input().keys.contains(&cpui::Key::Redo)
+            || ui.input().shortcuts.contains(&Shortcut::command('y'))
+            || ui
+                .input()
+                .shortcuts
+                .contains(&Shortcut::command('z').shift());
+        let anchor = self.find.anchor.unwrap_or_else(|| {
+            Position(
+                self.index,
+                self.find.selection.as_ref().map_or(0, |range| range.start),
+            )
+        });
+        let mut hit = self.poll_find(path, version, anchor, ui);
+        if self.find.open
+            || matches!(action, Some(Action::Step(_)))
+            || self.find.pending_step.is_some()
+        {
+            if let Some(Action::Step(forward)) = action {
+                if self.find.results.is_some() && hit.is_none() {
+                    hit = self.find.step(forward, anchor);
+                } else if self.find.results.is_none() {
+                    self.find.pending_step = Some(forward);
+                }
+            }
+            if self.find_task.is_none() {
+                if let Some(pattern) = self.find.pattern.clone() {
+                    if self.find.results.is_none() {
+                        let job = self.search_job(path, version);
+                        self.start_find(ui, move |cancel| {
+                            job.run(&pattern, cancel).map(FindOutcome::Matches)
+                        });
+                    } else if matches!(action, Some(Action::ReplaceOne | Action::ReplaceAll)) {
+                        if let Some(current) = self.find.current_hit() {
+                            let target = (action == Some(Action::ReplaceOne)).then_some(current);
+                            if target.is_some()
+                                && (current.start.0 != self.index
+                                    || self.find.selection.as_ref()
+                                        != Some(&current.on_page(self.index, self.text.len())))
+                            {
+                                hit = self.find.step(true, anchor);
+                            } else {
+                                let job = self.search_job(path, version);
+                                let replacement = self.find.replacement.clone();
+                                self.start_find(ui, move |cancel| {
+                                    job.replace(&pattern, &replacement, target, cancel)
+                                        .map(FindOutcome::Replaced)
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
-        if let Some(hit) = hit.filter(|hit| hit.page != self.index) {
-            if let Err(error) = self.navigate(path, version, hit.page) {
-                self.find.invalidate();
+        if let Some(hit) = hit.filter(|hit| hit.start.0 != self.index) {
+            if let Err(error) = self.navigate(path, version, hit.start.0) {
+                self.invalidate_find();
                 *status = error;
             } else {
                 ui.request_repaint();
             }
         }
-        self.find.summary(
-            ui,
-            &self.text,
-            self.pages[self.index].line,
-            self.index,
-            true,
-        );
-        ui.key((self.generation, self.index), |ui| {
-            let changed = if let Some(code) = &mut self.code {
-                let reveal = hit
-                    .filter(|hit| hit.page == self.index)
-                    .map(|hit| hit.offset..hit.offset + self.find.query().len());
+        let mut search = EditorView {
+            reveal: hit
+                .filter(|hit| hit.start.0 == self.index)
+                .map(|hit| hit.on_page(self.index, self.text.len())),
+            highlights: if self.code.is_some() {
+                self.find.highlights(self.index, self.text.len())
+            } else {
+                Vec::new()
+            },
+            ..EditorView::default()
+        };
+        let changed = ui.key((self.generation, self.index), |ui| {
+            if let Some(code) = &mut self.code {
                 code.show(
                     ui,
                     &mut self.text,
@@ -550,16 +614,133 @@ impl PagedText {
                     self.index,
                     self.pages[self.index].line,
                     zoom,
-                    reveal,
+                    &mut search,
                     &mut self.focus_editor,
                 )
             } else {
-                crate::text_document::edit(ui, &mut self.text, &mut self.focus_editor, zoom)
-            };
-            if changed {
-                self.find.invalidate();
+                crate::text_document::edit_with_find(
+                    ui,
+                    &mut self.text,
+                    &mut self.focus_editor,
+                    zoom,
+                    &mut search,
+                )
             }
         });
+        self.find.selection = search.selection;
+        self.editor_focused = search.focused;
+        if changed {
+            self.replacement = None;
+            self.invalidate_find();
+            ui.request_repaint();
+        } else if search.focused
+            && focused
+            && self
+                .replacement
+                .as_ref()
+                .is_some_and(|edit| (undo && edit.applied) || (redo && !edit.applied))
+        {
+            let mut changes = self.replacement.take().unwrap();
+            self.swap_pages(&mut changes);
+            self.replacement = Some(changes);
+            self.invalidate_find();
+            ui.request_repaint();
+        }
+    }
+
+    fn invalidate_find(&mut self) {
+        self.find.invalidate();
+        self.find_task = None;
+    }
+
+    fn start_find(
+        &mut self,
+        ui: &mut Ui<'_>,
+        run: impl FnOnce(&AtomicBool) -> Result<FindOutcome, String> + Send + 'static,
+    ) {
+        let (send, receive) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let wake = ui.waker();
+        std::thread::spawn(move || {
+            let result = run(&worker_cancel);
+            if send.send(result).is_ok() {
+                wake.wake();
+            }
+        });
+        self.find_task = Some(FindTask {
+            cancel,
+            receive,
+            revision: self.find.revision,
+        });
+        ui.request_repaint();
+    }
+
+    fn poll_find(
+        &mut self,
+        path: &Path,
+        version: &FileVersion,
+        anchor: Position,
+        ui: &mut Ui<'_>,
+    ) -> Option<Hit> {
+        let task = self.find_task.as_ref()?;
+        if task.revision != self.find.revision {
+            self.find_task = None;
+            return None;
+        }
+        let result = match task.receive.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(tr("查找任务中断。").into()),
+        };
+        self.find_task = None;
+        ui.request_repaint();
+        match result {
+            Ok(FindOutcome::Matches(results)) => {
+                self.find.anchor = None;
+                self.find.set_results(results, anchor)
+            }
+            Ok(FindOutcome::Replaced(mut changes)) => {
+                if let Err(error) = version.check(path) {
+                    self.find.message = error;
+                    return None;
+                }
+                let next = changes.next;
+                if !changes.pages.is_empty() {
+                    self.swap_pages(&mut changes);
+                    self.find.invalidate();
+                    self.find.message = replaced(changes.count);
+                    self.find.anchor = next;
+                    self.replacement = Some(changes);
+                    None
+                } else {
+                    next.and_then(|at| self.find.step(true, at))
+                }
+            }
+            Err(error) => {
+                if self.find.results.is_none() {
+                    self.find.results = Some(Results::default());
+                }
+                self.find.message = error;
+                None
+            }
+        }
+    }
+
+    fn swap_pages(&mut self, changes: &mut PageChanges) {
+        self.apply();
+        for (&page, stored) in &mut changes.pages {
+            let previous = self.edits.remove(&page);
+            if let Some(value) = stored.take() {
+                self.edits.insert(page, value);
+            }
+            *stored = previous;
+        }
+        self.text
+            .clone_from(self.edits.get(&self.index).unwrap_or(&self.original));
+        changes.applied = !changes.applied;
+        self.generation = self.generation.wrapping_add(1);
+        self.focus_editor = self.editor_focused;
     }
 
     pub fn reloading(&self) -> bool {
@@ -593,7 +774,7 @@ impl PagedText {
         let version = version.clone();
         let wake = ui.waker();
         self.reload = Some(receive);
-        self.find.invalidate();
+        self.invalidate_find();
         std::thread::spawn(move || {
             let result = (|| {
                 version.check(&path)?;
@@ -658,45 +839,227 @@ struct SearchJob {
     edits: Edits,
 }
 
+struct FindTask {
+    cancel: Arc<AtomicBool>,
+    receive: Receiver<Result<FindOutcome, String>>,
+    revision: u64,
+}
+
+impl Drop for FindTask {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+enum FindOutcome {
+    Matches(Results),
+    Replaced(PageChanges),
+}
+
+#[derive(Default)]
+struct PageChanges {
+    pages: BTreeMap<usize, Option<String>>,
+    count: usize,
+    next: Option<Position>,
+    applied: bool,
+}
+
+struct SearchBlock<'a> {
+    first: usize,
+    starts: &'a [usize],
+    text: &'a str,
+    scan: std::ops::Range<usize>,
+    last: bool,
+}
+
+impl SearchBlock<'_> {
+    fn position(&self, offset: usize, end: bool) -> Position {
+        let page = self
+            .starts
+            .partition_point(|&start| start < offset || (!end && start == offset))
+            .saturating_sub(1);
+        Position(self.first + page, offset - self.starts[page])
+    }
+
+    fn hit(&self, range: &std::ops::Range<usize>) -> Hit {
+        let start = self.position(range.start, false);
+        let end = if range.is_empty() {
+            start
+        } else {
+            self.position(range.end, true)
+        };
+        Hit { start, end }
+    }
+
+    fn lines(&self) -> impl Iterator<Item = (usize, &str)> {
+        let mut start = self.scan.start;
+        self.text[self.scan.clone()]
+            .split('\n')
+            .filter_map(move |line| {
+                let offset = start;
+                start += line.len() + 1;
+                (offset < self.scan.end || self.last).then_some((offset, line))
+            })
+    }
+}
+
 impl SearchJob {
-    fn run(self, query: &str, cancel: &AtomicBool) -> Result<Matches, String> {
+    fn scan(
+        &self,
+        cancel: &AtomicBool,
+        mut visit: impl FnMut(SearchBlock<'_>) -> bool,
+    ) -> Result<(), String> {
         self.version.check(&self.path)?;
         let mut file = File::open(&self.path).map_err(|e| e.to_string())?;
         let mut buffer = Vec::new();
-        let mut search = TextSearch::new(query.encode_utf16().collect());
-        let mut matches = Matches::default();
-        'pages: for (i, page) in self.pages.iter().enumerate() {
+        let mut text = String::new();
+        let mut starts = Vec::new();
+        let mut first = 0;
+        let mut scan_from = 0;
+        for (i, page) in self.pages.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
             let decoded;
-            let text = if let Some(text) = self.edits.get(&i) {
-                text
+            let page_text = if let Some(edited) = self.edits.get(&i) {
+                edited
             } else {
-                read_bytes(
-                    &mut file,
-                    page,
-                    if i == 0 { self.bom } else { 0 },
-                    &mut buffer,
-                )
-                .map_err(|e| e.to_string())?;
-                decoded = self.encoding.decode(&buffer)?;
+                decoded = decode_page(&mut file, page, i, self.encoding, self.bom, &mut buffer)?;
                 &decoded
             };
-            let text = normalize_lines(text);
-            let length = if text.is_ascii() {
+            let page_text = normalize_lines(page_text);
+            let page_start = text.len();
+            starts.push(page_start);
+            text.push_str(&page_text);
+            let last = i + 1 == self.pages.len();
+            let end = if last {
                 text.len()
+            } else if let Some(newline) = page_text.rfind('\n') {
+                page_start + newline + 1
             } else {
-                text.encode_utf16().count()
+                // Keep an incomplete logical line until its next physical page arrives.
+                continue;
             };
-            for hit in search.push(&text, length as u32).chunks_exact(2) {
-                if !matches.push(hit[0] as usize, hit[1] as usize) {
-                    break 'pages;
+            if !visit(SearchBlock {
+                first,
+                starts: &starts,
+                text: &text,
+                scan: scan_from..end,
+                last,
+            }) {
+                break;
+            }
+            text.drain(..page_start);
+            starts.clear();
+            first = i;
+            if end == page_start + page_text.len() && !page_text.is_empty() {
+                text.clear();
+                first += 1;
+                scan_from = 0;
+            } else {
+                starts.push(0);
+                scan_from = end - page_start;
+            }
+        }
+        self.version.check(&self.path)
+    }
+
+    fn run(&self, query: &Pattern, cancel: &AtomicBool) -> Result<Results, String> {
+        let mut results = Results::default();
+        self.scan(cancel, |block| {
+            for (at, line) in block.lines() {
+                if cancel.load(Ordering::Relaxed) {
+                    return false;
                 }
+                for range in query.ranges(line) {
+                    let hit = block.hit(&(at + range.start..at + range.end));
+                    if !results.push(hit.start, hit.end) {
+                        return false;
+                    }
+                }
+            }
+            true
+        })?;
+        Ok(results)
+    }
+
+    fn replace(
+        &self,
+        query: &Pattern,
+        replacement: &str,
+        target: Option<Hit>,
+        cancel: &AtomicBool,
+    ) -> Result<PageChanges, String> {
+        let mut changes = PageChanges::default();
+        let mut edits = BTreeMap::<usize, Vec<Edit>>::new();
+        self.scan(cancel, |block| {
+            if target.is_some_and(|hit| hit.start.0 >= block.first + block.starts.len()) {
+                return true;
+            }
+            for (at, line) in block.lines() {
+                if cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                for (range, value) in query.replacements(line, replacement) {
+                    let hit = block.hit(&(at + range.start..at + range.end));
+                    if target.is_some_and(|target| target != hit) {
+                        continue;
+                    }
+                    changes.count += 1;
+                    if target.is_some() {
+                        let next = hit.start.1 + value.len() + usize::from(range.is_empty());
+                        changes.next = Some(Position(hit.start.0, next));
+                    }
+                    let mut value = Some(value);
+                    for page in hit.start.0..=hit.end.0 {
+                        let relative = page - block.first;
+                        let start = block.starts[relative];
+                        let end = block
+                            .starts
+                            .get(relative + 1)
+                            .copied()
+                            .unwrap_or(block.text.len());
+                        edits.entry(page).or_default().push(Edit {
+                            range: hit.on_page(page, end - start),
+                            value: value.take().unwrap_or_default(),
+                        });
+                    }
+                    if target.is_some() {
+                        return false;
+                    }
+                }
+            }
+            true
+        })?;
+        let mut file = File::open(&self.path).map_err(|e| e.to_string())?;
+        let mut buffer = Vec::new();
+        for (page, edits) in edits {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let original = decode_page(
+                &mut file,
+                &self.pages[page],
+                page,
+                self.encoding,
+                self.bom,
+                &mut buffer,
+            )?;
+            let original = normalize_lines(&original);
+            let current = self
+                .edits
+                .get(&page)
+                .map_or(original.as_ref(), String::as_str);
+            if let Some(edit) = merge_edits(current, edits.into_iter()) {
+                let mut updated = current.to_owned();
+                updated.replace_range(edit.range, &edit.value);
+                changes
+                    .pages
+                    .insert(page, (updated != original).then_some(updated));
             }
         }
         self.version.check(&self.path)?;
-        Ok(matches)
+        Ok(changes)
     }
 }
 
@@ -946,15 +1309,21 @@ mod tests {
         doc.navigate(&path, &version, 1).unwrap();
         doc.text = doc.text.replace("END", "已编辑");
         let cancel = AtomicBool::new(false);
-        let result = doc.search_job(&path, &version).run("匹配😀已编辑", &cancel);
-        let hit = doc.find.accept(result, true).unwrap();
-        assert_eq!((hit.page, hit.offset), (0, 128 * 1024 - "匹".len()));
-        let result = doc.search_job(&path, &version).run("END", &cancel);
-        assert!(doc.find.accept(result, true).is_none());
+        let job = doc.search_job(&path, &version);
+        let literal = |query| Pattern::new(query, true, false, false).unwrap();
+        let result = job.run(&literal("匹配😀已编辑"), &cancel).unwrap();
+        assert_eq!(result.hits[0].start, Position(0, 128 * 1024 - "匹".len()));
+        let mut change = job
+            .replace(&literal("匹配😀已编辑"), "替换", None, &cancel)
+            .unwrap();
+        assert_eq!(change.count, 1);
+        doc.swap_pages(&mut change);
+        assert_eq!(doc.text, "");
+        assert!(doc.edits[&0].ends_with("替换"));
+        doc.swap_pages(&mut change);
+        assert_eq!(doc.text, "配😀已编辑");
+        assert!(job.run(&literal("END"), &cancel).unwrap().hits.is_empty());
         std::fs::write(&path, "").unwrap();
-        assert!(doc
-            .search_job(&path, &version)
-            .run("匹配", &cancel)
-            .is_err());
+        assert!(job.run(&literal("匹配"), &cancel).is_err());
     }
 }

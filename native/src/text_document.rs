@@ -1,4 +1,7 @@
 use crate::document_controls::{encoding_menu, ending_menu, mode_button, EncodingAction};
+use crate::editor_find::{
+    merge_edits, Action, Edit, EditorFind, EditorView, Open, Position, Results,
+};
 use crate::encoding::{normalize_lines, Encoding};
 use crate::files::{FileVersion, SaveTarget};
 use crate::json_view::JsonView;
@@ -6,7 +9,6 @@ use crate::locale::tr;
 use crate::markdown::{Markdown, Mode};
 use crate::source_code::SourceCode;
 use crate::svg_view::SvgView;
-use crate::text_find::{Find, Matches};
 use cpui::{IconName, Ui};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -30,7 +32,7 @@ pub struct TextDocument {
     reload: Option<Receiver<Result<Loaded, String>>>,
     generation: u64,
     focus_editor: bool,
-    find: Find,
+    find: EditorFind,
     markdown: Option<Box<Markdown>>,
     json: Option<Box<JsonView>>,
     svg: Option<Box<SvgView>>,
@@ -206,7 +208,7 @@ impl TextDocument {
             reload: None,
             generation: 0,
             focus_editor: false,
-            find: Find::default(),
+            find: EditorFind::default(),
             markdown: None,
             json: None,
             svg: None,
@@ -362,52 +364,124 @@ impl TextDocument {
         });
     }
 
-    pub fn show(&mut self, ui: &mut Ui<'_>, find_shortcut: bool, zoom: f32) {
+    pub fn show(&mut self, ui: &mut Ui<'_>, open: Open, focused: bool, zoom: f32) {
         self.poll_reload();
         if !self.editable() {
             return;
         }
-        let mut reveal = None;
-        if let Some(forward) = self.find.controls(ui, find_shortcut) {
-            if self.find.needs_search() {
-                let mut matches = Matches::default();
-                for (offset, _) in self.text.match_indices(self.find.query()) {
-                    if !matches.push(0, offset) {
-                        break;
+        let action = self.find.controls(ui, open, focused, &self.text, false);
+        let mut search = EditorView::default();
+        if action == Some(Action::Close) {
+            self.focus_editor = true;
+        }
+        if self.find.open || matches!(action, Some(Action::Step(_))) {
+            let anchor = self.find.anchor.unwrap_or_else(|| {
+                Position(
+                    0,
+                    self.find.selection.as_ref().map_or(0, |range| range.start),
+                )
+            });
+            let mut hit = None;
+            if let Some(pattern) = &self.find.pattern {
+                if self.find.results.is_none() {
+                    if let Some(Action::Step(forward)) = action {
+                        self.find.pending_step = Some(forward);
+                    }
+                    let mut results = Results::default();
+                    for range in pattern.ranges(&self.text) {
+                        if !results.push(Position(0, range.start), Position(0, range.end)) {
+                            break;
+                        }
+                    }
+                    self.find.anchor = None;
+                    hit = self.find.set_results(results, anchor);
+                    ui.request_repaint();
+                } else if let Some(Action::Step(forward)) = action {
+                    hit = self.find.step(forward, anchor);
+                } else if matches!(action, Some(Action::ReplaceOne | Action::ReplaceAll)) {
+                    let all = action == Some(Action::ReplaceAll);
+                    let current = self.find.current_hit();
+                    let replacement = &self.find.replacement;
+                    let pattern = self.find.pattern.as_ref().unwrap();
+                    let mut count = 0;
+                    search.edit = if all {
+                        merge_edits(
+                            &self.text,
+                            pattern
+                                .replacements(&self.text, replacement)
+                                .map(|(range, value)| {
+                                    count += 1;
+                                    Edit { range, value }
+                                }),
+                        )
+                    } else {
+                        count = 1;
+                        current.and_then(|hit| {
+                            let range = hit.on_page(0, self.text.len());
+                            (self.find.selection.as_ref() == Some(&range))
+                                .then(|| pattern.replacement_at(&self.text, range, replacement))
+                                .flatten()
+                        })
+                    };
+                    if let Some(edit) = &search.edit {
+                        self.find.anchor = Some(Position(
+                            0,
+                            edit.range.start
+                                + edit.value.len()
+                                + usize::from(edit.range.is_empty()),
+                        ));
+                        self.find.invalidate();
+                        self.find.message = crate::editor_find::replaced(count);
+                    } else if !all {
+                        hit = self.find.step(true, anchor);
                     }
                 }
-                reveal = self.find.accept(Ok(matches), forward).map(|hit| hit.offset);
-            } else {
-                reveal = self.find.step(forward).map(|hit| hit.offset);
+            }
+            search.reveal = hit.map(|hit| hit.on_page(0, self.text.len()));
+            if self.code.is_some() {
+                search.highlights = self.find.highlights(0, self.text.len());
+            }
+            if (open != Open::None || search.reveal.is_some() || search.edit.is_some())
+                && (self
+                    .markdown
+                    .as_ref()
+                    .is_some_and(|view| view.mode == Mode::Read)
+                    || self
+                        .svg
+                        .as_ref()
+                        .is_some_and(|view| view.mode == Mode::Read))
+            {
+                if let Some(view) = &mut self.markdown {
+                    view.mode = Mode::Split;
+                }
+                if let Some(view) = &mut self.svg {
+                    view.mode = Mode::Split;
+                }
             }
         }
-        self.find.summary(ui, &self.text, 1, 0, false);
         if let Some(code) = &mut self.code {
-            let reveal = reveal.map(|at| at..at + self.find.query().len());
             let generation = self.generation;
             let focus = &mut self.focus_editor;
             let changed = ui.key(generation, |ui| {
-                let edit = |ui: &mut Ui<'_>, text: &mut String, from_node: Option<Range<usize>>| {
-                    code.show(
-                        ui,
-                        text,
-                        generation,
-                        0,
-                        1,
-                        zoom,
-                        from_node.or(reveal),
-                        focus,
-                    )
-                };
+                let mut edit =
+                    |ui: &mut Ui<'_>, text: &mut String, from_node: Option<Range<usize>>| {
+                        if from_node.is_some() {
+                            search.reveal = from_node;
+                        }
+                        code.show(ui, text, generation, 0, 1, zoom, &mut search, focus)
+                    };
                 if let Some(json) = self.json.as_mut().filter(|view| view.visible) {
                     json.show(ui, &mut self.text, edit)
                 } else {
                     edit(ui, &mut self.text, None)
                 }
             });
+            self.find.selection = search.selection;
             if changed {
                 self.text_dirty = self.text != self.original;
-                self.find.invalidate();
+                if self.find.anchor.is_none() {
+                    self.find.invalidate();
+                }
                 if let Some(json) = &mut self.json {
                     json.invalidate();
                 }
@@ -423,7 +497,13 @@ impl TextDocument {
                 let mut width = view.split_width;
                 let split = ui.resizable(&mut width).min(140).first(|ui| {
                     changed = ui.key(self.generation, |ui| {
-                        edit(ui, &mut self.text, &mut self.focus_editor, zoom)
+                        edit_with_find(
+                            ui,
+                            &mut self.text,
+                            &mut self.focus_editor,
+                            zoom,
+                            &mut search,
+                        )
                     });
                 });
                 if changed {
@@ -448,7 +528,13 @@ impl TextDocument {
                     };
                     let split = ui.resizable(&mut width).min(140).first(|ui| {
                         changed = ui.key(self.generation, |ui| {
-                            edit(ui, &mut self.text, &mut self.focus_editor, zoom)
+                            edit_with_find(
+                                ui,
+                                &mut self.text,
+                                &mut self.focus_editor,
+                                zoom,
+                                &mut search,
+                            )
                         });
                     });
                     if changed {
@@ -460,14 +546,23 @@ impl TextDocument {
                 Some(view) => view.show(ui, &self.text, zoom),
                 None => {
                     changed = ui.key(self.generation, |ui| {
-                        edit(ui, &mut self.text, &mut self.focus_editor, zoom)
+                        edit_with_find(
+                            ui,
+                            &mut self.text,
+                            &mut self.focus_editor,
+                            zoom,
+                            &mut search,
+                        )
                     })
                 }
             }
         }
+        self.find.selection = search.selection;
         if changed {
             self.text_dirty = self.text != self.original;
-            self.find.invalidate();
+            if self.find.anchor.is_none() {
+                self.find.invalidate();
+            }
             if let Some(svg) = self.svg.as_mut().filter(|view| view.mode == Mode::Source) {
                 svg.invalidate();
             }
@@ -626,6 +721,16 @@ fn mixed_endings(text: &str, first: Ending) -> Option<Vec<Ending>> {
 }
 
 pub(crate) fn edit(ui: &mut Ui<'_>, text: &mut String, focus: &mut bool, zoom: f32) -> bool {
+    edit_with_find(ui, text, focus, zoom, &mut EditorView::default())
+}
+
+pub(crate) fn edit_with_find(
+    ui: &mut Ui<'_>,
+    text: &mut String,
+    focus: &mut bool,
+    zoom: f32,
+    search: &mut EditorView,
+) -> bool {
     let theme = crate::document_zoom::text_theme(ui.theme(), zoom);
     let initial_height = ui.window_size().1 - 154.0;
     let height = ui.local("editor-height", || initial_height);
@@ -645,6 +750,15 @@ pub(crate) fn edit(ui: &mut Ui<'_>, text: &mut String, focus: &mut bool, zoom: f
                 .response();
             if std::mem::take(focus) {
                 ui.focus(&input);
+            }
+            search.focused = input.focused();
+            search.selection = ui.text_selection(&input).map(|selection| selection.range());
+            if let Some(edit) = search.edit.take() {
+                ui.replace_text(&input, edit.range, &edit.value);
+            }
+            if let Some(reveal) = search.reveal.take() {
+                ui.select_text(&input, reveal.clone());
+                search.selection = Some(reveal);
             }
             input.changed()
         })
@@ -666,7 +780,7 @@ mod tests {
         struct EditorApp(TextDocument);
         impl cpui::App for EditorApp {
             fn ui(&mut self, ui: &mut Ui<'_>) {
-                self.0.show(ui, false, 1.0);
+                self.0.show(ui, Open::None, true, 1.0);
             }
         }
 
@@ -713,6 +827,86 @@ mod tests {
             context.input.scroll = -120.0;
             context.frame(&mut surface, &mut app);
             assert!(body(&surface) == before, "{filename} did not scroll back");
+            assert!(!app.0.dirty());
+        }
+    }
+
+    #[test]
+    fn find_replace_and_undo_from_the_keyboard_in_text_and_code() {
+        use cpui::{Key, Shortcut};
+
+        struct EditorApp(TextDocument);
+        impl cpui::App for EditorApp {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let open = if ui.shortcut_pressed(Shortcut::command('f')) {
+                    Open::Find
+                } else if ui.shortcut_pressed(Shortcut::command('r')) {
+                    Open::Replace
+                } else {
+                    Open::None
+                };
+                ui.column()
+                    .fill()
+                    .children(|ui| self.0.show(ui, open, true, 1.0));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let original = "中文😀 Alpha alpha ALPHA\n";
+        for filename in ["test.txt", "test.rs"] {
+            let path = dir.path().join(filename);
+            fs::write(&path, original).unwrap();
+            let mut app = EditorApp(TextDocument::open(&path, None).unwrap());
+            let mut surface = cpui::Offscreen::new(560.0, 360.0, 1.0).unwrap();
+            let mut ctx = cpui::Context::new(cpui::Theme {
+                motion: 0.0,
+                ..cpui::Theme::light()
+            });
+            ctx.frame(&mut surface, &mut app);
+            ctx.input.shortcuts.push(Shortcut::command('f'));
+            ctx.frame(&mut surface, &mut app);
+            ctx.input.text.push_str("alpha");
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(
+                app.0.find.results.as_ref().unwrap().hits.len(),
+                3,
+                "{filename}"
+            );
+            let first = app.0.find.current_hit().unwrap();
+            assert_eq!(first.start, Position(0, "中文😀 ".len()));
+            ctx.input.shortcuts.push(Shortcut::new(Key::F3));
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(
+                app.0.find.current_hit().unwrap().start,
+                Position(0, "中文😀 Alpha ".len())
+            );
+            ctx.input.shortcuts.push(Shortcut::new(Key::F3).shift());
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(app.0.find.current_hit(), Some(first));
+            ctx.input.shortcuts.push(Shortcut::command('r'));
+            ctx.frame(&mut surface, &mut app);
+            ctx.input.text.push_str("雪");
+            ctx.frame(&mut surface, &mut app);
+            ctx.input.keys.push(Key::Enter);
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(app.0.text, "中文😀 雪 alpha ALPHA\n", "{filename}");
+            ctx.frame(&mut surface, &mut app);
+            ctx.input
+                .shortcuts
+                .push(Shortcut::command(Key::Enter).alt());
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(app.0.text, "中文😀 雪 雪 雪\n", "{filename}");
+            assert!(app.0.dirty());
+            ctx.input.keys.push(Key::Escape);
+            ctx.frame(&mut surface, &mut app);
+            ctx.input.keys.push(Key::Undo);
+            ctx.input.shortcuts.push(Shortcut::command('z'));
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(app.0.text, "中文😀 雪 alpha ALPHA\n", "{filename}");
+            ctx.input.keys.push(Key::Undo);
+            ctx.input.shortcuts.push(Shortcut::command('z'));
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(app.0.text, original, "{filename}");
             assert!(!app.0.dirty());
         }
     }

@@ -313,6 +313,9 @@ pub fn shortcuts(ui: &mut Ui<'_>) {
             vec![
                 (tr("设置"), command(',').to_string()),
                 (tr("查找"), command('f').to_string()),
+                (tr("替换文本"), command('r').to_string()),
+                (tr("下一处"), Shortcut::new(Key::F3).to_string()),
+                (tr("上一处"), Shortcut::new(Key::F3).shift().to_string()),
                 (tr("切换下一标签"), Shortcut::command(Key::Tab).to_string()),
                 (
                     tr("切换上一标签"),

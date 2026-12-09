@@ -2954,6 +2954,7 @@ dependencies = [
  "quireloft-raster",
  "quireloft-text",
  "raw-window-handle",
+ "regex",
  "resvg",
  "rfd",
  "semver",
