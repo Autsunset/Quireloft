@@ -17,7 +17,7 @@ Quireloft is a native desktop workspace for reading, comparing, and lightly edit
 - **Preview as you write.** Markdown, LaTeX, SVG, and Mermaid have source, preview, and live split views. Jump from the JSON outline to the matching location in the source.
 - **Inspect drawings and scientific images.** Pan and zoom through 2D DWG and DXF drawings. In TIFF and OME-TIFF, switch channels, Z slices, and time points, overlay channels, read raw intensities, measure calibrated rectangles, and export ImageJ ROIs.
 
-**Version 0.1.29 explicitly recognizes 93 file extensions**, including aliases such as `.jpg` and `.jpeg`. It also opens plain text and many source files. Preview, editing, and save options vary by format; see the [full list](docs/formats.md).
+**Version 0.1.41 explicitly recognizes 93 file extensions**, including aliases such as `.jpg` and `.jpeg`. It also opens plain text and many source files. Preview, editing, and save options vary by format; see the [full list](docs/formats.md).
 
 ## Technology stack
 
@@ -72,7 +72,9 @@ Drag a tab along the tab bar to reorder it, to an edge to split the pane, or to 
 
 Drag to select a rectangular range. Use **Ctrl+C** to copy it, **Ctrl+V** to paste from the top left, **Delete** to clear it, and **Ctrl+Z / Ctrl+Y** to undo or redo. **Ctrl+F** searches the current sheet. CSV, TSV, and TAB can switch between grid and source views, and cell edits preserve quoting and line breaks in untouched fields.
 
-Text files support syntax highlighting for common source languages. **Ctrl+F** searches as you type, **Ctrl+R** opens replacement, and **F3 / Shift+F3** move between matches. Search supports case sensitivity, whole words, and regular expressions. Quireloft can detect UTF-8, UTF-16 with a BOM, and GB18030; it offers 22 encodings and lets you choose LF, CRLF, or CR line endings. Supported UTF-8 and UTF-16 files over 2 MiB can be edited in chunks. Start a new Markdown or text document with **Ctrl+N**.
+Text files support syntax highlighting for common source languages. **Ctrl+F** searches as you type, **Ctrl+H** (**⌘⌥F** on macOS) opens replacement, and **F3 / Shift+F3** move between matches. In the find field, **Enter / Shift+Enter** move forward or backward. **Ctrl+F3 / Ctrl+Shift+F3** search for the selected text or the word at the caret (use ⌘ in place of Ctrl on macOS). Search supports case sensitivity, whole words, and regular expressions. Quireloft can detect UTF-8, UTF-16 with a BOM, and GB18030; it offers 22 encodings and lets you choose LF, CRLF, or CR line endings. Supported UTF-8 and UTF-16 files over 2 MiB can be edited in chunks. Start a new Markdown or text document with **Ctrl+N**.
+
+Press **F1** or **Ctrl+Shift+P** in the text editor to search text commands. Move and copy lines, remove blank or duplicate lines, sort, change case, convert indentation (four spaces per tab), and format or minify JSON. Cleanup and sorting apply to selected lines or the whole document. In chunked files they apply to complete lines of the current section. **Settings → Keyboard shortcuts** lists each command and lets you search by name or key.
 
 ### Word, PDF, and other documents
 

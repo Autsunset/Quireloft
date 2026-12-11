@@ -2,14 +2,14 @@
 
 **[English →](formats.md)** · **简体中文**
 
-页间原生版 **v0.1.29 明确识别 93 个文件扩展名**。数字按扩展名去重，包含同一格式的别名和模板变体。不同格式可以在同一工作区左右、上下或混合分屏。
+页间原生版 **v0.1.41 明确识别 93 个文件扩展名**。数字按扩展名去重，包含同一格式的别名和模板变体。不同格式可以在同一工作区左右、上下或混合分屏。
 
 | 类型 | 扩展名 | 在页间中可做什么 |
 | --- | --- | --- |
 | 版式文档与电子书 | `.pdf` `.ofd` `.xps` `.oxps` `.epub` | 阅读；PDF 支持文字层查找、合并、拆分、打印和导出，EPUB 支持全文查找 |
 | Word 与 WPS 文字 | `.docx` `.docm` `.dotx` `.dotm` `.doc` `.dot` `.rtf` `.wps` `.wpt` | 阅读、查找、编辑文字和基础格式；以转换方式导入的文件保存为 DOCX |
 | 工作簿 | `.xlsx` `.xlsm` `.xltx` `.xltm` `.xlam` `.xls` `.xlt` `.xla` `.xlsb` `.ods` `.ots` `.et` `.ett` | 浏览工作表、查找、框选复制和编辑单元格；以转换方式导入的工作簿保存为 XLSX |
-| 分隔符表格 | `.csv` `.tsv` `.tab` | 表格或源码视图，支持框选、复制和编辑 |
+| 分隔符表格 | `.csv` `.tsv` `.tab` | 表格视图支持框选、复制和编辑。Ctrl+F / Ctrl+H 打开源码查找或替换，分块文件搜索当前块。源码支持文本命令 |
 | PowerPoint 与 WPS 演示 | `.pptx` `.pptm` `.potx` `.potm` `.ppsx` `.ppsm` `.ppt` `.pot` `.pps` `.dps` `.dpt` | 阅读演示文稿和查找文字 |
 | OpenDocument 文档 | `.odt` `.ott` `.odm` `.odp` `.otp` `.odg` `.otg` `.odf` `.fodt` `.fodp` `.fodg` `.fods` | 阅读支持的内容；`.ods` 和 `.ots` 归入可编辑的工作簿 |
 | Visio | `.vsdx` `.vsdm` `.vstx` `.vstm` | 预览支持的图形与文字 |

@@ -55,6 +55,14 @@ impl SettingsPage {
         query.is_empty()
             || self.label().to_lowercase().contains(query)
             || words.to_lowercase().contains(query)
+            || (self == Self::Shortcuts
+                && crate::text_tools::GROUPS.iter().any(|(group, items)| {
+                    tr(group).to_lowercase().contains(query)
+                        || items.iter().any(|cmd| {
+                            cmd.label().to_lowercase().contains(query)
+                                || cmd.keys_label().to_lowercase().contains(query)
+                        })
+                }))
             || (self == Self::About
                 && ["自动更新", "更新来源", "自定义镜像"]
                     .iter()
@@ -296,7 +304,20 @@ pub fn update_source_row(ui: &mut Ui<'_>, preferences: &mut Preferences) -> bool
 pub fn shortcuts(ui: &mut Ui<'_>) {
     let command = Shortcut::command;
     let key = Shortcut::new;
-    for (group, entries) in [
+    let mut filter = ui.local("shortcut-filter", String::new);
+    if ui
+        .text_input(&mut filter)
+        .w_fill()
+        .placeholder(tr("搜索命令或按键"))
+        .aria_label(tr("搜索命令或按键"))
+        .response()
+        .changed()
+    {
+        ui.local_mut("shortcut-filter", String::new, |value| {
+            value.clone_from(&filter)
+        });
+    }
+    let mut groups = vec![
         (
             tr("文件"),
             vec![
@@ -312,10 +333,6 @@ pub fn shortcuts(ui: &mut Ui<'_>) {
             tr("工作区"),
             vec![
                 (tr("设置"), command(',').to_string()),
-                (tr("查找"), command('f').to_string()),
-                (tr("替换文本"), command('r').to_string()),
-                (tr("下一处"), Shortcut::new(Key::F3).to_string()),
-                (tr("上一处"), Shortcut::new(Key::F3).shift().to_string()),
                 (tr("切换下一标签"), Shortcut::command(Key::Tab).to_string()),
                 (
                     tr("切换上一标签"),
@@ -324,6 +341,54 @@ pub fn shortcuts(ui: &mut Ui<'_>) {
                 (tr("关闭标签"), command('w').to_string()),
                 (tr("缩放文档"), tr("Ctrl+鼠标滚轮").into()),
                 (tr("恢复 100%"), command('0').to_string()),
+            ],
+        ),
+        (
+            tr("文本编辑"),
+            vec![
+                (
+                    tr("文本命令"),
+                    format!("F1 / {}", crate::text_tools::palette_key()),
+                ),
+                (tr("复制"), command('c').to_string()),
+                (tr("剪切"), command('x').to_string()),
+                (tr("粘贴"), command('v').to_string()),
+                (tr("全选"), command('a').to_string()),
+                (tr("撤销"), command('z').to_string()),
+                (tr("重做"), command('z').shift().to_string()),
+                (tr("文档换行符"), tr("状态栏 · LF / CRLF / CR").into()),
+                (tr("文档编码"), tr("状态栏 · 编码").into()),
+            ],
+        ),
+        (
+            tr("文本查找与替换"),
+            vec![
+                (tr("查找"), command('f').to_string()),
+                (
+                    tr("替换文本"),
+                    crate::editor_find::replace_shortcut().to_string(),
+                ),
+                (tr("下一处"), Shortcut::new(Key::F3).to_string()),
+                (tr("上一处"), Shortcut::new(Key::F3).shift().to_string()),
+                (
+                    tr("查找选中文字 · 下一处"),
+                    Shortcut::command(Key::F3).to_string(),
+                ),
+                (
+                    tr("查找选中文字 · 上一处"),
+                    Shortcut::command(Key::F3).shift().to_string(),
+                ),
+                (
+                    tr("查找框 · 下一处 / 上一处"),
+                    format!("{} / {}", key(Key::Enter), key(Key::Enter).shift()),
+                ),
+                (tr("替换框 · 替换当前匹配"), key(Key::Enter).to_string()),
+                (tr("替换当前匹配"), command('1').shift().to_string()),
+                (
+                    tr("全部替换"),
+                    Shortcut::command(Key::Enter).alt().to_string(),
+                ),
+                (tr("关闭查找"), key(Key::Escape).to_string()),
             ],
         ),
         (
@@ -343,7 +408,38 @@ pub fn shortcuts(ui: &mut Ui<'_>) {
                 (tr("向上 / 向下翻页"), "PgUp / PgDn".into()),
             ],
         ),
-    ] {
+    ];
+    ui.text(tr(
+        "在正文中使用行编辑快捷键。按 F1，输入命令名，按 Enter 执行。",
+    ))
+    .w_fill()
+    .text_sm()
+    .muted();
+    ui.text(tr(
+        "清理、排序和缩进转换处理选中行；没有选区时处理全文。分块文本只处理当前块的完整行。",
+    ))
+    .w_fill()
+    .text_sm()
+    .muted();
+    for &(group, commands) in crate::text_tools::GROUPS {
+        let entries = commands
+            .iter()
+            .map(|cmd| (cmd.label(), cmd.keys_label()))
+            .collect();
+        groups.push((tr(group), entries));
+    }
+    let query = filter.trim().to_lowercase();
+    let mut found = false;
+    for (group, mut entries) in groups {
+        if !group.to_lowercase().contains(&query) {
+            entries.retain(|(label, keys)| {
+                label.to_lowercase().contains(&query) || keys.to_lowercase().contains(&query)
+            });
+        }
+        if entries.is_empty() {
+            continue;
+        }
+        found = true;
         ui.text(group).text_sm().muted();
         let theme = ui.theme();
         ui.column()
@@ -362,6 +458,9 @@ pub fn shortcuts(ui: &mut Ui<'_>) {
                     });
                 }
             });
+    }
+    if !found {
+        ui.text(tr("没有匹配的命令")).muted();
     }
 }
 
@@ -388,4 +487,41 @@ pub fn license(ui: &mut Ui<'_>) {
 pub fn open_repository() -> io::Result<()> {
     let url = format!("https://github.com/{}", crate::update::REPOSITORY);
     crate::launch::open_external(std::ffi::OsStr::new(&url))
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn each_text_command_is_findable_in_settings_with_its_actual_keys() {
+        struct Page(&'static str);
+        impl cpui::App for Page {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().fill().children(|ui| {
+                    ui.local_mut("shortcut-filter", String::new, |filter| {
+                        *filter = self.0.to_owned()
+                    });
+                    shortcuts(ui);
+                });
+            }
+        }
+        let mut surface = cpui::Offscreen::new(640., 420., 1.).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        for cmd in crate::text_tools::GROUPS
+            .iter()
+            .flat_map(|(_, items)| items.iter())
+        {
+            assert!(SettingsPage::Shortcuts.matches(&cmd.label().to_lowercase()));
+            ctx.frame(&mut surface, &mut Page(cmd.label()));
+            let tree = ctx.accessibility();
+            let visible = |text: &str| {
+                tree.nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(text) || node.value() == Some(text))
+            };
+            assert!(visible(cmd.label()), "{cmd:?}");
+            assert!(visible(&cmd.keys_label()), "{cmd:?}");
+        }
+    }
 }

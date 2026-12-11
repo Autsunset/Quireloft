@@ -1,10 +1,12 @@
 use crate::cell_editor::{self, CellEditor, Finish};
 use crate::document_controls::mode_button;
+use crate::editor_find::{Action, EditorFind, EditorView, Open};
 use crate::encoding::{normalize_lines, Encoding};
 use crate::files::FileVersion;
 use crate::grid::{CellInput, Content, Grid};
 use crate::locale::{localized, tr};
 use crate::paged_text::{Edits, PagedDraft, PagedText};
+use crate::text_tools::TextTools;
 use crate::workbook::{column_label, Position, Range, MAX_COLS, MAX_ROWS};
 use crate::{print, print_table};
 use cpui::{Frame, IconName, Key, Rect, Ui};
@@ -21,6 +23,9 @@ pub struct CsvDocument {
     delimiter: u8,
     auto_delimiter: bool,
     source_mode: bool,
+    find: EditorFind,
+    tools: TextTools,
+    focus_source: bool,
     input: String,
     original: String,
     source: String,
@@ -54,6 +59,9 @@ impl CsvDocument {
             delimiter,
             auto_delimiter: extension == "csv",
             source_mode: false,
+            find: Default::default(),
+            tools: Default::default(),
+            focus_source: false,
             input: String::new(),
             original: String::new(),
             source: String::new(),
@@ -181,6 +189,9 @@ impl CsvDocument {
         if !self.source_mode && !self.file.reloading() {
             ui.text(self.selection_label()).text_sm().muted();
         }
+        if self.source_mode && !self.file.reloading() {
+            self.tools.button(ui, self.file.page_count() > 1);
+        }
         let pending = if self.source_mode {
             self.source != self.original_source
         } else {
@@ -199,6 +210,7 @@ impl CsvDocument {
         if (source && !self.source_mode) || (table && self.source_mode && self.index.is_ok()) {
             self.apply();
             self.source_mode = source;
+            self.focus_source = source;
             self.reset_grid();
             ui.request_repaint();
         }
@@ -251,6 +263,10 @@ impl CsvDocument {
     }
 
     fn refresh(&mut self) {
+        self.find.invalidate();
+        self.find.anchor = None;
+        self.find.selection = None;
+        self.tools = Default::default();
         self.index = self.parse();
         self.source_mode |= self.index.is_err();
         if self.source_mode {
@@ -365,6 +381,8 @@ impl CsvDocument {
         path: &Path,
         version: &FileVersion,
         status: &mut String,
+        open: Open,
+        focused: bool,
         zoom: f32,
     ) {
         if let Some(result) = self.file.poll_encoding() {
@@ -384,6 +402,11 @@ impl CsvDocument {
                 ui.text(tr("正在按选定编码重新读取表格…")).muted();
             });
             return;
+        }
+        if open != Open::None && !self.source_mode {
+            self.apply();
+            self.source_mode = true;
+            self.reset_grid();
         }
         let page_count = self.file.page_count();
         let mut page = self.current_page() + 1;
@@ -425,9 +448,39 @@ impl CsvDocument {
                     ui.text(error).muted();
                 });
             }
-            ui.key(self.editor_revision, |ui| {
-                crate::text_document::edit(ui, &mut self.source, &mut false, zoom);
+            let command = self
+                .tools
+                .controls(ui, focused, false, &mut self.focus_source);
+            let action = self.find.controls(ui, open, focused, &self.source, false);
+            self.focus_source |= action == Some(Action::Close);
+            let mut view = EditorView::default();
+            if self.find.open {
+                self.find.search_buffer(ui, &self.source, action, &mut view);
+            }
+            if let Some(command) = command {
+                let (scope, more) = self.file.complete_lines(&self.source);
+                command.apply(
+                    &self.source,
+                    self.find.selection.clone().unwrap_or_default(),
+                    scope,
+                    more,
+                    &mut view,
+                );
+            }
+            let changed = ui.key(self.editor_revision, |ui| {
+                crate::text_document::edit_with_find(
+                    ui,
+                    &mut self.source,
+                    &mut self.focus_source,
+                    zoom,
+                    &mut view,
+                )
             });
+            self.tools.editor = view.editor;
+            self.find.selection = view.selection;
+            if changed && self.find.anchor.is_none() {
+                self.find.invalidate();
+            }
             return;
         }
         if let Some(finish) = self.editor.finish(ui) {

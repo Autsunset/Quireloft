@@ -35,6 +35,7 @@ struct Page {
     line: u64,
     record: u64,
     record_boundary: bool,
+    starts_line: bool,
 }
 
 pub struct PagedText {
@@ -47,6 +48,7 @@ pub struct PagedText {
     bom: usize,
     pub newline: String,
     csv: bool,
+    tools: crate::text_tools::TextTools,
     find: EditorFind,
     find_task: Option<FindTask>,
     replacement: Option<PageChanges>,
@@ -115,6 +117,7 @@ impl PagedText {
             bom,
             newline: index.ending(),
             csv,
+            tools: Default::default(),
             find: EditorFind::default(),
             find_task: None,
             replacement: None,
@@ -208,6 +211,29 @@ impl PagedText {
 
     pub fn page_count(&self) -> usize {
         self.pages.len()
+    }
+
+    pub fn complete_lines(&self, text: &str) -> (std::ops::Range<usize>, bool) {
+        let mut first = self.index;
+        while first > 0 && self.edits.get(&(first - 1)).is_some_and(|s| s.is_empty()) {
+            first -= 1;
+        }
+        let starts_line = first
+            .checked_sub(1)
+            .and_then(|i| self.edits.get(&i))
+            .map_or(self.pages[first].starts_line, |s| s.ends_with(['\n', '\r']));
+        let more = self.index + 1 < self.pages.len();
+        let start = if starts_line {
+            0
+        } else {
+            text.find('\n').map_or(text.len(), |at| at + 1)
+        };
+        let end = if more {
+            text.rfind('\n').map_or(0, |at| at + 1)
+        } else {
+            text.len()
+        };
+        (start..end, more)
     }
 
     pub fn current_record(&self) -> Option<u64> {
@@ -436,6 +462,9 @@ impl PagedText {
         saving: bool,
         pending: bool,
     ) {
+        if !self.csv && self.read_error.is_none() && self.reload.is_none() {
+            self.tools.button(ui, true);
+        }
         let current = Ending::detect(&self.newline);
         if let Some(ending) = ending_menu(
             ui,
@@ -527,6 +556,12 @@ impl PagedText {
             }
         }
         let replacing = self.find_task.is_some() && self.find.results.is_some();
+        let command = if !self.csv && !replacing {
+            self.tools
+                .controls(ui, focused, false, &mut self.focus_editor)
+        } else {
+            None
+        };
         let action = self.find.controls(ui, open, focused, &self.text, replacing);
         if action == Some(Action::Close) {
             self.focus_editor = true;
@@ -545,18 +580,14 @@ impl PagedText {
                 self.find.selection.as_ref().map_or(0, |range| range.start),
             )
         });
-        let mut hit = self.poll_find(path, version, anchor, ui);
-        if self.find.open
-            || matches!(action, Some(Action::Step(_)))
-            || self.find.pending_step.is_some()
-        {
-            if let Some(Action::Step(forward)) = action {
-                if self.find.results.is_some() && hit.is_none() {
-                    hit = self.find.step(forward, anchor);
-                } else if self.find.results.is_none() {
-                    self.find.pending_step = Some(forward);
-                }
-            }
+        let step_hit = if let Some(Action::Step(forward)) = action {
+            self.find
+                .step_from_selection(forward, self.index, self.text.len())
+        } else {
+            None
+        };
+        let mut hit = self.poll_find(path, version, anchor, ui).or(step_hit);
+        if self.find.open {
             if self.find_task.is_none() {
                 if let Some(pattern) = self.find.pattern.clone() {
                     if self.find.results.is_none() {
@@ -572,7 +603,11 @@ impl PagedText {
                                     || self.find.selection.as_ref()
                                         != Some(&current.on_page(self.index, self.text.len())))
                             {
-                                hit = self.find.step(true, anchor);
+                                hit = self.find.step_from_selection(
+                                    true,
+                                    self.index,
+                                    self.text.len(),
+                                );
                             } else {
                                 let job = self.search_job(path, version);
                                 let replacement = self.find.replacement.clone();
@@ -605,6 +640,16 @@ impl PagedText {
             },
             ..EditorView::default()
         };
+        if let Some(command) = command {
+            let (scope, more) = self.complete_lines(&self.text);
+            command.apply(
+                &self.text,
+                self.find.selection.clone().unwrap_or_default(),
+                scope,
+                more,
+                &mut search,
+            );
+        }
         let changed = ui.key((self.generation, self.index), |ui| {
             if let Some(code) = &mut self.code {
                 code.show(
@@ -627,6 +672,7 @@ impl PagedText {
                 )
             }
         });
+        self.tools.editor = search.editor;
         self.find.selection = search.selection;
         self.editor_focused = search.focused;
         if changed {
@@ -1102,6 +1148,7 @@ fn append_pages(pages: &mut Vec<Page>, data: &[f64]) {
         end: part[1] as u64,
         line: part[2] as u64,
         record: part[3] as u64,
+        starts_line: part[4] as u8 & 1 == 0,
         record_boundary: (part[4] as u8 & 6) == 6,
     }));
 }

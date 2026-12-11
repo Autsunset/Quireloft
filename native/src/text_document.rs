@@ -1,7 +1,5 @@
 use crate::document_controls::{encoding_menu, ending_menu, mode_button, EncodingAction};
-use crate::editor_find::{
-    merge_edits, Action, Edit, EditorFind, EditorView, Open, Position, Results,
-};
+use crate::editor_find::{Action, Edit, EditorFind, EditorView, Open};
 use crate::encoding::{normalize_lines, Encoding};
 use crate::files::{FileVersion, SaveTarget};
 use crate::json_view::JsonView;
@@ -32,6 +30,7 @@ pub struct TextDocument {
     reload: Option<Receiver<Result<Loaded, String>>>,
     generation: u64,
     focus_editor: bool,
+    tools: crate::text_tools::TextTools,
     find: EditorFind,
     markdown: Option<Box<Markdown>>,
     json: Option<Box<JsonView>>,
@@ -208,6 +207,7 @@ impl TextDocument {
             reload: None,
             generation: 0,
             focus_editor: false,
+            tools: Default::default(),
             find: EditorFind::default(),
             markdown: None,
             json: None,
@@ -369,75 +369,19 @@ impl TextDocument {
         if !self.editable() {
             return;
         }
+        let command = if self.source_visible() {
+            self.tools
+                .controls(ui, focused, self.json.is_some(), &mut self.focus_editor)
+        } else {
+            None
+        };
         let action = self.find.controls(ui, open, focused, &self.text, false);
         let mut search = EditorView::default();
         if action == Some(Action::Close) {
             self.focus_editor = true;
         }
         if self.find.open || matches!(action, Some(Action::Step(_))) {
-            let anchor = self.find.anchor.unwrap_or_else(|| {
-                Position(
-                    0,
-                    self.find.selection.as_ref().map_or(0, |range| range.start),
-                )
-            });
-            let mut hit = None;
-            if let Some(pattern) = &self.find.pattern {
-                if self.find.results.is_none() {
-                    if let Some(Action::Step(forward)) = action {
-                        self.find.pending_step = Some(forward);
-                    }
-                    let mut results = Results::default();
-                    for range in pattern.ranges(&self.text) {
-                        if !results.push(Position(0, range.start), Position(0, range.end)) {
-                            break;
-                        }
-                    }
-                    self.find.anchor = None;
-                    hit = self.find.set_results(results, anchor);
-                    ui.request_repaint();
-                } else if let Some(Action::Step(forward)) = action {
-                    hit = self.find.step(forward, anchor);
-                } else if matches!(action, Some(Action::ReplaceOne | Action::ReplaceAll)) {
-                    let all = action == Some(Action::ReplaceAll);
-                    let current = self.find.current_hit();
-                    let replacement = &self.find.replacement;
-                    let pattern = self.find.pattern.as_ref().unwrap();
-                    let mut count = 0;
-                    search.edit = if all {
-                        merge_edits(
-                            &self.text,
-                            pattern
-                                .replacements(&self.text, replacement)
-                                .map(|(range, value)| {
-                                    count += 1;
-                                    Edit { range, value }
-                                }),
-                        )
-                    } else {
-                        count = 1;
-                        current.and_then(|hit| {
-                            let range = hit.on_page(0, self.text.len());
-                            (self.find.selection.as_ref() == Some(&range))
-                                .then(|| pattern.replacement_at(&self.text, range, replacement))
-                                .flatten()
-                        })
-                    };
-                    if let Some(edit) = &search.edit {
-                        self.find.anchor = Some(Position(
-                            0,
-                            edit.range.start
-                                + edit.value.len()
-                                + usize::from(edit.range.is_empty()),
-                        ));
-                        self.find.invalidate();
-                        self.find.message = crate::editor_find::replaced(count);
-                    } else if !all {
-                        hit = self.find.step(true, anchor);
-                    }
-                }
-            }
-            search.reveal = hit.map(|hit| hit.on_page(0, self.text.len()));
+            self.find.search_buffer(ui, &self.text, action, &mut search);
             if self.code.is_some() {
                 search.highlights = self.find.highlights(0, self.text.len());
             }
@@ -459,6 +403,32 @@ impl TextDocument {
                 }
             }
         }
+        if let Some(command) = command {
+            use crate::text_tools::Command::{FormatJson, MinifyJson};
+            if matches!(command, FormatJson | MinifyJson) {
+                match crate::json_view::format_source(&self.text, command == FormatJson) {
+                    Ok(value) => {
+                        self.status.clear();
+                        if value != self.text {
+                            search.edit = Some(Edit {
+                                range: 0..self.text.len(),
+                                value,
+                            });
+                            search.reveal = Some(0..0);
+                        }
+                    }
+                    Err(error) => self.status = error,
+                }
+            } else {
+                command.apply(
+                    &self.text,
+                    self.find.selection.clone().unwrap_or_default(),
+                    0..self.text.len(),
+                    false,
+                    &mut search,
+                );
+            }
+        }
         if let Some(code) = &mut self.code {
             let generation = self.generation;
             let focus = &mut self.focus_editor;
@@ -476,6 +446,7 @@ impl TextDocument {
                     edit(ui, &mut self.text, None)
                 }
             });
+            self.tools.editor = search.editor;
             self.find.selection = search.selection;
             if changed {
                 self.text_dirty = self.text != self.original;
@@ -557,6 +528,7 @@ impl TextDocument {
                 }
             }
         }
+        self.tools.editor = search.editor;
         self.find.selection = search.selection;
         if changed {
             self.text_dirty = self.text != self.original;
@@ -585,6 +557,13 @@ impl TextDocument {
         }
     }
 
+    fn source_visible(&self) -> bool {
+        self.markdown
+            .as_ref()
+            .is_none_or(|view| view.mode != Mode::Read)
+            && self.svg.as_ref().is_none_or(|view| view.mode != Mode::Read)
+    }
+
     pub fn status_controls(
         &mut self,
         ui: &mut Ui<'_>,
@@ -592,6 +571,9 @@ impl TextDocument {
         version: &FileVersion,
         saving: bool,
     ) {
+        if self.editable() && self.source_visible() {
+            self.tools.button(ui, false);
+        }
         let writable = self.editable() && !saving && self.reload.is_none();
         if let Some(Some(ending)) = ending_menu(
             ui,
@@ -720,10 +702,6 @@ fn mixed_endings(text: &str, first: Ending) -> Option<Vec<Ending>> {
     mixed.then_some(endings)
 }
 
-pub(crate) fn edit(ui: &mut Ui<'_>, text: &mut String, focus: &mut bool, zoom: f32) -> bool {
-    edit_with_find(ui, text, focus, zoom, &mut EditorView::default())
-}
-
 pub(crate) fn edit_with_find(
     ui: &mut Ui<'_>,
     text: &mut String,
@@ -751,12 +729,16 @@ pub(crate) fn edit_with_find(
             if std::mem::take(focus) {
                 ui.focus(&input);
             }
+            search.editor = Some(input);
             search.focused = input.focused();
             search.selection = ui.text_selection(&input).map(|selection| selection.range());
             if let Some(edit) = search.edit.take() {
                 ui.replace_text(&input, edit.range, &edit.value);
             }
-            if let Some(reveal) = search.reveal.take() {
+            // CPUI places a fresh textarea's caret at the end of its buffer.
+            // Open documents and pages at the start unless a search specifies a range.
+            let first_frame = ui.local_mut("initial-caret", || true, std::mem::take);
+            if let Some(reveal) = search.reveal.take().or_else(|| first_frame.then_some(0..0)) {
                 ui.select_text(&input, reveal.clone());
                 search.selection = Some(reveal);
             }
@@ -833,6 +815,7 @@ mod tests {
 
     #[test]
     fn find_replace_and_undo_from_the_keyboard_in_text_and_code() {
+        use crate::editor_find::Position;
         use cpui::{Key, Shortcut};
 
         struct EditorApp(TextDocument);
@@ -840,7 +823,7 @@ mod tests {
             fn ui(&mut self, ui: &mut Ui<'_>) {
                 let open = if ui.shortcut_pressed(Shortcut::command('f')) {
                     Open::Find
-                } else if ui.shortcut_pressed(Shortcut::command('r')) {
+                } else if ui.shortcut_pressed(crate::editor_find::replace_shortcut()) {
                     Open::Replace
                 } else {
                     Open::None
@@ -863,6 +846,7 @@ mod tests {
                 ..cpui::Theme::light()
             });
             ctx.frame(&mut surface, &mut app);
+            assert_eq!(app.0.find.selection, Some(0..0), "{filename}");
             ctx.input.shortcuts.push(Shortcut::command('f'));
             ctx.frame(&mut surface, &mut app);
             ctx.input.text.push_str("alpha");
@@ -883,7 +867,40 @@ mod tests {
             ctx.input.shortcuts.push(Shortcut::new(Key::F3).shift());
             ctx.frame(&mut surface, &mut app);
             assert_eq!(app.0.find.current_hit(), Some(first));
-            ctx.input.shortcuts.push(Shortcut::command('r'));
+            ctx.input.keys.push(Key::Enter);
+            ctx.input.shortcuts.push(Shortcut::new(Key::Enter).shift());
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(
+                app.0.find.current_hit().unwrap().start,
+                Position(0, "中文😀 Alpha alpha ".len())
+            );
+            ctx.input.keys.push(Key::Enter);
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(app.0.find.current_hit(), Some(first));
+            // Escape returns to the editor. Search again with the caret at the
+            // start of the first match, then repeat with the match selected.
+            ctx.input.keys.push(Key::Escape);
+            ctx.frame(&mut surface, &mut app);
+            ctx.input.keys.push(Key::Left);
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(app.0.find.selection, Some(first.start.1..first.start.1));
+            for expected in [first.start.1, "中文😀 Alpha ".len()] {
+                ctx.input.keys.push(Key::F3);
+                ctx.input.shortcuts.push(Shortcut::new(Key::F3));
+                ctx.frame(&mut surface, &mut app);
+                assert!(app.0.find.open);
+                assert_eq!(
+                    app.0.find.current_hit().unwrap().start.1,
+                    expected,
+                    "{filename}"
+                );
+            }
+            ctx.input.shortcuts.push(Shortcut::new(Key::F3).shift());
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(app.0.find.current_hit(), Some(first));
+            ctx.input
+                .shortcuts
+                .push(crate::editor_find::replace_shortcut());
             ctx.frame(&mut surface, &mut app);
             ctx.input.text.push_str("雪");
             ctx.frame(&mut surface, &mut app);

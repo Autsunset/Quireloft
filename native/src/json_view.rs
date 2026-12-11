@@ -226,6 +226,62 @@ impl JsonView {
     }
 }
 
+/// Change only whitespace outside strings. Re-serializing a map would lose duplicate
+/// keys and could change large numbers or the spelling of escape sequences.
+pub fn format_source(source: &str, pretty: bool) -> Result<String, String> {
+    serde_json::from_str::<serde_json::Value>(source).map_err(|error| {
+        localized!(
+            "JSON 格式错误 · {error}",
+            "Invalid JSON · {error}",
+            "JSON 格式錯誤 · {error}"
+        )
+    })?;
+    let mut output = String::with_capacity(source.len());
+    let mut depth = 0;
+    let mut previous = None;
+    let mut quoted = false;
+    let mut escaped = false;
+    for ch in source.chars() {
+        if quoted {
+            output.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        let close = matches!(ch, ']' | '}');
+        if close {
+            depth -= 1;
+        }
+        let after_open = matches!(previous, Some('[' | '{'));
+        if pretty {
+            if (close != after_open) || previous == Some(',') {
+                output.push('\n');
+                output.extend(std::iter::repeat_n(' ', depth * 2));
+            } else if previous == Some(':') {
+                output.push(' ');
+            }
+        }
+        output.push(ch);
+        quoted = ch == '"';
+        if matches!(ch, '[' | '{') {
+            depth += 1;
+        }
+        previous = Some(ch);
+    }
+    if source.ends_with('\n') {
+        output.push('\n');
+    }
+    Ok(output)
+}
+
 fn excerpt(text: &str) -> &str {
     &text[..text.floor_char_boundary(96)]
 }
@@ -365,6 +421,15 @@ impl Scanner<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatting_preserves_tokens_and_rejects_incomplete_input() {
+        let raw = r#"{"z":123456789012345678901,"z":[" x, \" ",{},[]]}"#;
+        let pretty = format_source(raw, true).unwrap();
+        assert!(pretty.starts_with("{\n  \"z\": 123456789012345678901,\n"));
+        assert_eq!(format_source(&pretty, false).unwrap(), raw);
+        assert!(format_source("{\"x\":}", true).is_err());
+    }
 
     #[test]
     fn retains_original_json_spans_order_duplicate_keys_and_long_integers() {

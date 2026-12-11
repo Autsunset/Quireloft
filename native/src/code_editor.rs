@@ -133,6 +133,11 @@ impl CodeEditor {
                 anchor: range.start,
                 caret: range.end,
             };
+            if self.revision != revision {
+                if let Some(edit) = self.history.edits.back_mut() {
+                    edit.after = self.selection;
+                }
+            }
             self.preferred_x = None;
             redraw = true;
         }
@@ -250,6 +255,7 @@ impl CodeEditor {
             ui.request_repaint();
         }
         search.selection = Some(self.selection.range());
+        search.editor = Some(area);
         search.focused = area.focused();
         revision != self.revision
     }

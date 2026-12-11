@@ -40,6 +40,7 @@ mod source_code;
 mod svg_view;
 mod text_document;
 mod text_find;
+mod text_tools;
 mod theme;
 mod tiff_document;
 mod update;
@@ -1909,7 +1910,7 @@ impl Quireloft {
             docking: &mut self.docking,
             focus: self.panes.active.unwrap_or(active),
             find: ui.shortcut_pressed(Shortcut::command('f')),
-            replace: ui.shortcut_pressed(Shortcut::command('r')),
+            replace: ui.shortcut_pressed(editor_find::replace_shortcut()),
             reset_zoom: ui.shortcut_pressed(Shortcut::command('0')),
             zoomed: self.panes.zoomed,
             multiple: matches!(self.panes.root, Some(Pane::Split { .. })),
@@ -2566,7 +2567,16 @@ fn document_ui(
                 *status = error;
             }
         }
-        Document::Csv(csv) => csv.show(ui, tag, &doc.path, &doc.version, status, zoom),
+        Document::Csv(csv) => csv.show(
+            ui,
+            tag,
+            &doc.path,
+            &doc.version,
+            status,
+            open,
+            focused,
+            zoom,
+        ),
         Document::Text(text) => text.show(ui, open, focused, zoom),
         Document::PagedText(text) => {
             text.show(ui, &doc.path, &doc.version, status, open, focused, zoom)
@@ -2954,6 +2964,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_files_open_in_their_document_views() {
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../验收样本");
+        for (name, kind) in [
+            ("物资清单.xlsx", "sheet"),
+            ("旧版清单.xls", "sheet"),
+            ("图文笔记.docx", "office"),
+            ("旧版笔记.doc", "office"),
+            ("图文笔记.pdf", "preview"),
+            ("带引号的表格.csv", "csv"),
+            ("双通道荧光标样.ome.tif", "tiff"),
+            ("阅览桌平面图.dxf", "cad"),
+            ("阅览桌平面图.dwg", "cad"),
+            ("目录与节点.json", "text"),
+            ("目录摘要.py", "text"),
+        ] {
+            let path = samples.join(name);
+            let doc = OpenDocument::load(path.clone(), &Entry::file(path))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let actual = match doc.content {
+                Document::Workbook(_) => "sheet",
+                Document::Office(_) => "office",
+                Document::Preview(_) => "preview",
+                Document::Csv(_) => "csv",
+                Document::Tiff(_) => "tiff",
+                Document::Cad(_) => "cad",
+                Document::Text(text) if text.editable() => "text",
+                _ => "unexpected",
+            };
+            assert_eq!(actual, kind, "{name}");
+        }
+    }
 
     #[test]
     fn save_as_uses_the_converted_office_extension() {

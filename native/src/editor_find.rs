@@ -1,6 +1,6 @@
 use crate::locale::{localized, tr};
 use crate::theme::icon_action;
-use cpui::{IconName, Key, Ui};
+use cpui::{IconName, Key, Shortcut, Ui};
 use regex::{Captures, Regex, RegexBuilder};
 use std::ops::Range;
 
@@ -193,11 +193,18 @@ pub fn merge_edits(text: &str, mut edits: impl Iterator<Item = Edit>) -> Option<
 
 #[derive(Default)]
 pub struct EditorView {
+    pub editor: Option<cpui::Response>,
     pub reveal: Option<Range<usize>>,
     pub highlights: Vec<Range<usize>>,
     pub edit: Option<Edit>,
     pub selection: Option<Range<usize>>,
     pub focused: bool,
+}
+
+struct PendingStep {
+    forward: bool,
+    anchor: Position,
+    extra: isize,
 }
 
 #[derive(Default)]
@@ -216,11 +223,78 @@ pub struct EditorFind {
     pattern_error: String,
     pub selection: Option<Range<usize>>,
     pub anchor: Option<Position>,
-    pub pending_step: Option<bool>,
+    pending_step: Option<PendingStep>,
     pub revision: u64,
 }
 
 impl EditorFind {
+    pub fn search_buffer(
+        &mut self,
+        ui: &mut Ui<'_>,
+        text: &str,
+        action: Option<Action>,
+        search: &mut EditorView,
+    ) {
+        let anchor = self
+            .anchor
+            .unwrap_or_else(|| Position(0, self.selection.as_ref().map_or(0, |range| range.start)));
+        let mut hit = None;
+        if let Some(pattern) = &self.pattern {
+            if self.results.is_none() {
+                let mut results = Results::default();
+                for range in pattern.ranges(text) {
+                    if !results.push(Position(0, range.start), Position(0, range.end)) {
+                        break;
+                    }
+                }
+                if let Some(Action::Step(forward)) = action {
+                    self.step_from_selection(forward, 0, text.len());
+                }
+                self.anchor = None;
+                hit = self.set_results(results, anchor);
+                ui.request_repaint();
+            } else if let Some(Action::Step(forward)) = action {
+                hit = self.step_from_selection(forward, 0, text.len());
+            } else if matches!(action, Some(Action::ReplaceOne | Action::ReplaceAll)) {
+                let all = action == Some(Action::ReplaceAll);
+                let current = self.current_hit();
+                let replacement = &self.replacement;
+                let pattern = self.pattern.as_ref().unwrap();
+                let mut count = 0;
+                search.edit = if all {
+                    merge_edits(
+                        text,
+                        pattern
+                            .replacements(text, replacement)
+                            .map(|(range, value)| {
+                                count += 1;
+                                Edit { range, value }
+                            }),
+                    )
+                } else {
+                    count = 1;
+                    current.and_then(|hit| {
+                        let range = hit.on_page(0, text.len());
+                        (self.selection.as_ref() == Some(&range))
+                            .then(|| pattern.replacement_at(text, range, replacement))
+                            .flatten()
+                    })
+                };
+                if let Some(edit) = &search.edit {
+                    self.anchor = Some(Position(
+                        0,
+                        edit.range.start + edit.value.len() + usize::from(edit.range.is_empty()),
+                    ));
+                    self.invalidate();
+                    self.message = crate::editor_find::replaced(count);
+                } else if !all {
+                    hit = self.step_from_selection(true, 0, text.len());
+                }
+            }
+        }
+        search.reveal = hit.map(|hit| hit.on_page(0, text.len()));
+    }
+
     pub fn invalidate(&mut self) {
         self.revision = self.revision.wrapping_add(1);
         self.pending_step = None;
@@ -236,29 +310,45 @@ impl EditorFind {
         text: &str,
         replacing: bool,
     ) -> Option<Action> {
-        if open != Open::None {
-            if !self.open {
-                if let Some(selection) = self.selection.clone() {
-                    if let Some(seed) = seed(text, selection) {
-                        self.query = seed.to_owned();
-                        self.compile();
-                    }
+        let mut action = shortcut(ui, focused);
+        let key = Shortcut::command(Key::F3);
+        let selection_step = if focused && ui.shortcut_pressed(key.shift()) {
+            Some(false)
+        } else if focused && ui.shortcut_pressed(key) {
+            Some(true)
+        } else {
+            None
+        };
+        if let Some(forward) = selection_step {
+            action = Some(Action::Step(forward));
+        }
+        let navigating = matches!(action, Some(Action::Step(_)));
+        if selection_step.is_some()
+            || (!self.open && (open != Open::None || navigating && self.query.is_empty()))
+        {
+            if let Some(value) = self
+                .selection
+                .clone()
+                .filter(|range| open != Open::Replace || !range.is_empty())
+                .and_then(|range| seed(text, range))
+            {
+                let query = if self.regex {
+                    regex::escape(value)
+                } else {
+                    value.to_owned()
+                };
+                if self.query != query {
+                    self.query = query;
+                    self.compile();
                 }
             }
+        }
+        if open != Open::None {
             self.open = true;
             self.expanded = open == Open::Replace;
-        }
-        let mut action = shortcut(ui, focused);
-        if !self.open {
-            if matches!(action, Some(Action::Step(_))) {
-                if self.query.is_empty() {
-                    if let Some(seed) = self.selection.clone().and_then(|range| seed(text, range)) {
-                        self.query = seed.to_owned();
-                        self.compile();
-                    }
-                }
-                return action;
-            }
+        } else if navigating {
+            self.open = true;
+        } else if !self.open {
             return None;
         }
         let options = (self.case, self.word, self.regex);
@@ -323,7 +413,12 @@ impl EditorFind {
                                     self.compile();
                                 }
                                 if input.submitted() {
-                                    action = Some(Action::Step(!ui.input().shift));
+                                    let backwards = ui
+                                        .input()
+                                        .shortcuts
+                                        .contains(&Shortcut::new(Key::Enter).shift())
+                                        || ui.input().shift;
+                                    action = Some(Action::Step(!backwards));
                                 }
                                 if width >= 380.0 {
                                     self.options(ui);
@@ -484,28 +579,60 @@ impl EditorFind {
     }
 
     pub fn set_results(&mut self, results: Results, anchor: Position) -> Option<Hit> {
-        let at = results.hits.partition_point(|hit| hit.start < anchor);
-        self.current = if self.pending_step.take() == Some(false) {
-            at.checked_sub(1)
-                .unwrap_or(results.hits.len().saturating_sub(1))
-        } else if at < results.hits.len() {
-            at
-        } else {
-            0
-        };
         self.results = Some(results);
+        if let Some(pending) = self.pending_step.take() {
+            self.step(pending.forward, pending.anchor);
+            let count = self.results.as_ref()?.hits.len() as isize;
+            if count > 0 {
+                self.current =
+                    (self.current as isize + pending.extra % count).rem_euclid(count) as usize;
+            }
+        } else {
+            let hits = &self.results.as_ref()?.hits;
+            let at = hits.partition_point(|hit| hit.start < anchor);
+            self.current = if at < hits.len() { at } else { 0 };
+        }
         self.current_hit()
     }
 
+    pub fn step_from_selection(&mut self, forward: bool, page: usize, len: usize) -> Option<Hit> {
+        let range = self.selection.clone().unwrap_or_default();
+        // A match can continue on another page beyond the visible selection.
+        let current = self
+            .current_hit()
+            .filter(|hit| hit.start.0 == page && hit.on_page(page, len) == range);
+        let anchor = if forward {
+            current.map_or(Position(page, range.end), |hit| hit.end)
+        } else {
+            Position(page, range.start)
+        };
+        self.step(forward, anchor)
+    }
+
     pub fn step(&mut self, forward: bool, anchor: Position) -> Option<Hit> {
-        let hits = &self.results.as_ref()?.hits;
+        let Some(results) = &self.results else {
+            if let Some(pending) = &mut self.pending_step {
+                pending.extra += if forward { 1 } else { -1 };
+            } else {
+                self.pending_step = Some(PendingStep {
+                    forward,
+                    anchor,
+                    extra: 0,
+                });
+            }
+            return None;
+        };
+        let hits = &results.hits;
         if hits.is_empty() {
             return None;
         }
+        // Include a match at the caret, but step past an empty match at that position.
         self.current = if forward {
-            hits.partition_point(|hit| hit.start <= anchor) % hits.len()
+            hits.partition_point(|hit| {
+                hit.start < anchor || hit.start == anchor && hit.end == anchor
+            }) % hits.len()
         } else {
-            hits.partition_point(|hit| hit.start < anchor)
+            hits.partition_point(|hit| hit.end <= anchor && hit.start < anchor)
                 .checked_sub(1)
                 .unwrap_or(hits.len() - 1)
         };
@@ -555,8 +682,15 @@ fn seed(text: &str, selection: Range<usize>) -> Option<&str> {
         .filter(|seed| !seed.is_empty() && seed.chars().count() < 200)
 }
 
-pub fn shortcut(ui: &Ui<'_>, focused: bool) -> Option<Action> {
-    use cpui::Shortcut;
+pub fn replace_shortcut() -> Shortcut {
+    if cfg!(target_os = "macos") {
+        Shortcut::command('f').alt()
+    } else {
+        Shortcut::command('h')
+    }
+}
+
+fn shortcut(ui: &Ui<'_>, focused: bool) -> Option<Action> {
     if !focused {
         return None;
     }
@@ -586,6 +720,58 @@ pub fn replaced(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steps_from_the_selection_edges_before_and_after_the_scan_finishes() {
+        let matches = || {
+            let mut results = Results::default();
+            for (start, end) in [(0, 3), (4, 7), (8, 11)] {
+                results.push(Position(0, start), Position(0, end));
+            }
+            results
+        };
+        for (selection, forward, expected) in [
+            (0..7, true, 8),
+            (5..5, false, 0),
+            (0..0, false, 8),
+            (0..0, true, 0),
+        ] {
+            for pending in [false, true] {
+                let mut find = EditorFind {
+                    selection: Some(selection.clone()),
+                    ..Default::default()
+                };
+                let hit = if pending {
+                    find.step_from_selection(forward, 0, 11);
+                    find.set_results(matches(), Position(0, 0))
+                } else {
+                    find.set_results(matches(), Position(0, 0));
+                    find.step_from_selection(forward, 0, 11)
+                };
+                assert_eq!(hit.unwrap().start, Position(0, expected));
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_keys_during_a_scan_wrap_and_skip_zero_length_matches() {
+        let mut find = EditorFind::default();
+        let mut results = Results::default();
+        for page in 0..3 {
+            results.push(Position(page, 0), Position(page, 0));
+        }
+        for forward in [false, false, true] {
+            find.step_from_selection(forward, 0, 0);
+        }
+        assert_eq!(
+            find.set_results(results, Position(0, 0)).unwrap().start,
+            Position(2, 0)
+        );
+        assert_eq!(
+            find.step_from_selection(true, 2, 0).unwrap().start,
+            Position(0, 0)
+        );
+    }
 
     #[test]
     fn whole_word_respects_unicode_and_punctuation() {
