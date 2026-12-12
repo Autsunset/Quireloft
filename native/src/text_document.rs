@@ -19,7 +19,7 @@ pub const MAX_EDIT_BYTES: u64 = 2 * 1024 * 1024;
 
 pub struct TextDocument {
     text: String,
-    original: String,
+    original: Option<String>,
     text_dirty: bool,
     source_encoding: Encoding,
     original_format: TextFormat,
@@ -195,7 +195,7 @@ impl TextDocument {
 
     fn with_format(text: String, format: TextFormat) -> Self {
         Self {
-            original: text.clone(),
+            original: None,
             text,
             text_dirty: false,
             source_encoding: format.encoding,
@@ -241,13 +241,22 @@ impl TextDocument {
     }
 
     pub fn release_hidden_preview(&mut self) -> bool {
+        let snapshot = !self.text_dirty && self.original.take().is_some();
         let svg = self.svg.as_mut().is_some_and(|view| view.release_preview());
         let math = self
             .markdown
             .as_mut()
             .is_some_and(|view| view.release_previews());
         let code = self.code.as_mut().is_some_and(SourceCode::release_hidden);
-        svg || math || code
+        snapshot || svg || math || code
+    }
+
+    fn prepare_edit(&mut self) {
+        self.original.get_or_insert_with(|| self.text.clone());
+    }
+
+    fn update_dirty(&mut self) {
+        self.text_dirty = self.original.as_ref() != Some(&self.text);
     }
 
     pub fn source_encoding(&self) -> Encoding {
@@ -276,8 +285,9 @@ impl TextDocument {
         if !self.editable() {
             return Err(tr("原件无法按草稿的编码读取。").into());
         }
+        self.prepare_edit();
         text.clone_into(&mut self.text);
-        self.text_dirty = self.text != self.original;
+        self.update_dirty();
         self.find.invalidate();
         if let Some(code) = &mut self.code {
             code.invalidate();
@@ -301,8 +311,8 @@ impl TextDocument {
     }
 
     pub fn saved(&mut self, saved: TextSave) {
-        self.original = saved.text;
-        self.text_dirty = self.text != self.original;
+        self.original = Some(saved.text);
+        self.update_dirty();
         self.source_encoding = saved.format.encoding;
         self.original_format = saved.format;
         self.original_endings = saved.mixed;
@@ -320,7 +330,7 @@ impl TextDocument {
         match result {
             Ok(loaded) => {
                 self.text = loaded.text;
-                self.original.clone_from(&self.text);
+                self.original = None;
                 self.text_dirty = false;
                 self.source_encoding = loaded.format.encoding;
                 self.original_format = loaded.format;
@@ -382,9 +392,6 @@ impl TextDocument {
         }
         if self.find.open || matches!(action, Some(Action::Step(_))) {
             self.find.search_buffer(ui, &self.text, action, &mut search);
-            if self.code.is_some() {
-                search.highlights = self.find.highlights(0, self.text.len());
-            }
             if (open != Open::None || search.reveal.is_some() || search.edit.is_some())
                 && (self
                     .markdown
@@ -402,6 +409,9 @@ impl TextDocument {
                     view.mode = Mode::Split;
                 }
             }
+        }
+        if self.source_visible() {
+            self.prepare_edit();
         }
         if let Some(command) = command {
             use crate::text_tools::Command::{FormatJson, MinifyJson};
@@ -430,6 +440,7 @@ impl TextDocument {
             }
         }
         if let Some(code) = &mut self.code {
+            search.highlights = self.find.highlights(0, self.text.len());
             let generation = self.generation;
             let focus = &mut self.focus_editor;
             let changed = ui.key(generation, |ui| {
@@ -449,7 +460,7 @@ impl TextDocument {
             self.tools.editor = search.editor;
             self.find.selection = search.selection;
             if changed {
-                self.text_dirty = self.text != self.original;
+                self.update_dirty();
                 if self.find.anchor.is_none() {
                     self.find.invalidate();
                 }
@@ -531,7 +542,7 @@ impl TextDocument {
         self.tools.editor = search.editor;
         self.find.selection = search.selection;
         if changed {
-            self.text_dirty = self.text != self.original;
+            self.update_dirty();
             if self.find.anchor.is_none() {
                 self.find.invalidate();
             }
@@ -914,6 +925,8 @@ mod tests {
             ctx.frame(&mut surface, &mut app);
             assert_eq!(app.0.text, "中文😀 雪 雪 雪\n", "{filename}");
             assert!(app.0.dirty());
+            app.0.release_hidden_preview();
+            assert_eq!(app.0.original.as_deref(), Some(original));
             ctx.input.keys.push(Key::Escape);
             ctx.frame(&mut surface, &mut app);
             ctx.input.keys.push(Key::Undo);
@@ -925,6 +938,14 @@ mod tests {
             ctx.frame(&mut surface, &mut app);
             assert_eq!(app.0.text, original, "{filename}");
             assert!(!app.0.dirty());
+            assert!(app.0.release_hidden_preview());
+            assert!(app.0.original.is_none());
+            ctx.input.keys.push(Key::Redo);
+            ctx.input.shortcuts.push(Shortcut::command('y'));
+            ctx.frame(&mut surface, &mut app);
+            assert_eq!(app.0.text, "中文😀 雪 alpha ALPHA\n", "{filename}");
+            assert!(app.0.dirty());
+            assert_eq!(app.0.original.as_deref(), Some(original));
         }
     }
 
@@ -966,6 +987,10 @@ mod tests {
         assert_eq!(doc.text, "café\nsecond\nthird\n");
         assert!(!doc.dirty());
         doc.format.encoding = Encoding::Utf8;
+        doc.prepare_edit();
+        assert!(doc.release_hidden_preview());
+        assert!(doc.original.is_none());
+        assert!(doc.dirty());
         let mut restored = TextDocument::open(&path, Some(doc.source_encoding())).unwrap();
         restored.restore(&doc.draft()).unwrap();
         let saved = restored

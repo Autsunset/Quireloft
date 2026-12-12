@@ -4,14 +4,17 @@ use crate::svg_view::{RasterTarget, SvgImage};
 use cpui::{Align, IconName, Ui};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::Duration;
 
 const BLOCKS_PER_PAGE: usize = 64;
 const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DIAGRAMS_PER_PAGE: usize = 16;
 const MAX_DIAGRAM_PIXELS: u64 = 8_000_000;
 const BODY_WIDTH: f32 = 780.0;
+const EDIT_DELAY: Duration = Duration::from_millis(75);
+const MAX_EDIT_DELAY: Duration = Duration::from_millis(300);
 
-type Diagrams = Vec<(usize, Result<SvgImage, String>)>;
+type Diagrams = Vec<Result<SvgImage, String>>;
 type DiagramPage = (u64, usize, RasterTarget);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -28,6 +31,7 @@ pub struct Markdown {
     pub split_width: f32,
     revision: u64,
     rendered: Option<u64>,
+    editing: Option<EditBurst>,
     document: Option<Parsed>,
     task: Option<Receiver<(u64, Result<Parsed, String>)>>,
     error: Option<String>,
@@ -39,11 +43,44 @@ pub struct Markdown {
     diagrams: Diagrams,
     diagram_page: Option<DiagramPage>,
     diagram_task: Option<Receiver<(DiagramPage, Diagrams)>>,
+    asset_page: usize,
+    diagram_revision: u64,
+    math_revision: u64,
+}
+
+struct EditBurst {
+    revision: u64,
+    first: Duration,
+    last: Duration,
 }
 
 struct Parsed {
     headings: Vec<(Option<usize>, String)>,
     blocks: Vec<Block>,
+}
+
+impl Parsed {
+    fn page(&self, page: usize) -> &[Block] {
+        let start = (page * BLOCKS_PER_PAGE).min(self.blocks.len());
+        &self.blocks[start..(start + BLOCKS_PER_PAGE).min(self.blocks.len())]
+    }
+}
+
+fn diagrams(blocks: &[Block]) -> impl Iterator<Item = &str> {
+    blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Diagram(source) => Some(source.as_str()),
+            _ => None,
+        })
+        .take(MAX_DIAGRAMS_PER_PAGE)
+}
+
+fn formulas(blocks: &[Block]) -> impl Iterator<Item = &Formula> {
+    blocks
+        .iter()
+        .flat_map(spans)
+        .filter_map(|span| span.math.as_ref())
 }
 
 enum Block {
@@ -99,7 +136,7 @@ impl Markdown {
         self.math.release() || released
     }
 
-    fn update_diagrams(&mut self, ui: &Ui<'_>, start: usize, end: usize, key: DiagramPage) {
+    fn update_diagrams(&mut self, ui: &Ui<'_>, key: DiagramPage) {
         if let Some(task) = &self.diagram_task {
             match task.try_recv() {
                 Ok((rendered_key, diagrams)) => {
@@ -120,14 +157,8 @@ impl Markdown {
         let Some(document) = &self.document else {
             return;
         };
-        let requests: Vec<_> = document.blocks[start..end]
-            .iter()
-            .enumerate()
-            .filter_map(|(offset, block)| match block {
-                Block::Diagram(source) => Some((start + offset, source.clone())),
-                _ => None,
-            })
-            .take(MAX_DIAGRAMS_PER_PAGE)
+        let requests: Vec<_> = diagrams(document.page(self.page))
+            .map(str::to_owned)
             .collect();
         if requests.is_empty() {
             self.diagram_page = Some(key);
@@ -139,11 +170,11 @@ impl Markdown {
             let mut pixels = 0;
             let diagrams = requests
                 .into_iter()
-                .map(|(index, source)| {
+                .map(|source| {
                     if pixels >= MAX_DIAGRAM_PIXELS {
-                        return (index, Err(tr("本页的 Mermaid 位图超过预览上限。").into()));
+                        return Err(tr("本页的 Mermaid 位图超过预览上限。").into());
                     }
-                    let result = crate::mermaid::render(&source, key.2).and_then(|image| {
+                    crate::mermaid::render(&source, key.2).and_then(|image| {
                         let (w, h) = image.bitmap.size();
                         pixels += u64::from(w) * u64::from(h);
                         if pixels > MAX_DIAGRAM_PIXELS {
@@ -151,8 +182,7 @@ impl Markdown {
                         } else {
                             Ok(image)
                         }
-                    });
-                    (index, result)
+                    })
                 })
                 .collect();
             if send.send((key, diagrams)).is_ok() {
@@ -162,23 +192,60 @@ impl Markdown {
         self.diagram_task = Some(receive);
     }
 
-    fn update(&mut self, source: &str, ui: &Ui<'_>) {
+    fn install(&mut self, document: Parsed) {
+        self.page = self.page.min(last_page(document.blocks.len()));
+        if self
+            .outline
+            .is_some_and(|index| !document.headings.iter().any(|(id, _)| *id == Some(index)))
+        {
+            self.outline = None;
+        }
+        let previous = self.document.as_ref().map(|old| old.page(self.page));
+        let next = document.page(self.page);
+        if previous.is_none_or(|old| !diagrams(old).eq(diagrams(next))) {
+            self.diagram_revision = self.revision;
+        }
+        if previous.is_none_or(|old| !formulas(old).eq(formulas(next))) {
+            self.math_revision = self.revision;
+        }
+        self.document = Some(document);
+        self.error = None;
+    }
+
+    fn select_asset_page(&mut self) {
+        if self.asset_page != self.page {
+            self.asset_page = self.page;
+            self.diagram_revision = self.rendered.unwrap_or(0);
+            self.math_revision = self.diagram_revision;
+        }
+    }
+
+    fn preview_delay(&mut self, now: Duration) -> Duration {
+        if self.rendered.is_none() {
+            return Duration::ZERO;
+        }
+        let burst = self.editing.get_or_insert(EditBurst {
+            revision: self.revision,
+            first: now,
+            last: now,
+        });
+        if burst.revision != self.revision {
+            burst.revision = self.revision;
+            burst.last = now;
+        }
+        (burst.last + EDIT_DELAY)
+            .min(burst.first + MAX_EDIT_DELAY)
+            .saturating_sub(now)
+    }
+
+    fn update(&mut self, source: &str, ui: &mut Ui<'_>) {
         if let Some(task) = &self.task {
             match task.try_recv() {
                 Ok((revision, result)) => {
                     self.task = None;
                     if revision == self.revision {
                         match result {
-                            Ok(document) => {
-                                self.page = self.page.min(last_page(document.blocks.len()));
-                                if self.outline.is_some_and(|index| {
-                                    !document.headings.iter().any(|(id, _)| *id == Some(index))
-                                }) {
-                                    self.outline = None;
-                                }
-                                self.document = Some(document);
-                                self.error = None;
-                            }
+                            Ok(document) => self.install(document),
                             Err(error) => {
                                 self.document = None;
                                 self.error = Some(error);
@@ -199,6 +266,12 @@ impl Markdown {
             && self.rendered != Some(self.revision)
             && source.len() <= MAX_PREVIEW_BYTES
         {
+            let delay = self.preview_delay(ui.elapsed());
+            if !delay.is_zero() {
+                ui.request_repaint_after(delay);
+                return;
+            }
+            self.editing = None;
             let (tx, rx) = mpsc::channel();
             let text = source.to_owned();
             let latex = self.latex;
@@ -312,6 +385,7 @@ impl Markdown {
             });
         }
         if document.blocks.is_empty() {
+            self.release_previews();
             ui.column().fill().center().children(|ui| {
                 ui.text(tr("文档为空")).muted();
             });
@@ -319,25 +393,23 @@ impl Markdown {
         }
         let start = self.page * BLOCKS_PER_PAGE;
         let end = (start + BLOCKS_PER_PAGE).min(document.blocks.len());
+        self.select_asset_page();
         let width = (ui.available_width() - 44.0).clamp(140.0, BODY_WIDTH * zoom);
-        let diagrams = (
-            self.rendered.unwrap_or(0),
+        let diagram_key = (
+            self.diagram_revision,
             self.page,
             RasterTarget::fit(width, f32::INFINITY, ui.scale_factor()),
         );
-        self.update_diagrams(ui, start, end, diagrams);
+        self.update_diagrams(ui, diagram_key);
         let Some(document) = &self.document else {
             return;
         };
         self.math.prepare(
             ui,
-            self.rendered.unwrap_or(0),
+            self.math_revision,
             self.page,
             zoom,
-            document.blocks[start..end]
-                .iter()
-                .flat_map(spans)
-                .filter_map(|span| span.math.as_ref()),
+            formulas(&document.blocks[start..end]),
         );
         let mut jumped = false;
         ui.key(self.page, |ui| {
@@ -348,15 +420,16 @@ impl Markdown {
                 .py(22)
                 .children(|ui| {
                     ui.column().w(width).gap(16).children(|ui| {
+                        let mut rendered = self.diagrams.iter();
                         for (offset, block) in document.blocks[start..end].iter().enumerate() {
                             let index = start + offset;
-                            let diagram = self
-                                .diagram_page
-                                .filter(|&key| key == diagrams)
-                                .and_then(|_| {
-                                    self.diagrams.iter().find(|(block, _)| *block == index)
-                                })
-                                .map(|(_, diagram)| diagram);
+                            let diagram = if self.diagram_page == Some(diagram_key)
+                                && matches!(block, Block::Diagram(_))
+                            {
+                                rendered.next()
+                            } else {
+                                None
+                            };
                             let (_, response) = ui.key(index, |ui| {
                                 ui.column().w_fill().children_with_response(|ui| {
                                     render(
@@ -827,6 +900,49 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_coalesces_typing_without_delaying_the_first_render() {
+        let mut view = Markdown::default();
+        assert_eq!(view.preview_delay(Duration::ZERO), Duration::ZERO);
+        view.rendered = Some(0);
+        for millis in [0, 55, 110, 165, 220] {
+            view.invalidate();
+            assert_eq!(
+                view.preview_delay(Duration::from_millis(millis)),
+                EDIT_DELAY
+            );
+        }
+        view.invalidate();
+        assert_eq!(
+            view.preview_delay(Duration::from_millis(275)),
+            Duration::from_millis(25)
+        );
+        assert_eq!(view.preview_delay(MAX_EDIT_DELAY), Duration::ZERO);
+    }
+
+    #[test]
+    fn prose_changes_reuse_only_unchanged_preview_assets() {
+        let mut view = Markdown::default();
+        let source = "正文 $x$\n\n```mermaid\ngraph LR\nA-->B\n```\n";
+        let edit = |view: &mut Markdown, text: &str| {
+            view.invalidate();
+            view.install(parse(text).unwrap());
+            view.rendered = Some(view.revision);
+            view.select_asset_page();
+            (view.diagram_revision, view.math_revision)
+        };
+        assert_eq!(edit(&mut view, source), (1, 1));
+        assert_eq!(edit(&mut view, &format!("新段落\n\n{source}")), (1, 1));
+        assert_eq!(edit(&mut view, &source.replace('x', "y")), (1, 3));
+        assert_eq!(edit(&mut view, &source.replace("A-->", "C-->")), (4, 4));
+        let paged = format!("{}{source}", "正文\n\n".repeat(BLOCKS_PER_PAGE));
+        edit(&mut view, &paged);
+        edit(&mut view, &paged.replace('x', "z"));
+        view.page = 1;
+        view.select_asset_page();
+        assert_eq!((view.diagram_revision, view.math_revision), (6, 6));
+    }
 
     #[test]
     fn keeps_mermaid_fences_as_diagram_blocks() {

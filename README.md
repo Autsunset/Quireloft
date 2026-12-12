@@ -17,7 +17,7 @@ Quireloft is a native desktop workspace for reading, comparing, and lightly edit
 - **Preview as you write.** Markdown, LaTeX, SVG, and Mermaid have source, preview, and live split views. Jump from the JSON outline to the matching location in the source.
 - **Inspect drawings and scientific images.** Pan and zoom through 2D DWG and DXF drawings. In TIFF and OME-TIFF, switch channels, Z slices, and time points, overlay channels, read raw intensities, measure calibrated rectangles, and export ImageJ ROIs.
 
-**Version 0.1.41 explicitly recognizes 93 file extensions**, including aliases such as `.jpg` and `.jpeg`. It also opens plain text and many source files. Preview, editing, and save options vary by format; see the [full list](docs/formats.md).
+**Version 0.1.42 explicitly recognizes 93 file extensions**, including aliases such as `.jpg` and `.jpeg`. It also opens plain text and many source files. Preview, editing, and save options vary by format; see the [full list](docs/formats.md).
 
 ## Technology stack
 
@@ -34,6 +34,8 @@ The Windows and Linux app shares one Rust codebase. [CPUI](https://github.com/DE
 ## Performance and footprint
 
 Quireloft renders PDF pages near the viewport, loads worksheets on demand, evicts sheet data over its cache budget, and reads large text files in chunks. Search and saves can run in the background.
+
+The code editor updates the line index and syntax highlighting incrementally. Hidden tabs can release large caches without losing edits or undo history. Live Markdown previews group rapid edits and reuse unchanged formulas and Mermaid diagrams on the current page.
 
 In one v0.1.29 test on Windows 11 x64 (Core i7-12800HX, 24 logical processors), a PDF, DOCX, XLSX, and SVG stayed visible in four panes for about 15 seconds after loading. The process used **about 84 MiB of private working set** (median) and **less than 0.01% average CPU** across all logical processors while idle. Files in the Windows installation directory totaled **about 70 MiB**. Resource use varies with the files and what you do with them.
 

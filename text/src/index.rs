@@ -123,12 +123,17 @@ impl LineIndex {
     fn push_chunk<const CSV: bool>(&mut self, bytes: &[u8]) -> Vec<f64> {
         let mut pages = Vec::new();
         if matches!(self.encoding, Encoding::Utf8) {
-            for (i, &byte) in bytes.iter().enumerate() {
-                self.observe::<CSV>(
+            if CSV {
+                self.utf8_events::<CSV>(
+                    bytes,
+                    memchr::memchr3_iter(b'\r', b'\n', b'"', bytes),
                     &mut pages,
-                    self.offset + i as u64,
-                    u16::from(byte),
-                    byte & 0xc0 != 0x80,
+                );
+            } else {
+                self.utf8_events::<CSV>(
+                    bytes,
+                    memchr::memchr2_iter(b'\r', b'\n', bytes),
+                    &mut pages,
                 );
             }
             return pages;
@@ -158,6 +163,40 @@ impl LineIndex {
             self.observe::<CSV>(&mut pages, offset, unit, boundary);
         }
         pages
+    }
+
+    fn utf8_events<const CSV: bool>(
+        &mut self,
+        bytes: &[u8],
+        events: impl Iterator<Item = usize>,
+        pages: &mut Vec<f64>,
+    ) {
+        let mut next = 0;
+        for event in events.chain(std::iter::once(bytes.len())) {
+            if next < event {
+                let first = bytes[next];
+                self.observe::<CSV>(
+                    pages,
+                    self.offset + next as u64,
+                    u16::from(first),
+                    first & 0xc0 != 0x80,
+                );
+                let mut cut = (self.start + MAX_PAGE_BYTES).saturating_sub(self.offset) as usize;
+                while cut < event {
+                    if bytes[cut] & 0xc0 == 0x80 {
+                        cut += 1;
+                    } else {
+                        pages.extend(self.page(self.offset + cut as u64, false));
+                        cut += MAX_PAGE_BYTES as usize;
+                    }
+                }
+                self.previous = Some(u16::from(bytes[event - 1]));
+            }
+            if let Some(&byte) = bytes.get(event) {
+                self.observe::<CSV>(pages, self.offset + event as u64, u16::from(byte), true);
+            }
+            next = event + 1;
+        }
     }
 
     #[inline]
@@ -250,5 +289,51 @@ impl LineIndex {
         self.record_start = record_end;
         self.quoted_at_start = self.quoted;
         page
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compare<const CSV: bool>(bytes: &[u8]) {
+        let mut expected = LineIndex::new(CSV, "utf-8");
+        let mut reference = Vec::new();
+        for (offset, &byte) in bytes.iter().enumerate() {
+            expected.observe::<CSV>(
+                &mut reference,
+                offset as u64,
+                u16::from(byte),
+                byte & 0xc0 != 0x80,
+            );
+        }
+        expected.offset = bytes.len() as u64;
+        reference.extend(expected.finish());
+        for chunk_size in [1, 31, 8192, 65536, 131071, bytes.len()] {
+            let mut index = LineIndex::new(CSV, "utf-8");
+            let mut pages = Vec::new();
+            for chunk in bytes.chunks(chunk_size) {
+                pages.extend(index.push(chunk));
+            }
+            pages.extend(index.finish());
+            assert_eq!(pages, reference, "CSV={CSV}, chunk={chunk_size}");
+            assert_eq!(index.line(), expected.line());
+            assert_eq!(index.record(), expected.record());
+            assert_eq!(index.ending(), expected.ending());
+            assert_eq!(index.mixed(), expected.mixed());
+        }
+    }
+
+    #[test]
+    fn utf8_fast_path_preserves_page_boundaries_and_csv_flags() {
+        let source = format!(
+            "{}😀\r\n\"{}\"\r\n{}\r{}\n\n\"尾行\r",
+            "a".repeat(131071),
+            "第一行\n第二行\"\"😀\r\n".repeat(12000),
+            "x".repeat(65535),
+            "页间😀".repeat(40000)
+        );
+        compare::<false>(source.as_bytes());
+        compare::<true>(source.as_bytes());
     }
 }

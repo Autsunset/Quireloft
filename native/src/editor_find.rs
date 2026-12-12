@@ -61,6 +61,7 @@ pub struct Pattern {
     regex: Regex,
     expand: bool,
     whole_word: bool,
+    pub literal_single_line: bool,
 }
 
 impl Pattern {
@@ -77,6 +78,7 @@ impl Pattern {
                 .build()?,
             expand: regex,
             whole_word: word,
+            literal_single_line: !regex && !query.is_empty() && !query.contains('\n'),
         })
     }
 
@@ -192,10 +194,34 @@ pub fn merge_edits(text: &str, mut edits: impl Iterator<Item = Edit>) -> Option<
 }
 
 #[derive(Default)]
-pub struct EditorView {
+pub struct Highlights<'a> {
+    hits: &'a [Hit],
+    page: usize,
+    len: usize,
+}
+
+impl Highlights<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.hits.is_empty()
+    }
+
+    pub fn for_line(&self, start: usize, end: usize) -> impl Iterator<Item = Range<usize>> + '_ {
+        let first = self.hits.partition_point(|hit| {
+            let range = hit.on_page(self.page, self.len);
+            range.end < start || (range.end == start && !range.is_empty())
+        });
+        self.hits[first..]
+            .iter()
+            .map(|hit| hit.on_page(self.page, self.len))
+            .take_while(move |range| range.start <= end)
+    }
+}
+
+#[derive(Default)]
+pub struct EditorView<'a> {
     pub editor: Option<cpui::Response>,
     pub reveal: Option<Range<usize>>,
-    pub highlights: Vec<Range<usize>>,
+    pub highlights: Highlights<'a>,
     pub edit: Option<Edit>,
     pub selection: Option<Range<usize>>,
     pub focused: bool,
@@ -639,16 +665,17 @@ impl EditorFind {
         self.current_hit()
     }
 
-    pub fn highlights(&self, page: usize, len: usize) -> Vec<Range<usize>> {
+    pub fn highlights(&self, page: usize, len: usize) -> Highlights<'_> {
         let Some(results) = self.results.as_ref().filter(|_| self.open) else {
-            return Vec::new();
+            return Highlights::default();
         };
         let start = results.hits.partition_point(|hit| hit.end.0 < page);
-        results.hits[start..]
-            .iter()
-            .take_while(|hit| hit.start.0 <= page)
-            .map(|hit| hit.on_page(page, len))
-            .collect()
+        let end = results.hits.partition_point(|hit| hit.start.0 <= page);
+        Highlights {
+            hits: &results.hits[start..end],
+            page,
+            len,
+        }
     }
 }
 
@@ -720,6 +747,29 @@ pub fn replaced(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlights_clip_cross_page_hits_and_keep_empty_matches_at_the_caret() {
+        let mut results = Results::default();
+        results.push(Position(0, 1), Position(0, 3));
+        results.push(Position(0, 5), Position(1, 2));
+        results.push(Position(1, 2), Position(1, 2));
+        results.push(Position(1, 3), Position(1, 5));
+        results.push(Position(1, 7), Position(2, 3));
+        results.push(Position(2, 5), Position(2, 9));
+        let mut find = EditorFind {
+            open: true,
+            ..Default::default()
+        };
+        find.set_results(results, Position(0, 0));
+        let page = find.highlights(1, 10);
+        assert_eq!(page.for_line(0, 2).collect::<Vec<_>>(), [0..2, 2..2]);
+        assert_eq!(page.for_line(2, 5).collect::<Vec<_>>(), [2..2, 3..5]);
+        assert_eq!(page.for_line(4, 9).collect::<Vec<_>>(), [3..5, 7..10]);
+        assert!(find.highlights(3, 10).is_empty());
+        find.open = false;
+        assert!(find.highlights(1, 10).is_empty());
+    }
 
     #[test]
     fn steps_from_the_selection_edges_before_and_after_the_scan_finishes() {

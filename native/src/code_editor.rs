@@ -1,8 +1,8 @@
-use crate::editor_find::EditorView;
+use crate::editor_find::{EditorView, Highlights};
 use crate::encoding::normalize_lines;
 use crate::locale::tr;
 use cpui::{Color, CursorIcon, Font, FontSystem, Key, Painter, Rect, Response, Shortcut, Ui};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::time::Duration;
 use unicode_segmentation::UnicodeSegmentation;
@@ -27,7 +27,7 @@ pub struct CodeEditor {
 #[derive(Default)]
 struct Lines {
     starts: Vec<usize>,
-    columns: usize,
+    width_counts: BTreeMap<usize, usize>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -61,9 +61,10 @@ struct Layout {
     first_line: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct Span {
-    pub bytes: Range<usize>,
-    pub ink: Color,
+    pub bytes: Range<u16>,
+    pub rgb: u32,
 }
 
 impl CodeEditor {
@@ -80,6 +81,14 @@ impl CodeEditor {
         self.revision
     }
 
+    pub fn release_large_index(&mut self, minimum_bytes: usize) -> bool {
+        if self.lines.starts.capacity() * std::mem::size_of::<usize>() < minimum_bytes {
+            return false;
+        }
+        self.lines = Lines::default();
+        true
+    }
+
     pub fn show<'a>(
         &mut self,
         ui: &mut Ui<'_>,
@@ -90,10 +99,14 @@ impl CodeEditor {
         focus: &mut bool,
         colors: impl Fn(usize, &str) -> &'a [Span],
     ) -> bool {
+        if self.lines.starts.is_empty() {
+            self.lines.rebuild(text);
+        }
         let revision = self.revision;
         let mut redraw = false;
         if let Some(edit) = search.edit.take() {
             redraw = self.replace_range(text, edit.range, &edit.value);
+            search.highlights = Highlights::default();
         }
         let theme = ui.theme();
         let font = Font::mono(theme.font_size * zoom);
@@ -121,7 +134,7 @@ impl CodeEditor {
         let offset = previous_scroll.map_or((0., 0.), |scroll| {
             (ui.scroll_offset_x(&scroll), ui.scroll_offset(&scroll))
         });
-        let width = (layout.gutter + self.lines.columns as f32 * cell + 3. * PADDING).max(size.0);
+        let width = (layout.gutter + self.lines.columns() as f32 * cell + 3. * PADDING).max(size.0);
         let height =
             (2. * PADDING + self.lines.starts.len() as f32 * layout.line_height).max(size.1);
         if let Some(range) = search
@@ -268,7 +281,7 @@ impl CodeEditor {
         offset: (f32, f32),
         size: (f32, f32),
         colors: &impl Fn(usize, &str) -> &'a [Span],
-        highlights: &[Range<usize>],
+        highlights: &Highlights<'_>,
     ) {
         let theme = *painter.theme();
         let visible = offset.1 / layout.line_height;
@@ -306,15 +319,9 @@ impl CodeEditor {
             } else {
                 line.start
             };
-            let first = highlights.partition_point(|range| {
-                range.end < first_visible || (range.end == first_visible && !range.is_empty())
-            });
             let mut x = left;
             let mut measured = 0;
-            for range in highlights[first..]
-                .iter()
-                .take_while(|range| range.start <= line.end)
-            {
+            for range in highlights.for_line(first_visible, line.end) {
                 let from = range.start.max(line.start) - line.start;
                 let to = range.end.min(line.end) - line.start;
                 let width = if plain_ascii {
@@ -409,13 +416,15 @@ impl CodeEditor {
                 let mut x = left;
                 let mut from = 0;
                 for span in spans {
-                    if from < span.bytes.start {
+                    let start = usize::from(span.bytes.start);
+                    let end = usize::from(span.bytes.end);
+                    if from < start {
                         x = paint_run(
                             painter,
                             layout,
                             x,
                             y_text,
-                            &source[from..span.bytes.start],
+                            &source[from..start],
                             theme.foreground,
                             offset.0,
                             size.0,
@@ -426,12 +435,12 @@ impl CodeEditor {
                         layout,
                         x,
                         y_text,
-                        &source[span.bytes.clone()],
-                        span.ink,
+                        &source[start..end],
+                        Color::hex(span.rgb),
                         offset.0,
                         size.0,
                     );
-                    from = span.bytes.end;
+                    from = end;
                 }
                 paint_run(
                     painter,
@@ -591,10 +600,10 @@ impl CodeEditor {
             before: self.selection,
             after: Selection::caret(range.start + value.len()),
         };
-        text.replace_range(range, value);
+        self.lines.replace(text, range, value);
         self.selection = edit.after;
         self.history.push(edit);
-        self.changed(text);
+        self.changed();
         true
     }
 
@@ -614,16 +623,16 @@ impl CodeEditor {
         } else {
             (&edit.inserted, &edit.removed, edit.before)
         };
-        text.replace_range(edit.start..edit.start + old.len(), new);
+        self.lines
+            .replace(text, edit.start..edit.start + old.len(), new);
         self.selection = selection;
         self.history.next = index + usize::from(redo);
-        self.changed(text);
+        self.changed();
         true
     }
 
-    fn changed(&mut self, text: &str) {
+    fn changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-        self.lines.update(text);
         self.preferred_x = None;
     }
 
@@ -733,20 +742,68 @@ fn text_width(source: &str, measure: impl Fn(&str) -> f32) -> f32 {
 impl Lines {
     fn new(text: &str) -> Self {
         let mut result = Self::default();
-        result.update(text);
+        result.rebuild(text);
         result
     }
 
-    fn update(&mut self, text: &str) {
+    fn rebuild(&mut self, text: &str) {
         self.starts.clear();
-        self.starts.push(0);
-        self.starts
-            .extend(text.match_indices('\n').map(|(byte, _)| byte + 1));
-        self.columns = text
-            .split('\n')
-            .map(|line| line.len() + (TAB.len() - 1) * line.match_indices('\t').count())
-            .max()
-            .unwrap_or(0);
+        self.width_counts.clear();
+        let mut start = 0;
+        for line in text.split('\n') {
+            self.starts.push(start);
+            self.add_width(line);
+            start += line.len() + 1;
+        }
+    }
+
+    fn columns(&self) -> usize {
+        self.width_counts
+            .last_key_value()
+            .map_or(0, |(&width, _)| width)
+    }
+
+    fn width(line: &str) -> usize {
+        line.len() + (TAB.len() - 1) * line.matches('\t').count()
+    }
+
+    fn add_width(&mut self, line: &str) {
+        *self.width_counts.entry(Self::width(line)).or_default() += 1;
+    }
+
+    fn replace(&mut self, text: &mut String, range: Range<usize>, value: &str) {
+        let first = self.row(range.start);
+        let last = self.row(range.end);
+        let start = self.starts[first];
+        let end = self.range(text, last).end;
+        if end - start >= text.len() / 2 {
+            text.replace_range(range, value);
+            self.rebuild(text);
+            return;
+        }
+        for width in text[start..end].split('\n').map(Self::width) {
+            let count = self.width_counts.get_mut(&width).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                self.width_counts.remove(&width);
+            }
+        }
+        if range.len() != value.len() {
+            for offset in &mut self.starts[last + 1..] {
+                *offset = *offset - range.len() + value.len();
+            }
+        }
+        self.starts.splice(
+            first + 1..last + 1,
+            value
+                .match_indices('\n')
+                .map(|(byte, _)| range.start + byte + 1),
+        );
+        let new_end = end - range.len() + value.len();
+        text.replace_range(range, value);
+        for line in text[start..new_end].split('\n') {
+            self.add_width(line);
+        }
     }
 
     fn row(&self, byte: usize) -> usize {
@@ -840,6 +897,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn incremental_lines_match_a_fresh_index_at_every_edit_boundary() {
+        for source in ["", "\n\n", "\t甲\nabcd\n\n😀\t\n", "a\n\tb\nc"] {
+            let boundaries: Vec<_> = (0..=source.len())
+                .filter(|&byte| source.is_char_boundary(byte))
+                .collect();
+            for &start in &boundaries {
+                for &end in boundaries.iter().filter(|&&end| end >= start) {
+                    for value in ["", "\n", "\t", "页间", "\n新\n", "a\n\nb"] {
+                        let mut text = source.to_owned();
+                        let mut lines = Lines::new(source);
+                        lines.replace(&mut text, start..end, value);
+                        let expected = Lines::new(&text);
+                        assert_eq!(lines.starts, expected.starts);
+                        assert_eq!(lines.width_counts, expected.width_counts);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn undo_and_redo_unicode_edits_and_discard_future_history() {
         let mut text = "a页\nb\n".to_owned();
         let mut editor = CodeEditor::default();
@@ -851,11 +929,14 @@ mod tests {
         assert!(editor.replace(&mut text, "功能\t"));
         assert_eq!(text, "a功能\t\nb\n");
         assert_eq!(editor.lines.starts, [0, 9, 11]);
+        assert_eq!(editor.lines.columns(), 11);
         assert!(editor.undo(&mut text, false));
         assert_eq!(text, "a页\nb\n");
+        assert_eq!(editor.lines.columns(), 4);
         assert_eq!(editor.selection.range(), 1..4);
         assert!(editor.undo(&mut text, true));
         assert_eq!(text, "a功能\t\nb\n");
+        assert_eq!(editor.lines.columns(), 11);
         assert!(editor.undo(&mut text, false));
         editor.replace(&mut text, "风");
         assert!(!editor.undo(&mut text, true));
@@ -907,6 +988,14 @@ mod tests {
         ctx.input.preedit.clear();
         ctx.input.preedit_cursor = None;
         ctx.input.text.push_str("输入");
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.text, "let greeting = 输入");
+        assert!(app.editor.release_large_index(1));
+        assert!(!app.editor.release_large_index(1));
+        ctx.input.keys.push(Key::Undo);
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.text, "let greeting = ");
+        ctx.input.keys.push(Key::Redo);
         ctx.frame(&mut surface, &mut app);
         assert_eq!(app.text, "let greeting = 输入");
     }

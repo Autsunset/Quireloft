@@ -589,8 +589,9 @@ impl PagedText {
         let mut hit = self.poll_find(path, version, anchor, ui).or(step_hit);
         if self.find.open {
             if self.find_task.is_none() {
-                if let Some(pattern) = self.find.pattern.clone() {
+                if let Some(pattern) = &self.find.pattern {
                     if self.find.results.is_none() {
+                        let pattern = pattern.clone();
                         let job = self.search_job(path, version);
                         self.start_find(ui, move |cancel| {
                             job.run(&pattern, cancel).map(FindOutcome::Matches)
@@ -609,6 +610,7 @@ impl PagedText {
                                     self.text.len(),
                                 );
                             } else {
+                                let pattern = pattern.clone();
                                 let job = self.search_job(path, version);
                                 let replacement = self.find.replacement.clone();
                                 self.start_find(ui, move |cancel| {
@@ -636,7 +638,7 @@ impl PagedText {
             highlights: if self.code.is_some() {
                 self.find.highlights(self.index, self.text.len())
             } else {
-                Vec::new()
+                Default::default()
             },
             ..EditorView::default()
         };
@@ -673,13 +675,13 @@ impl PagedText {
             }
         });
         self.tools.editor = search.editor;
-        self.find.selection = search.selection;
         self.editor_focused = search.focused;
+        self.find.selection = search.selection;
         if changed {
             self.replacement = None;
             self.invalidate_find();
             ui.request_repaint();
-        } else if search.focused
+        } else if self.editor_focused
             && focused
             && self
                 .replacement
@@ -937,15 +939,24 @@ impl SearchBlock<'_> {
         Hit { start, end }
     }
 
-    fn lines(&self) -> impl Iterator<Item = (usize, &str)> {
+    fn subjects(&self, query: &Pattern) -> impl Iterator<Item = (usize, &str)> {
         let mut start = self.scan.start;
-        self.text[self.scan.clone()]
-            .split('\n')
-            .filter_map(move |line| {
-                let offset = start;
+        let mut remaining = Some(&self.text[self.scan.clone()]);
+        let whole = query.literal_single_line;
+        std::iter::from_fn(move || {
+            let text = remaining.take()?;
+            let offset = start;
+            if whole {
+                return Some((offset, text));
+            }
+            if let Some((line, rest)) = text.split_once('\n') {
+                remaining = Some(rest);
                 start += line.len() + 1;
-                (offset < self.scan.end || self.last).then_some((offset, line))
-            })
+                Some((offset, line))
+            } else {
+                (!text.is_empty() || self.last).then_some((offset, text))
+            }
+        })
     }
 }
 
@@ -968,16 +979,36 @@ impl SearchJob {
             }
             let decoded;
             let page_text = if let Some(edited) = self.edits.get(&i) {
-                edited
+                edited.as_str()
             } else {
-                decoded = decode_page(&mut file, page, i, self.encoding, self.bom, &mut buffer)?;
-                &decoded
+                read_bytes(
+                    &mut file,
+                    page,
+                    if i == 0 { self.bom } else { 0 },
+                    &mut buffer,
+                )
+                .map_err(|error| error.to_string())?;
+                decoded = self.encoding.decode_view(&buffer)?;
+                decoded.as_ref()
             };
             let page_text = normalize_lines(page_text);
+            let last = i + 1 == self.pages.len();
+            if starts.is_empty() && (last || page_text.ends_with('\n')) {
+                if !visit(SearchBlock {
+                    first: i,
+                    starts: &[0],
+                    text: &page_text,
+                    scan: 0..page_text.len(),
+                    last,
+                }) {
+                    break;
+                }
+                first = i + 1;
+                continue;
+            }
             let page_start = text.len();
             starts.push(page_start);
             text.push_str(&page_text);
-            let last = i + 1 == self.pages.len();
             let end = if last {
                 text.len()
             } else if let Some(newline) = page_text.rfind('\n') {
@@ -1013,7 +1044,7 @@ impl SearchJob {
     fn run(&self, query: &Pattern, cancel: &AtomicBool) -> Result<Results, String> {
         let mut results = Results::default();
         self.scan(cancel, |block| {
-            for (at, line) in block.lines() {
+            for (at, line) in block.subjects(query) {
                 if cancel.load(Ordering::Relaxed) {
                     return false;
                 }
@@ -1042,11 +1073,14 @@ impl SearchJob {
             if target.is_some_and(|hit| hit.start.0 >= block.first + block.starts.len()) {
                 return true;
             }
-            for (at, line) in block.lines() {
+            for (at, line) in block.subjects(query) {
                 if cancel.load(Ordering::Relaxed) {
                     return false;
                 }
                 for (range, value) in query.replacements(line, replacement) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
                     let hit = block.hit(&(at + range.start..at + range.end));
                     if target.is_some_and(|target| target != hit) {
                         continue;
@@ -1342,6 +1376,36 @@ mod tests {
             std::fs::read(&path).unwrap(),
             Encoding::Gb18030.encode_raw(&expected, false).unwrap()
         );
+    }
+
+    #[test]
+    fn page_search_keeps_line_semantics_and_matches_normalized_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("查找.txt");
+        let row = "猫 alpha ALPHA_beta\r\n";
+        let rows = 9000;
+        std::fs::write(&path, format!("\u{feff}{}", row.repeat(rows))).unwrap();
+        let doc = PagedText::open(&path).unwrap();
+        let version = FileVersion::read(&path).unwrap();
+        let job = doc.search_job(&path, &version);
+        let cancel = AtomicBool::new(false);
+        let literal = Pattern::new("alpha", false, true, false).unwrap();
+        let regex = Pattern::new("alpha", false, true, true).unwrap();
+        let hits = job.run(&literal, &cancel).unwrap().hits;
+        assert_eq!(hits.len(), rows);
+        assert_eq!(hits, job.run(&regex, &cancel).unwrap().hits);
+        assert_eq!(hits[0].start, Position(0, "猫 ".len()));
+        assert!(hits.last().unwrap().start.0 > 0);
+        for query in ["beta\n猫", r"beta\s猫"] {
+            let pattern = Pattern::new(query, true, false, query.contains('\\')).unwrap();
+            assert!(job.run(&pattern, &cancel).unwrap().hits.is_empty());
+        }
+        let empty = Pattern::new("^$", true, false, true).unwrap();
+        assert_eq!(job.run(&empty, &cancel).unwrap().hits.len(), 1);
+        let change = job.replace(&literal, "雪", None, &cancel).unwrap();
+        assert_eq!(change.count, rows);
+        let replaced = change.pages.values().flatten().cloned().collect::<String>();
+        assert_eq!(replaced, "猫 雪 ALPHA_beta\n".repeat(rows));
     }
 
     #[test]

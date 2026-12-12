@@ -160,6 +160,10 @@ impl Encoding {
     }
 
     pub fn decode(self, bytes: &[u8]) -> Result<String, String> {
+        self.decode_view(bytes).map(std::borrow::Cow::into_owned)
+    }
+
+    pub fn decode_view(self, bytes: &[u8]) -> Result<std::borrow::Cow<'_, str>, String> {
         let codec = match self {
             Self::Utf8 | Self::Utf8Bom => UTF_8,
             _ => encoding_rs::Encoding::for_label_no_replacement(self.index_name().as_bytes())
@@ -169,7 +173,7 @@ impl Encoding {
             .decode_without_bom_handling_and_without_replacement(bytes)
             .ok_or_else(|| format!("文件含有无效的 {} 字节。", self.label()))?;
         validate_text(&text)?;
-        Ok(text.into_owned())
+        Ok(text)
     }
 
     pub fn encode(self, text: &str, newline: &str, with_bom: bool) -> Result<Vec<u8>, String> {
@@ -223,9 +227,12 @@ impl Encoding {
 }
 
 fn validate_text(text: &str) -> Result<(), String> {
-    if text
-        .chars()
-        .any(|ch| ch.is_control() && !matches!(ch, '\r' | '\n' | '\t' | '\u{c}'))
+    let invalid_ascii = text.bytes().fold(false, |invalid, byte| {
+        invalid | matches!(byte, 0..=8 | 11 | 14..=31 | 127)
+    });
+    if invalid_ascii
+        || text.as_bytes().contains(&0xc2)
+            && text.chars().any(|ch| matches!(ch, '\u{80}'..='\u{9f}'))
     {
         Err("文本含有不支持的控制字符。".into())
     } else {
@@ -245,16 +252,48 @@ fn valid_chunk(decoder: &mut Decoder, mut input: &[u8], output: &mut [u8], last:
 }
 
 pub fn normalize_lines(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains('\r') {
-        text.replace("\r\n", "\n").replace('\r', "\n").into()
-    } else {
-        text.into()
+    let Some((first, rest)) = text.split_once('\r') else {
+        return text.into();
+    };
+    let mut normalized = String::with_capacity(text.len());
+    normalized.push_str(first);
+    for part in rest.split('\r') {
+        normalized.push('\n');
+        normalized.push_str(part.strip_prefix('\n').unwrap_or(part));
     }
+    normalized.into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrows_utf8_and_normalizes_mixed_endings_in_one_pass() {
+        let source = "页间😀\n";
+        let decoded = Encoding::Utf8.decode_view(source.as_bytes()).unwrap();
+        assert!(matches!(decoded, std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(
+            normalize_lines(&decoded),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        for text in ["\r", "\r\n\r\n", "甲\r乙\n😀\r\n\r\r\n\n", "尾行\r"] {
+            assert_eq!(
+                normalize_lines(text),
+                text.replace("\r\n", "\n").replace('\r', "\n")
+            );
+        }
+        assert!(Encoding::Utf8.decode_view(b"bad\0text").is_err());
+        assert!(Encoding::Utf8.decode_view(b"\xff").is_err());
+    }
+
+    #[test]
+    fn control_character_validation_matches_unicode_categories() {
+        for ch in ('\0'..='ÿ').chain(['页', '😀', '\u{feff}']) {
+            let allowed = !ch.is_control() || matches!(ch, '\r' | '\n' | '\t' | '\u{c}');
+            assert_eq!(validate_text(&format!("正文{ch}end")).is_ok(), allowed);
+        }
+    }
 
     #[test]
     fn streaming_detection_handles_utf8_sequences_split_across_reads() {

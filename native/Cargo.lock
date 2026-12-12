@@ -2938,7 +2938,7 @@ dependencies = [
 
 [[package]]
 name = "quireloft"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "cpui",
  "embed-resource",
@@ -3027,6 +3027,7 @@ dependencies = [
 name = "quireloft-text"
 version = "0.1.0"
 dependencies = [
+ "memchr",
  "wasm-bindgen",
 ]
 
