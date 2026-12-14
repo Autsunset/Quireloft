@@ -6,6 +6,8 @@ mod package;
 mod publication;
 #[cfg(not(target_arch = "wasm32"))]
 pub use publication::read_iwork_preview;
+pub use publication::slides::{Slide, SlideFill, SlideShape};
+pub use publication::Block as PublicationBlock;
 mod sheet;
 mod sheet_format;
 mod word;

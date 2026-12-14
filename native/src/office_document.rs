@@ -1,3 +1,5 @@
+mod slides;
+
 use crate::document_controls::mode_button;
 use crate::files::{FileVersion, SaveTarget};
 use crate::locale::{localized, tr};
@@ -272,6 +274,7 @@ pub struct OfficeDocument {
     error: String,
     find: Find<TextPosition>,
     awaiting_find_focus: bool,
+    slides: slides::View,
 }
 
 impl OfficeDocument {
@@ -326,13 +329,14 @@ impl OfficeDocument {
             error: String::new(),
             find: Find::default(),
             awaiting_find_focus: false,
+            slides: slides::View::default(),
         };
         doc.repaginate();
         Ok(doc)
     }
 
     pub fn can_save(&self) -> bool {
-        self.info.kind == "word" && self.file.is_some()
+        self.file.is_some() && (self.info.kind == "word" || self.editable_slides())
     }
 
     pub fn conversion_extension(&self) -> Option<&'static str> {
@@ -359,12 +363,14 @@ impl OfficeDocument {
             u64::from(w) * u64::from(h) * 4
         });
         if version.length() < LARGE_DOCUMENT_BYTES
+            && !self.slides.loading_images()
             && self.info.count < LARGE_DOCUMENT_BLOCKS
             && images.sum::<u64>() < LARGE_DOCUMENT_BYTES
         {
             return false;
         }
         self.file = None;
+        self.slides.cancel_images();
         self.find.invalidate();
         self.layout = Vec::new();
         self.blocks = Vec::new();
@@ -473,11 +479,13 @@ impl OfficeDocument {
         }
         if self.dirty() || conversion.is_some() {
             let edits = self.draft();
-            let bytes = self
-                .file
-                .as_mut()
-                .ok_or(tr("文档预览正在恢复。"))?
-                .export_word(&edits.text, &edits.formats, &edits.paragraphs)?;
+            let slides = self.editable_slides();
+            let file = self.file.as_mut().ok_or(tr("文档预览正在恢复。"))?;
+            let bytes = if slides {
+                file.export_slides(&edits.text)?
+            } else {
+                file.export_word(&edits.text, &edits.formats, &edits.paragraphs)?
+            };
             // Formatting can split Word runs. Reparse before replacing the file so
             // later edits and recovery use the slot IDs of the saved package.
             let extension = conversion.unwrap_or(&self.extension);
@@ -493,6 +501,7 @@ impl OfficeDocument {
             if let (Some(source), Some(editor)) = (&self.editor, &mut saved.editor) {
                 editor.writable = source.writable;
             }
+            saved.slides.editing = self.slides.editing;
             saved.find = std::mem::take(&mut self.find);
             saved.find.invalidate();
             *self = saved;
@@ -611,6 +620,9 @@ impl OfficeDocument {
 
     fn publication_page(&self, page: usize) -> Result<Vec<Block>, String> {
         let file = self.file.as_ref().ok_or(tr("文档预览正在恢复。"))?;
+        if let Some((slide, blocks)) = file.slide_page(page) {
+            return Ok(slides::blocks(slide, blocks, &self.edits.text));
+        }
         let pages = file.blocks(page, 1)?;
         let pages: Vec<PublicationPage> =
             serde_json::from_str(&pages).map_err(|e| e.to_string())?;
@@ -894,7 +906,7 @@ impl OfficeDocument {
         if (page, section) != (self.page, self.section) {
             let previous_section = self.section;
             self.section = section;
-            if let Err(error) = self.load_page(page) {
+            if let Err(error) = self.navigate(page) {
                 self.section = previous_section;
                 self.find.invalidate();
                 self.error = error;
@@ -930,6 +942,9 @@ impl OfficeDocument {
             self.validate_selection();
         }
         let mut page = self.page;
+        if focused && self.has_slides() {
+            page = self.slide_keys(ui);
+        }
         let mut section = self.section;
         let epub = self.extension == "epub";
         if epub && focused {
@@ -1040,7 +1055,7 @@ impl OfficeDocument {
             let previous = self.section;
             self.section = section;
             let destination = self.page.saturating_add_signed(step).min(self.pages - 1);
-            match self.load_page(destination) {
+            match self.navigate(destination) {
                 Ok(()) => self.reset_selection(),
                 Err(error) => {
                     self.section = previous;
@@ -1050,6 +1065,10 @@ impl OfficeDocument {
             ui.request_repaint();
         }
         let reveal = self.show_find(ui, path, version, find_shortcut);
+        if self.editable_slides() {
+            self.slide_preview(ui, zoom, reveal);
+            return;
+        }
         let location = if self.section == 0 {
             self.page
         } else {
@@ -1190,6 +1209,10 @@ impl OfficeDocument {
     }
 
     pub fn view_controls(&mut self, ui: &mut Ui<'_>) {
+        if self.has_slides() {
+            self.slide_controls(ui);
+            return;
+        }
         if !self.can_save() {
             return;
         }
@@ -1214,6 +1237,7 @@ impl OfficeDocument {
 }
 
 struct OfficePaper {
+    slide: Option<quireloft_office::Slide>,
     blocks: Vec<Block>,
     images: HashMap<String, Option<PageImage>>,
     header: Vec<Block>,
@@ -1230,7 +1254,10 @@ impl OfficePaper {
         let mut header = Vec::new();
         let mut footer = Vec::new();
         let mut bounds = doc.info.paper.pixels(f32::INFINITY);
-        if doc.info.kind == "word" {
+        let slide = doc.slide().filter(|slide| slide.editable()).cloned();
+        if let Some(slide) = &slide {
+            [bounds[0], bounds[1]] = slide.size.map(|n| n as f32 / 12700. * Self::SCALE);
+        } else if doc.info.kind == "word" {
             let paper = doc.info.paper;
             for (variants, region) in [
                 (&doc.info.margins.header, &mut header),
@@ -1277,6 +1304,7 @@ impl OfficePaper {
             bounds.swap(0, 1);
         }
         Ok(Self {
+            slide,
             blocks: std::mem::take(&mut doc.blocks),
             images: doc.images.clone(),
             header,
@@ -1300,6 +1328,10 @@ impl OfficePaper {
 impl cpui::App for OfficePaper {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let [width, height, left, right, top, bottom] = self.bounds;
+        if let Some(slide) = &self.slide {
+            slides::draw(ui, slide, &self.blocks, &self.images, width, height, None);
+            return;
+        }
         let body_width = width - left - right;
         let body_height = height - top - bottom;
         let paper = self.paper;
@@ -1406,6 +1438,11 @@ fn read_unit(block: &serde_json::Value, slice: Slice) -> Result<WordBlock, serde
     }
 }
 
+fn page_image(bytes: Vec<u8>) -> Option<PageImage> {
+    let (bitmap, dimensions) = decode_thumbnail(Cursor::new(bytes), IMAGE_PREVIEW_EDGE).ok()?;
+    Some(PageImage { bitmap, dimensions })
+}
+
 fn collect_images(
     blocks: &[Block],
     file: &mut OfficeFile,
@@ -1419,10 +1456,7 @@ fn collect_images(
                     if let Some(bitmap) = previous.remove(id) {
                         return bitmap;
                     }
-                    let (bitmap, dimensions) =
-                        decode_thumbnail(Cursor::new(file.image(id).ok()?), IMAGE_PREVIEW_EDGE)
-                            .ok()?;
-                    Some(PageImage { bitmap, dimensions })
+                    page_image(file.image(id).ok()?)
                 });
             }
             Block::Table { rows, .. } => {

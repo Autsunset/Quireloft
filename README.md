@@ -17,7 +17,7 @@ Quireloft is a native desktop workspace for reading, comparing, and lightly edit
 - **Preview as you write.** Markdown, LaTeX, SVG, and Mermaid have source, preview, and live split views. Jump from the JSON outline to the matching location in the source.
 - **Inspect drawings and scientific images.** Pan and zoom through 2D DWG and DXF drawings. In TIFF and OME-TIFF, switch channels, Z slices, and time points, overlay channels, read raw intensities, measure calibrated rectangles, and export ImageJ ROIs.
 
-**Version 0.1.42 explicitly recognizes 93 file extensions**, including aliases such as `.jpg` and `.jpeg`. It also opens plain text and many source files. Preview, editing, and save options vary by format; see the [full list](docs/formats.md).
+**Version 0.1.43 explicitly recognizes 93 file extensions**, including aliases such as `.jpg` and `.jpeg`. It also opens plain text and many source files. Preview, editing, and save options vary by format; see the [full list](docs/formats.md).
 
 ## Technology stack
 
@@ -81,6 +81,8 @@ Press **F1** or **Ctrl+Shift+P** in the text editor to search text commands. Mov
 ### Word, PDF, and other documents
 
 Use **Edit text** or right-click a paragraph in Word. Character formatting and paragraph alignment can be saved back to DOCX, including edits to headers and footers. Word, PowerPoint, and EPUB support full-text search.
+
+In PPTX files, preview slide backgrounds and edit existing text with **Edit slide text**. Press `F5` to present from the beginning, `Shift+F5` to start from the current slide, and `Esc` to exit.
 
 PDF supports continuous scrolling, zoom, page jumps, and text layer search. Merge unencrypted PDFs, rearrange pages, split a document, or export page images. Print layouts include multiple pages per sheet, booklets, and watermarks. Quireloft can also open PDFs or preview images embedded in Apple Pages, Numbers, and Keynote files.
 

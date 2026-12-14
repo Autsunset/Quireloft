@@ -1,4 +1,9 @@
 {
+  "从当前页放映 (Shift+F5) · 从头放映 (F5) · 退出 (Esc)": "Present from current slide (Shift+F5) · From beginning (F5) · Exit (Esc)",
+  "完成": "Done",
+  "放映": "Present",
+  "本页没有可编辑的文字": "No editable text on this slide",
+  "编辑幻灯片文字": "Edit slide text",
   " - 副本": " - Copy",
   " · 未保存": " · Unsaved",
   " · 正在保存": " · Saving",

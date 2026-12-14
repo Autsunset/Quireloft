@@ -2602,6 +2602,16 @@ fn document_ui(
 
 impl App for Quireloft {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if let Some(index) = self.panes.active {
+            if let Some(Document::Office(office)) =
+                self.documents.get_mut(index).map(|doc| &mut doc.content)
+            {
+                if office.slideshow(ui) {
+                    self.checkpoint(ui);
+                    return;
+                }
+            }
+        }
         if ui.shortcut_pressed(Shortcut::command(',')) && !ui.is_dialog_open(SETTINGS) {
             self.settings_query.clear();
             ui.open_dialog(SETTINGS);

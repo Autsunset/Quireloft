@@ -6,6 +6,9 @@ use std::{
     io::{Cursor, Read},
 };
 
+pub mod slides;
+use slides::Slide;
+
 const IWORK_PREVIEWS: [&str; 5] = [
     "QuickLook/Preview.pdf",
     "preview.pdf",
@@ -41,41 +44,6 @@ pub struct Page {
     blocks: Vec<Block>,
     #[serde(skip_serializing_if = "Option::is_none")]
     slide: Option<Slide>,
-}
-#[derive(Serialize)]
-struct Slide {
-    size: [u32; 2],
-    shapes: Vec<Shape>,
-    background: Option<String>,
-}
-#[derive(Serialize)]
-struct Shape {
-    from: usize,
-    count: usize,
-    rect: [i64; 4],
-    font: f64,
-    fill: Option<String>,
-    color: Option<String>,
-}
-
-fn rect(shape: Node<'_, '_>) -> Option<[i64; 4]> {
-    let x = shape.descendants().find(|n| tag(*n) == "xfrm")?;
-    let pos = package::child(x, "off")?;
-    let size = package::child(x, "ext")?;
-    Some([
-        attr(pos, "x")?.parse().ok()?,
-        attr(pos, "y")?.parse().ok()?,
-        attr(size, "cx")?.parse().ok()?,
-        attr(size, "cy")?.parse().ok()?,
-    ])
-}
-
-fn solid_color(root: Node<'_, '_>) -> Option<String> {
-    root.descendants()
-        .find(|n| tag(*n) == "srgbClr")
-        .and_then(|n| attr(n, "val"))
-        .filter(|s| s.len() == 6 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-        .map(str::to_owned)
 }
 pub struct Publication {
     pub label: String,
@@ -263,86 +231,6 @@ impl Publication {
             automatic_title: name.1,
             blocks,
             slide: None,
-        });
-    }
-    fn slide(
-        &mut self,
-        name: (String, bool),
-        doc: &Document<'_>,
-        base: &str,
-        links: &HashMap<String, package::Link>,
-        size: [u32; 2],
-        layout: Option<&Document<'_>>,
-    ) {
-        let root = doc.root_element();
-        let mut blocks = Vec::new();
-        let mut shapes = Vec::new();
-        let mut positioned = true;
-        for shape in root.descendants().filter(|n| {
-            n.parent().is_some_and(|p| tag(p) == "spTree")
-                && matches!(tag(*n), "sp" | "pic" | "graphicFrame" | "grpSp" | "cxnSp")
-        }) {
-            let contents = self.blocks(shape, base, links);
-            let from = blocks.len();
-            let count = contents.len();
-            blocks.extend(contents);
-            let ph = shape.descendants().find(|n| tag(*n) == "ph");
-            let inherited = ph.and_then(|ph| {
-                layout?.descendants().find(|n| {
-                    tag(*n) == "sp"
-                        && n.descendants().any(|p| {
-                            tag(p) == "ph"
-                                && attr(p, "idx").unwrap_or("0") == attr(ph, "idx").unwrap_or("0")
-                                && attr(p, "type").unwrap_or("obj")
-                                    == attr(ph, "type").unwrap_or("obj")
-                        })
-                })
-            });
-            let bounds = rect(shape).or_else(|| inherited.and_then(rect));
-            let fill = package::child(shape, "spPr")
-                .and_then(|n| package::child(n, "solidFill"))
-                .and_then(solid_color);
-            if let Some(rect) = bounds.filter(|r| r[2] > 0 && r[3] > 0 && tag(shape) != "grpSp") {
-                let props = shape.descendants().find(|n| tag(*n) == "rPr");
-                let font = props
-                    .and_then(|p| attr(p, "sz"))
-                    .and_then(|n| n.parse::<f64>().ok())
-                    .map(|n| n / 100.)
-                    .unwrap_or(
-                        if ph
-                            .and_then(|p| attr(p, "type"))
-                            .is_some_and(|t| t.contains("itle"))
-                        {
-                            32.
-                        } else {
-                            18.
-                        },
-                    );
-                shapes.push(Shape {
-                    from,
-                    count,
-                    rect,
-                    font,
-                    color: props.and_then(solid_color),
-                    fill,
-                });
-            } else if count > 0 {
-                positioned = false;
-            }
-        }
-        let background = root
-            .descendants()
-            .find(|n| tag(*n) == "bg")
-            .and_then(solid_color);
-        self.pages.push(Page {
-            title: name.0,
-            automatic_title: name.1,
-            blocks,
-            slide: positioned.then_some(Slide {
-                size,
-                shapes,
-                background,
-            }),
         });
     }
     pub fn open(z: &mut Archive, ext: &str) -> Result<Self> {
@@ -552,6 +440,7 @@ impl Publication {
                 })
                 .filter(|v: &[u32; 2]| v[0] > 0 && v[1] > 0)
                 .unwrap_or([9144000, 6858000]);
+            let mut templates = slides::Templates::default();
             for n in manifest.descendants().filter(|n| tag(*n) == list) {
                 let target = n
                     .descendants()
@@ -568,12 +457,7 @@ impl Publication {
                     book.pages.len(),
                 );
                 if list == "sldId" {
-                    let layout = links
-                        .values()
-                        .find(|r| r.kind == "slideLayout")
-                        .and_then(|r| package::xml(z, &r.target).ok());
-                    let layout = layout.as_deref().and_then(|xml| parse(xml).ok());
-                    book.slide(name, &slide, &target.target, &links, size, layout.as_ref());
+                    templates.add_page(&mut book, z, name, &slide, &target.target, &links, size);
                 } else {
                     book.page(name, slide.root_element(), &target.target, &links);
                 }
@@ -707,8 +591,8 @@ pub fn legacy_slides(bytes: Vec<u8>) -> Result<Publication> {
         .map(|(i, lines)| Page {
             title: title("幻灯片", i),
             automatic_title: true,
+            slide: Some(Slide::legacy(lines.len())),
             blocks: lines.into_iter().map(Block::Text).collect(),
-            slide: None,
         })
         .collect();
     Ok(book)

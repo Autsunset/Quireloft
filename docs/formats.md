@@ -2,7 +2,7 @@
 
 **English** · **[简体中文 →](formats.zh-CN.md)**
 
-Quireloft **v0.1.42 explicitly recognizes 93 file extensions**. The count includes aliases and template variants, with each extension counted once. Files of different types can share side-by-side, stacked, or nested panes.
+Quireloft **v0.1.43 explicitly recognizes 93 file extensions**. The count includes aliases and template variants, with each extension counted once. Files of different types can share side-by-side, stacked, or nested panes.
 
 | Family | Extensions | What you can do |
 | --- | --- | --- |
@@ -10,7 +10,7 @@ Quireloft **v0.1.42 explicitly recognizes 93 file extensions**. The count includ
 | Word and WPS Writer | `.docx` `.docm` `.dotx` `.dotm` `.doc` `.dot` `.rtf` `.wps` `.wpt` | Read, search, and edit text and basic formatting; save documents imported through conversion as DOCX |
 | Workbooks | `.xlsx` `.xlsm` `.xltx` `.xltm` `.xlam` `.xls` `.xlt` `.xla` `.xlsb` `.ods` `.ots` `.et` `.ett` | Browse and search sheets, select ranges, copy, and edit cells; save workbooks imported through conversion as XLSX |
 | Delimited text | `.csv` `.tsv` `.tab` | Grid selection, copy and cell editing. Ctrl+F / Ctrl+H opens source search or replace within the current section. Source view supports text commands. |
-| PowerPoint and WPS Presentation | `.pptx` `.pptm` `.potx` `.potm` `.ppsx` `.ppsm` `.ppt` `.pot` `.pps` `.dps` `.dpt` | Read presentations and search text |
+| PowerPoint and WPS Presentation | `.pptx` `.pptm` `.potx` `.potm` `.ppsx` `.ppsm` `.ppt` `.pot` `.pps` `.dps` `.dpt` | Search text and present full screen. PPTX and related OOXML formats support slide backgrounds and editing existing text. Legacy binary presentations use a text view. |
 | OpenDocument | `.odt` `.ott` `.odm` `.odp` `.otp` `.odg` `.otg` `.odf` `.fodt` `.fodp` `.fodg` `.fods` | Read supported content; `.ods` and `.ots` are listed under editable workbooks |
 | Visio | `.vsdx` `.vsdm` `.vstx` `.vstm` | Preview supported shapes and text |
 | Apple iWork | `.pages` `.numbers` `.key` | View an embedded PDF or preview image |
