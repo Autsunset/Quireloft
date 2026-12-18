@@ -1,7 +1,7 @@
 use crate::locale::tr;
 use crate::math_view::{Formula, MathView};
 use crate::svg_view::{RasterTarget, SvgImage};
-use cpui::{Align, IconName, Ui};
+use cpui::{IconName, Ui};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -29,6 +29,8 @@ pub enum Mode {
 pub struct Markdown {
     pub mode: Mode,
     pub split_width: f32,
+    pub outline_visible: bool,
+    outline_width: f32,
     revision: u64,
     rendered: Option<u64>,
     editing: Option<EditBurst>,
@@ -295,45 +297,111 @@ impl Markdown {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    fn has_outline(&self) -> bool {
+        self.document
+            .as_ref()
+            .is_some_and(|document| document.headings.len() > 1)
+    }
+
     pub fn outline_control(&mut self, ui: &mut Ui<'_>) {
-        let Some(document) = self.document.as_ref().filter(|doc| doc.headings.len() > 1) else {
+        if !self.has_outline() {
             return;
-        };
-        let button = ui
-            .button(tr("标题目录"))
-            .small()
-            .ghost()
-            .icon(IconName::ListTree)
-            .icon_only()
-            .tooltip(tr("标题目录"))
-            .response();
-        let selected = ui
-            .dropdown_menu(&button)
-            .align(Align::End)
-            .children(|ui| {
-                let mut selected = None;
-                for (index, label) in document
-                    .headings
-                    .iter()
-                    .filter(|(index, _)| index.is_some())
-                {
-                    if ui
-                        .menu_item(label)
-                        .checked(self.outline == *index)
-                        .clicked()
-                    {
-                        selected = *index;
-                    }
-                }
-                selected
-            })
-            .flatten();
-        if let Some(index) = selected {
-            self.outline = Some(index);
-            self.page = index / BLOCKS_PER_PAGE;
-            self.scroll_to = Some(index);
+        }
+        if crate::document_controls::mode_button(
+            ui,
+            tr("标题目录"),
+            IconName::ListTree,
+            self.outline_visible,
+        ) {
+            self.outline_visible = !self.outline_visible;
             ui.request_repaint();
         }
+    }
+
+    fn select_heading(&mut self, index: usize) {
+        self.outline = Some(index);
+        self.page = index / BLOCKS_PER_PAGE;
+        self.scroll_to = Some(index);
+    }
+
+    fn outline_panel(&mut self, ui: &mut Ui<'_>) {
+        let Some(document) = self.document.as_ref().filter(|_| self.has_outline()) else {
+            return;
+        };
+        let mut clicked = None;
+        let mut close = false;
+        ui.column().fill().p(10).gap(6).children(|ui| {
+            ui.row().w_fill().h(28).gap(6).children(|ui| {
+                ui.icon(IconName::ListTree).size(15);
+                ui.text(tr("标题目录")).font_semibold();
+                ui.spacer();
+                close = crate::theme::icon_action(ui, IconName::Close, tr("关闭"), true).clicked();
+            });
+            ui.list(document.headings.len() - 1)
+                .row_height(30)
+                .fill()
+                .show(|ui, row| {
+                    let (index, label) = &document.headings[row + 1];
+                    let current = self.outline == *index;
+                    let theme = ui.theme();
+                    let entry = ui.stack().w_fill().h(27).rounded(5);
+                    let entry = if current {
+                        entry.bg(theme.selection)
+                    } else {
+                        entry
+                    };
+                    entry.children(|ui| {
+                        let hit = ui
+                            .button("")
+                            .small()
+                            .ghost()
+                            .w_fill()
+                            .aria_label(label)
+                            .response();
+                        ui.row().w_fill().h(27).px(7).children(|ui| {
+                            let text = ui.text(label).text_sm().w_fill().truncate();
+                            if current {
+                                text.font_semibold();
+                            }
+                        });
+                        if hit.hovered() {
+                            ui.tooltip(&hit, label);
+                        }
+                        if hit.clicked() {
+                            clicked = *index;
+                        }
+                    });
+                });
+        });
+        if close {
+            self.outline_visible = false;
+            ui.request_repaint();
+        }
+        if let Some(index) = clicked {
+            self.select_heading(index);
+            ui.request_repaint();
+        }
+    }
+
+    pub fn with_outline(&mut self, ui: &mut Ui<'_>, show: impl FnOnce(&mut Ui<'_>, &mut Self)) {
+        if !self.outline_visible || !self.has_outline() {
+            show(ui, self);
+            return;
+        }
+        let available = ui.available_width();
+        let min = (available / 2.0 - 4.0).clamp(0.0, 150.0);
+        let max = (available - 180.0).max(min);
+        if self.outline_width <= 0.0 {
+            self.outline_width = (available * 0.24).clamp(180.0, 280.0);
+        }
+        let mut width = self.outline_width;
+        let split = ui
+            .resizable(&mut width)
+            .min(min)
+            .max(max)
+            .first(|ui| self.outline_panel(ui));
+        split.second(|ui| show(ui, self));
+        self.outline_width = width;
     }
 
     pub fn show(&mut self, ui: &mut Ui<'_>, source: &str, zoom: f32) {
@@ -952,6 +1020,32 @@ mod tests {
             matches!(&parsed.blocks[..], [Block::Diagram(source), Block::Code { language, .. }]
             if source.contains("A --> B") && language == "text")
         );
+    }
+
+    #[test]
+    fn outline_navigation_keeps_the_sidebar_open_across_pages() {
+        let source = (0..=BLOCKS_PER_PAGE)
+            .map(|index| format!("## 标题 {index}\n\n正文\n\n"))
+            .collect::<String>();
+        let document = parse(&source).unwrap();
+        let target = document
+            .headings
+            .last()
+            .and_then(|(index, _)| *index)
+            .unwrap();
+        let mut view = Markdown {
+            outline_visible: true,
+            ..Markdown::default()
+        };
+        view.install(document);
+
+        view.select_heading(target);
+
+        assert!(view.outline_visible);
+        assert_eq!(view.outline, Some(target));
+        assert_eq!(view.page, target / BLOCKS_PER_PAGE);
+        assert_eq!(view.scroll_to, Some(target));
+        assert!(view.page > 0);
     }
 
     #[test]

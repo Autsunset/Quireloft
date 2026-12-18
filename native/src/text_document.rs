@@ -502,30 +502,33 @@ impl TextDocument {
                 .as_mut()
                 .filter(|view| view.mode != Mode::Source)
             {
-                Some(view) if view.mode == Mode::Split => {
-                    let mut width = if view.split_width > 0.0 {
-                        view.split_width
-                    } else {
-                        ui.available_width() / 2.0
-                    };
-                    let split = ui.resizable(&mut width).min(140).first(|ui| {
-                        changed = ui.key(self.generation, |ui| {
-                            edit_with_find(
-                                ui,
-                                &mut self.text,
-                                &mut self.focus_editor,
-                                zoom,
-                                &mut search,
-                            )
+                Some(view) => view.with_outline(ui, |ui, view| {
+                    if view.mode == Mode::Split {
+                        let mut width = if view.split_width > 0.0 {
+                            view.split_width
+                        } else {
+                            ui.available_width() / 2.0
+                        };
+                        let split = ui.resizable(&mut width).min(140).first(|ui| {
+                            changed = ui.key(self.generation, |ui| {
+                                edit_with_find(
+                                    ui,
+                                    &mut self.text,
+                                    &mut self.focus_editor,
+                                    zoom,
+                                    &mut search,
+                                )
+                            });
                         });
-                    });
-                    if changed {
-                        view.invalidate();
+                        if changed {
+                            view.invalidate();
+                        }
+                        split.second(|ui| view.show(ui, &self.text, zoom));
+                        view.split_width = width;
+                    } else {
+                        view.show(ui, &self.text, zoom);
                     }
-                    split.second(|ui| view.show(ui, &self.text, zoom));
-                    view.split_width = width;
-                }
-                Some(view) => view.show(ui, &self.text, zoom),
+                }),
                 None => {
                     changed = ui.key(self.generation, |ui| {
                         edit_with_find(

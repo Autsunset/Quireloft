@@ -76,6 +76,8 @@ Drag to select a rectangular range. Use **Ctrl+C** to copy it, **Ctrl+V** to pas
 
 Text files support syntax highlighting for common source languages. **Ctrl+F** searches as you type, **Ctrl+H** (**⌘⌥F** on macOS) opens replacement, and **F3 / Shift+F3** move between matches. In the find field, **Enter / Shift+Enter** move forward or backward. **Ctrl+F3 / Ctrl+Shift+F3** search for the selected text or the word at the caret (use ⌘ in place of Ctrl on macOS). Search supports case sensitivity, whole words, and regular expressions. Quireloft can detect UTF-8, UTF-16 with a BOM, and GB18030; it offers 22 encodings and lets you choose LF, CRLF, or CR line endings. Supported UTF-8 and UTF-16 files over 2 MiB can be edited in chunks. Start a new Markdown or text document with **Ctrl+N**.
 
+Markdown and LaTeX reading views include a persistent outline sidebar. Use **Outline** to show or hide it, drag its divider to resize it, and click a heading to jump without closing the outline. Markdown also supports source and live split views.
+
 Press **F1** or **Ctrl+Shift+P** in the text editor to search text commands. Move and copy lines, remove blank or duplicate lines, sort, change case, convert indentation (four spaces per tab), and format or minify JSON. Cleanup and sorting apply to selected lines or the whole document. In chunked files they apply to complete lines of the current section. **Settings → Keyboard shortcuts** lists each command and lets you search by name or key.
 
 ### Word, PDF, and other documents
