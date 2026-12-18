@@ -10,9 +10,10 @@ pub fn mode_button(ui: &mut Ui<'_>, label: &str, icon: IconName, selected: bool)
     } else {
         theme.surface.alpha(0.0)
     };
-    ui.row().rounded(5).bg(background).children(|ui| {
-        crate::theme::icon_action(ui, icon, label, true).clicked()
-    })
+    ui.row()
+        .rounded(5)
+        .bg(background)
+        .children(|ui| crate::theme::icon_action(ui, icon, label, true).clicked())
 }
 
 pub enum EncodingAction {

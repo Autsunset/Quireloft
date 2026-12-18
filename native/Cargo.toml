@@ -42,6 +42,7 @@ zip = { version = "9.1", default-features = false }
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 rfd = { version = "0.18", default-features = false }
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
@@ -55,6 +56,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[profile.test]
+# Keep the large Windows test binary below the MSVC PDB size limit on Rust 1.93.
+debug = 0
 
 [profile.release]
 strip = "debuginfo"

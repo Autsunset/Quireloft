@@ -1,12 +1,13 @@
 use crate::locale::tr;
 use crate::math_view::{Formula, MathView};
 use crate::svg_view::{RasterTarget, SvgImage};
-use cpui::{IconName, Ui};
+use cpui::{IconName, Rect, Ui};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use std::ops::Range;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
-const BLOCKS_PER_PAGE: usize = 64;
+const INITIAL_ASSET_BLOCKS: usize = 64;
 const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DIAGRAMS_PER_PAGE: usize = 16;
 const MAX_DIAGRAM_PIXELS: u64 = 8_000_000;
@@ -15,7 +16,7 @@ const EDIT_DELAY: Duration = Duration::from_millis(75);
 const MAX_EDIT_DELAY: Duration = Duration::from_millis(300);
 
 type Diagrams = Vec<Result<SvgImage, String>>;
-type DiagramPage = (u64, usize, RasterTarget);
+type DiagramWindow = (u64, usize, usize, RasterTarget);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -29,7 +30,7 @@ pub enum Mode {
 pub struct Markdown {
     pub mode: Mode,
     pub split_width: f32,
-    pub outline_visible: bool,
+    outline_hidden: bool,
     outline_width: f32,
     revision: u64,
     rendered: Option<u64>,
@@ -37,15 +38,15 @@ pub struct Markdown {
     document: Option<Parsed>,
     task: Option<Receiver<(u64, Result<Parsed, String>)>>,
     error: Option<String>,
-    page: usize,
+    visible_start: usize,
+    visible_end: usize,
     scroll_to: Option<usize>,
     outline: Option<usize>,
     latex: bool,
     math: MathView,
     diagrams: Diagrams,
-    diagram_page: Option<DiagramPage>,
-    diagram_task: Option<Receiver<(DiagramPage, Diagrams)>>,
-    asset_page: usize,
+    diagram_page: Option<DiagramWindow>,
+    diagram_task: Option<Receiver<(DiagramWindow, Diagrams)>>,
     diagram_revision: u64,
     math_revision: u64,
 }
@@ -61,21 +62,11 @@ struct Parsed {
     blocks: Vec<Block>,
 }
 
-impl Parsed {
-    fn page(&self, page: usize) -> &[Block] {
-        let start = (page * BLOCKS_PER_PAGE).min(self.blocks.len());
-        &self.blocks[start..(start + BLOCKS_PER_PAGE).min(self.blocks.len())]
-    }
-}
-
 fn diagrams(blocks: &[Block]) -> impl Iterator<Item = &str> {
-    blocks
-        .iter()
-        .filter_map(|block| match block {
-            Block::Diagram(source) => Some(source.as_str()),
-            _ => None,
-        })
-        .take(MAX_DIAGRAMS_PER_PAGE)
+    blocks.iter().filter_map(|block| match block {
+        Block::Diagram(source) => Some(source.as_str()),
+        _ => None,
+    })
 }
 
 fn formulas(blocks: &[Block]) -> impl Iterator<Item = &Formula> {
@@ -126,6 +117,10 @@ impl Markdown {
         }
     }
 
+    pub fn reading_label(&self) -> &'static str {
+        tr("阅读")
+    }
+
     pub fn release_previews(&mut self) -> bool {
         let released = !self.diagrams.is_empty();
         self.diagrams.clear();
@@ -138,7 +133,7 @@ impl Markdown {
         self.math.release() || released
     }
 
-    fn update_diagrams(&mut self, ui: &Ui<'_>, key: DiagramPage) {
+    fn update_diagrams(&mut self, ui: &Ui<'_>, key: DiagramWindow) {
         if let Some(task) = &self.diagram_task {
             match task.try_recv() {
                 Ok((rendered_key, diagrams)) => {
@@ -159,7 +154,8 @@ impl Markdown {
         let Some(document) = &self.document else {
             return;
         };
-        let requests: Vec<_> = diagrams(document.page(self.page))
+        let requests: Vec<_> = diagrams(&document.blocks[key.1..key.2])
+            .take(MAX_DIAGRAMS_PER_PAGE)
             .map(str::to_owned)
             .collect();
         if requests.is_empty() {
@@ -174,13 +170,13 @@ impl Markdown {
                 .into_iter()
                 .map(|source| {
                     if pixels >= MAX_DIAGRAM_PIXELS {
-                        return Err(tr("本页的 Mermaid 位图超过预览上限。").into());
+                        return Err(tr("可见区域的 Mermaid 位图超过预览上限。").into());
                     }
-                    crate::mermaid::render(&source, key.2).and_then(|image| {
+                    crate::mermaid::render(&source, key.3).and_then(|image| {
                         let (w, h) = image.bitmap.size();
                         pixels += u64::from(w) * u64::from(h);
                         if pixels > MAX_DIAGRAM_PIXELS {
-                            Err(tr("本页的 Mermaid 位图超过预览上限。").into())
+                            Err(tr("可见区域的 Mermaid 位图超过预览上限。").into())
                         } else {
                             Ok(image)
                         }
@@ -195,15 +191,16 @@ impl Markdown {
     }
 
     fn install(&mut self, document: Parsed) {
-        self.page = self.page.min(last_page(document.blocks.len()));
+        self.visible_start = self.visible_start.min(document.blocks.len());
+        self.visible_end = self.visible_end.min(document.blocks.len());
         if self
             .outline
             .is_some_and(|index| !document.headings.iter().any(|(id, _)| *id == Some(index)))
         {
             self.outline = None;
         }
-        let previous = self.document.as_ref().map(|old| old.page(self.page));
-        let next = document.page(self.page);
+        let previous = self.document.as_ref().map(|old| old.blocks.as_slice());
+        let next = document.blocks.as_slice();
         if previous.is_none_or(|old| !diagrams(old).eq(diagrams(next))) {
             self.diagram_revision = self.revision;
         }
@@ -214,11 +211,11 @@ impl Markdown {
         self.error = None;
     }
 
-    fn select_asset_page(&mut self) {
-        if self.asset_page != self.page {
-            self.asset_page = self.page;
-            self.diagram_revision = self.rendered.unwrap_or(0);
-            self.math_revision = self.diagram_revision;
+    fn asset_range(&self, blocks: usize) -> Range<usize> {
+        if self.visible_end > self.visible_start {
+            self.visible_start..self.visible_end.min(blocks)
+        } else {
+            0..blocks.min(INITIAL_ASSET_BLOCKS)
         }
     }
 
@@ -311,16 +308,15 @@ impl Markdown {
             ui,
             tr("标题目录"),
             IconName::ListTree,
-            self.outline_visible,
+            !self.outline_hidden,
         ) {
-            self.outline_visible = !self.outline_visible;
+            self.outline_hidden = !self.outline_hidden;
             ui.request_repaint();
         }
     }
 
     fn select_heading(&mut self, index: usize) {
         self.outline = Some(index);
-        self.page = index / BLOCKS_PER_PAGE;
         self.scroll_to = Some(index);
     }
 
@@ -374,7 +370,7 @@ impl Markdown {
                 });
         });
         if close {
-            self.outline_visible = false;
+            self.outline_hidden = true;
             ui.request_repaint();
         }
         if let Some(index) = clicked {
@@ -384,7 +380,7 @@ impl Markdown {
     }
 
     pub fn with_outline(&mut self, ui: &mut Ui<'_>, show: impl FnOnce(&mut Ui<'_>, &mut Self)) {
-        if !self.outline_visible || !self.has_outline() {
+        if self.outline_hidden || !self.has_outline() {
             show(ui, self);
             return;
         }
@@ -424,34 +420,6 @@ impl Markdown {
             });
             return;
         };
-        let last = last_page(document.blocks.len());
-        if last > 0 {
-            ui.row().w_fill().px(16).py(6).gap(8).children(|ui| {
-                if ui
-                    .button(tr("上一段"))
-                    .outline()
-                    .small()
-                    .disabled(self.page == 0)
-                    .clicked()
-                {
-                    self.page -= 1;
-                    self.outline = None;
-                }
-                if ui
-                    .button(tr("下一段"))
-                    .outline()
-                    .small()
-                    .disabled(self.page == last)
-                    .clicked()
-                {
-                    self.page += 1;
-                    self.outline = None;
-                }
-                ui.text(format!("{}/{}", self.page + 1, last + 1))
-                    .text_sm()
-                    .muted();
-            });
-        }
         if document.blocks.is_empty() {
             self.release_previews();
             ui.column().fill().center().children(|ui| {
@@ -459,13 +427,14 @@ impl Markdown {
             });
             return;
         }
-        let start = self.page * BLOCKS_PER_PAGE;
-        let end = (start + BLOCKS_PER_PAGE).min(document.blocks.len());
-        self.select_asset_page();
+        let asset_range = self.asset_range(document.blocks.len());
+        let start = asset_range.start;
+        let end = asset_range.end;
         let width = (ui.available_width() - 44.0).clamp(140.0, BODY_WIDTH * zoom);
         let diagram_key = (
             self.diagram_revision,
-            self.page,
+            start,
+            end,
             RasterTarget::fit(width, f32::INFINITY, ui.scale_factor()),
         );
         self.update_diagrams(ui, diagram_key);
@@ -475,23 +444,25 @@ impl Markdown {
         self.math.prepare(
             ui,
             self.math_revision,
-            self.page,
+            start,
+            end,
             zoom,
             formulas(&document.blocks[start..end]),
         );
         let mut jumped = false;
-        ui.key(self.page, |ui| {
+        let mut rects = Vec::with_capacity(document.blocks.len());
+        let (_, scroll) = ui.key("markdown-continuous", |ui| {
             ui.scroll()
                 .fill()
                 .items_center()
                 .px(18)
                 .py(22)
-                .children(|ui| {
+                .children_with_response(|ui| {
                     ui.column().w(width).gap(16).children(|ui| {
                         let mut rendered = self.diagrams.iter();
-                        for (offset, block) in document.blocks[start..end].iter().enumerate() {
-                            let index = start + offset;
+                        for (index, block) in document.blocks.iter().enumerate() {
                             let diagram = if self.diagram_page == Some(diagram_key)
+                                && (start..end).contains(&index)
                                 && matches!(block, Block::Diagram(_))
                             {
                                 rendered.next()
@@ -510,22 +481,57 @@ impl Markdown {
                                     )
                                 })
                             });
+                            rects.push((index, response.rect()));
                             if self.scroll_to == Some(index) {
                                 ui.scroll_into_view(&response);
                                 jumped = true;
                             }
                         }
                     });
-                });
+                })
         });
+        let next = visible_asset_range(
+            &rects,
+            scroll.rect(),
+            ui.scroll_metrics(&scroll),
+            document.blocks.len(),
+        );
+        let next = if next.is_empty() { asset_range } else { next };
+        if next.start != self.visible_start || next.end != self.visible_end {
+            self.visible_start = next.start;
+            self.visible_end = next.end;
+            ui.request_repaint();
+        }
         if jumped {
             self.scroll_to = None;
         }
     }
 }
 
-fn last_page(blocks: usize) -> usize {
-    blocks.saturating_sub(1) / BLOCKS_PER_PAGE
+fn visible_asset_range(
+    rects: &[(usize, Rect)],
+    viewport: Rect,
+    metrics: Option<cpui::ScrollMetrics>,
+    blocks: usize,
+) -> Range<usize> {
+    let Some(metrics) = metrics else {
+        return 0..0;
+    };
+    let margin = metrics.viewport.max(400.0);
+    // Block rectangles are already translated into viewport coordinates by CPUI's scroll area.
+    // Adding the scroll offset again would leave the actual visible blocks outside the range.
+    let top = viewport.y - margin;
+    let bottom = viewport.y + viewport.h + margin;
+    let mut range: Option<Range<usize>> = None;
+    for &(index, rect) in rects {
+        if rect.h > 0.0 && rect.y + rect.h >= top && rect.y <= bottom {
+            range = Some(match range {
+                Some(range) => range.start.min(index)..range.end.max(index + 1),
+                None => index..index + 1,
+            });
+        }
+    }
+    range.unwrap_or(blocks..blocks)
 }
 
 fn spans(block: &Block) -> impl Iterator<Item = &Span> {
@@ -770,6 +776,10 @@ fn parse(source: &str) -> Result<Parsed, String> {
         }
     }
     build.flush();
+    Ok(finish(build))
+}
+
+fn finish(build: Builder) -> Parsed {
     let mut headings = vec![(None, tr("标题目录").into())];
     for (index, block) in build.blocks.iter().enumerate() {
         if let Block::Text(line) = block {
@@ -787,10 +797,10 @@ fn parse(source: &str) -> Result<Parsed, String> {
             }
         }
     }
-    Ok(Parsed {
+    Parsed {
         headings,
         blocks: build.blocks,
-    })
+    }
 }
 
 impl Builder {
@@ -997,19 +1007,20 @@ mod tests {
             view.invalidate();
             view.install(parse(text).unwrap());
             view.rendered = Some(view.revision);
-            view.select_asset_page();
             (view.diagram_revision, view.math_revision)
         };
         assert_eq!(edit(&mut view, source), (1, 1));
         assert_eq!(edit(&mut view, &format!("新段落\n\n{source}")), (1, 1));
         assert_eq!(edit(&mut view, &source.replace('x', "y")), (1, 3));
         assert_eq!(edit(&mut view, &source.replace("A-->", "C-->")), (4, 4));
-        let paged = format!("{}{source}", "正文\n\n".repeat(BLOCKS_PER_PAGE));
+        let paged = format!("{}{source}", "正文\n\n".repeat(INITIAL_ASSET_BLOCKS));
         edit(&mut view, &paged);
         edit(&mut view, &paged.replace('x', "z"));
-        view.page = 1;
-        view.select_asset_page();
-        assert_eq!((view.diagram_revision, view.math_revision), (6, 6));
+        view.visible_start = INITIAL_ASSET_BLOCKS;
+        view.visible_end = view.document.as_ref().unwrap().blocks.len();
+        let range = view.asset_range(view.document.as_ref().unwrap().blocks.len());
+        assert!(range.start > 0);
+        assert_eq!((view.diagram_revision, view.math_revision), (5, 6));
     }
 
     #[test]
@@ -1023,8 +1034,8 @@ mod tests {
     }
 
     #[test]
-    fn outline_navigation_keeps_the_sidebar_open_across_pages() {
-        let source = (0..=BLOCKS_PER_PAGE)
+    fn outline_navigation_keeps_the_sidebar_open_in_a_continuous_document() {
+        let source = (0..=INITIAL_ASSET_BLOCKS)
             .map(|index| format!("## 标题 {index}\n\n正文\n\n"))
             .collect::<String>();
         let document = parse(&source).unwrap();
@@ -1033,19 +1044,39 @@ mod tests {
             .last()
             .and_then(|(index, _)| *index)
             .unwrap();
-        let mut view = Markdown {
-            outline_visible: true,
-            ..Markdown::default()
-        };
+        let mut view = Markdown::default();
         view.install(document);
 
         view.select_heading(target);
 
-        assert!(view.outline_visible);
+        assert!(!view.outline_hidden);
         assert_eq!(view.outline, Some(target));
-        assert_eq!(view.page, target / BLOCKS_PER_PAGE);
         assert_eq!(view.scroll_to, Some(target));
-        assert!(view.page > 0);
+        assert_eq!(
+            view.asset_range(view.document.as_ref().unwrap().blocks.len())
+                .start,
+            0
+        );
+    }
+
+    #[test]
+    fn visible_assets_include_overscan_without_paginating_the_document() {
+        let rects = vec![
+            (0, Rect::new(0.0, -1000.0, 100.0, 100.0)),
+            (1, Rect::new(0.0, 150.0, 100.0, 100.0)),
+            (2, Rect::new(0.0, 500.0, 100.0, 100.0)),
+            (3, Rect::new(0.0, 1500.0, 100.0, 100.0)),
+        ];
+        let viewport = Rect::new(0.0, 100.0, 100.0, 600.0);
+        let mut metrics = cpui::ScrollMetrics::default();
+        metrics.offset = 5000.0;
+        metrics.viewport = 600.0;
+        metrics.extent = 10_000.0;
+        assert_eq!(
+            visible_asset_range(&rects, viewport, Some(metrics), 4),
+            1..3
+        );
+        assert_eq!(visible_asset_range(&rects, viewport, None, 4), 0..0);
     }
 
     #[test]
