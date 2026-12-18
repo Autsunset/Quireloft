@@ -12,6 +12,7 @@ mod editor_find;
 mod encoding;
 mod files;
 mod grid;
+mod html_preview;
 mod json_view;
 mod launch;
 mod library;
@@ -54,7 +55,8 @@ mod workspace_view;
 
 use cad_document::CadDocument;
 use cpui::{
-    App, Bitmap, FileDialog, Frame, IconName, Key, Motion, Options, Rect, Shortcut, Ui, Window,
+    App, AppControl, Bitmap, FileDialog, Frame, IconName, Key, Motion, Options, Rect, Shortcut, Ui,
+    Window,
 };
 use csv_document::CsvDocument;
 use document_zoom::ZoomAction;
@@ -640,6 +642,28 @@ struct Quireloft {
 }
 
 impl Quireloft {
+    fn hide_html_previews(&mut self) {
+        for document in &mut self.documents {
+            if let Document::Text(text) = &mut document.content {
+                text.hide_html_preview();
+            }
+        }
+    }
+
+    fn sync_html_previews(&mut self, app: &mut AppControl<'_>) {
+        // WebView2 initialization can pump Windows messages. Keep it outside
+        // CPUI's UI traversal and apply the latest native bounds here.
+        let mut redraw = false;
+        for document in &mut self.documents {
+            if let Document::Text(text) = &mut document.content {
+                redraw |= text.update_html_preview();
+            }
+        }
+        if redraw {
+            app.waker().wake();
+        }
+    }
+
     fn new_note(&mut self, ui: &mut Ui<'_>) {
         let path = loop {
             self.next_note += 1;
@@ -2447,10 +2471,11 @@ impl Quireloft {
                                                         tr("后台下载更新，正常退出后安装"),
                                                         &mut self.preferences.auto_update,
                                                     );
-                                                    update_source_changed = settings::update_source_row(
-                                                        ui,
-                                                        &mut self.preferences,
-                                                    );
+                                                    update_source_changed =
+                                                        settings::update_source_row(
+                                                            ui,
+                                                            &mut self.preferences,
+                                                        );
                                                     changed |= update_source_changed;
                                                 });
                                         }
@@ -2601,7 +2626,22 @@ fn document_ui(
 }
 
 impl App for Quireloft {
+    fn update(&mut self, app: &mut AppControl<'_>) {
+        if app.windows().is_empty() {
+            app.quit();
+            return;
+        }
+        self.sync_html_previews(app);
+    }
+
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        let html_suspended = ui.is_dialog_open(SETTINGS)
+            || ui.is_dialog_open("discard")
+            || ui.is_dialog_open(print_settings::DIALOG);
+        html_preview::set_suspended(html_suspended);
+        if html_suspended {
+            self.hide_html_previews();
+        }
         if let Some(index) = self.panes.active {
             if let Some(Document::Office(office)) =
                 self.documents.get_mut(index).map(|doc| &mut doc.content)
@@ -2921,14 +2961,11 @@ impl Quireloft {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let independent = launch::independent_window();
     let mut paths = launch::paths()
         .unwrap_or_else(|_| std::env::args_os().skip(1).map(PathBuf::from).collect());
-    let mut store = if launch::independent_window() {
-        Ok(None)
-    } else {
-        Store::open()
-    };
-    if matches!(store, Ok(None)) {
+    let mut store = if independent { Ok(None) } else { Store::open() };
+    if !independent && matches!(store, Ok(None)) {
         if let Some(directory) = session::app_directory() {
             match launch::forward(&directory, &paths) {
                 Ok(request) => {
@@ -2958,6 +2995,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .size(1100, 760)
                 .min_size(600, 440)
                 .decorations(false)
+                // WebView2 is a native child window. CPUI's Windows alpha
+                // presenter uses WS_EX_LAYERED, which cannot composite child
+                // controls; use the ordinary presenter on Windows so HTML
+                // previews can render and receive native browser input.
+                .transparent(!cfg!(windows))
                 .themes(theme::light(), theme::dark())
                 .icon(app.app_icon.startup_bitmap()),
         ),

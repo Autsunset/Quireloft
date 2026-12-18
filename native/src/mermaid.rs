@@ -46,6 +46,7 @@ mod tests {
     #[test]
     fn renders_flowcharts_and_sequence_diagrams_to_native_bitmaps() {
         for input in [
+            "graph LR\nA-->B",
             "flowchart LR\nA[开始] --> B{继续}\nB --> C[完成]",
             "sequenceDiagram\nparticipant A\nparticipant B\nA->>B: Hello\nB-->>A: OK",
         ] {

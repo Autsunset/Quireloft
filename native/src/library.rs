@@ -577,7 +577,10 @@ impl Library {
     }
 
     fn clamp_sidebar_width(width: f32, window_width: f32) -> f32 {
-        width.clamp(MIN_SIDEBAR_WIDTH, (window_width / 2.).max(MIN_SIDEBAR_WIDTH))
+        width.clamp(
+            MIN_SIDEBAR_WIDTH,
+            (window_width / 2.).max(MIN_SIDEBAR_WIDTH),
+        )
     }
 
     fn sidebar_divider(&mut self, ui: &mut Ui<'_>, panel_width: f32, enabled: bool) {

@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 pub type Formula = (String, bool);
 type Formulas = HashMap<Formula, Option<SvgImage>>;
-type Page = (u64, usize, [u8; 3], RasterTarget);
+type Page = (u64, usize, usize, [u8; 3], RasterTarget);
 
 #[derive(Default)]
 pub struct MathView {
@@ -32,14 +32,15 @@ impl MathView {
         &mut self,
         ui: &Ui<'_>,
         revision: u64,
-        page: usize,
+        start: usize,
+        end: usize,
         zoom: f32,
         formulas: impl Iterator<Item = &'a Formula>,
     ) {
         let Color { r, g, b, .. } = ui.theme().foreground;
         let color = [r, g, b].map(|part| (part * 255.0).round() as u8);
         let target = RasterTarget::fit(4096.0, 4096.0, (ui.scale_factor() * 0.5 * zoom).max(1.0));
-        let key = (revision, page, color, target);
+        let key = (revision, start, end, color, target);
         if let Some(task) = &self.task {
             match task.try_recv() {
                 Ok((key, formulas)) => {

@@ -2,6 +2,7 @@ use crate::document_controls::{encoding_menu, ending_menu, mode_button, Encoding
 use crate::editor_find::{Action, Edit, EditorFind, EditorView, Open};
 use crate::encoding::{normalize_lines, Encoding};
 use crate::files::{FileVersion, SaveTarget};
+use crate::html_preview::HtmlPreview;
 use crate::json_view::JsonView;
 use crate::locale::tr;
 use crate::markdown::{Markdown, Mode};
@@ -33,6 +34,7 @@ pub struct TextDocument {
     tools: crate::text_tools::TextTools,
     find: EditorFind,
     markdown: Option<Box<Markdown>>,
+    html: Option<Box<HtmlPreview>>,
     json: Option<Box<JsonView>>,
     svg: Option<Box<SvgView>>,
     code: Option<SourceCode>,
@@ -162,6 +164,8 @@ impl TextDocument {
             })
         {
             document.markdown = Some(Box::default());
+        } else if is_html_path(path) {
+            document.html = Some(Box::new(HtmlPreview::new(path, &document.text)));
         }
         if crate::json_view::supported(path) {
             document.json = Some(Box::default());
@@ -171,7 +175,7 @@ impl TextDocument {
         } else if crate::mermaid::supported(path) {
             document.svg = Some(Box::new(SvgView::mermaid()));
         }
-        if document.markdown.is_none() && document.svg.is_none() {
+        if document.markdown.is_none() && document.html.is_none() && document.svg.is_none() {
             document.code = SourceCode::for_path(path);
             document.focus_editor = document.code.is_some();
         }
@@ -210,6 +214,7 @@ impl TextDocument {
             tools: Default::default(),
             find: EditorFind::default(),
             markdown: None,
+            html: None,
             json: None,
             svg: None,
             code: None,
@@ -223,7 +228,11 @@ impl TextDocument {
         {
             self.markdown = None;
         }
-        self.code = (self.markdown.is_none() && self.svg.is_none())
+        if !is_html_path(path) {
+            self.hide_html_preview();
+            self.html = None;
+        }
+        self.code = (self.markdown.is_none() && self.html.is_none() && self.svg.is_none())
             .then(|| SourceCode::for_path(path))
             .flatten();
     }
@@ -240,6 +249,19 @@ impl TextDocument {
         self.focus_editor |= self.code.is_some();
     }
 
+    pub fn update_html_preview(&mut self) -> bool {
+        if let Some(html) = &mut self.html {
+            return html.update_native();
+        }
+        false
+    }
+
+    pub fn hide_html_preview(&mut self) {
+        if let Some(html) = &mut self.html {
+            html.hide();
+        }
+    }
+
     pub fn release_hidden_preview(&mut self) -> bool {
         let snapshot = !self.text_dirty && self.original.take().is_some();
         let svg = self.svg.as_mut().is_some_and(|view| view.release_preview());
@@ -247,6 +269,9 @@ impl TextDocument {
             .markdown
             .as_mut()
             .is_some_and(|view| view.release_previews());
+        if let Some(html) = &mut self.html {
+            html.hide();
+        }
         let code = self.code.as_mut().is_some_and(SourceCode::release_hidden);
         snapshot || svg || math || code
     }
@@ -400,12 +425,19 @@ impl TextDocument {
                     || self
                         .svg
                         .as_ref()
+                        .is_some_and(|view| view.mode == Mode::Read)
+                    || self
+                        .html
+                        .as_ref()
                         .is_some_and(|view| view.mode == Mode::Read))
             {
                 if let Some(view) = &mut self.markdown {
                     view.mode = Mode::Split;
                 }
                 if let Some(view) = &mut self.svg {
+                    view.mode = Mode::Split;
+                }
+                if let Some(view) = &mut self.html {
                     view.mode = Mode::Split;
                 }
             }
@@ -496,36 +528,67 @@ impl TextDocument {
             } else {
                 view.show(ui, &self.text, zoom);
             }
+        } else if self
+            .html
+            .as_ref()
+            .is_some_and(|view| view.mode != Mode::Source)
+        {
+            let html = self.html.as_mut().unwrap();
+            if html.mode == Mode::Split {
+                let mut width = if html.split_width > 0.0 {
+                    html.split_width
+                } else {
+                    ui.available_width() / 2.0
+                };
+                let split = ui.resizable(&mut width).min(140).first(|ui| {
+                    changed = ui.key(self.generation, |ui| {
+                        edit_with_find(
+                            ui,
+                            &mut self.text,
+                            &mut self.focus_editor,
+                            zoom,
+                            &mut search,
+                        )
+                    });
+                });
+                split.second(|ui| html.show(ui, &self.text, zoom));
+                html.split_width = width;
+            } else {
+                html.show(ui, &self.text, zoom);
+            }
         } else {
             match self
                 .markdown
                 .as_mut()
                 .filter(|view| view.mode != Mode::Source)
             {
-                Some(view) if view.mode == Mode::Split => {
-                    let mut width = if view.split_width > 0.0 {
-                        view.split_width
-                    } else {
-                        ui.available_width() / 2.0
-                    };
-                    let split = ui.resizable(&mut width).min(140).first(|ui| {
-                        changed = ui.key(self.generation, |ui| {
-                            edit_with_find(
-                                ui,
-                                &mut self.text,
-                                &mut self.focus_editor,
-                                zoom,
-                                &mut search,
-                            )
+                Some(view) => view.with_outline(ui, |ui, view| {
+                    if view.mode == Mode::Split {
+                        let mut width = if view.split_width > 0.0 {
+                            view.split_width
+                        } else {
+                            ui.available_width() / 2.0
+                        };
+                        let split = ui.resizable(&mut width).min(140).first(|ui| {
+                            changed = ui.key(self.generation, |ui| {
+                                edit_with_find(
+                                    ui,
+                                    &mut self.text,
+                                    &mut self.focus_editor,
+                                    zoom,
+                                    &mut search,
+                                )
+                            });
                         });
-                    });
-                    if changed {
-                        view.invalidate();
+                        if changed {
+                            view.invalidate();
+                        }
+                        split.second(|ui| view.show(ui, &self.text, zoom));
+                        view.split_width = width;
+                    } else {
+                        view.show(ui, &self.text, zoom);
                     }
-                    split.second(|ui| view.show(ui, &self.text, zoom));
-                    view.split_width = width;
-                }
-                Some(view) => view.show(ui, &self.text, zoom),
+                }),
                 None => {
                     changed = ui.key(self.generation, |ui| {
                         edit_with_find(
@@ -573,6 +636,10 @@ impl TextDocument {
             .as_ref()
             .is_none_or(|view| view.mode != Mode::Read)
             && self.svg.as_ref().is_none_or(|view| view.mode != Mode::Read)
+            && self
+                .html
+                .as_ref()
+                .is_none_or(|view| view.mode != Mode::Read)
     }
 
     pub fn status_controls(
@@ -634,7 +701,9 @@ impl TextDocument {
             }
         }
         let (mode, reading) = if let Some(markdown) = &self.markdown {
-            (markdown.mode, tr("阅读"))
+            (markdown.mode, markdown.reading_label())
+        } else if let Some(html) = &self.html {
+            (html.mode, tr("HTML 预览"))
         } else if let Some(svg) = &self.svg {
             (svg.mode, tr("图像预览"))
         } else {
@@ -665,9 +734,25 @@ impl TextDocument {
                 svg.release_preview();
             }
         }
+        if let Some(html) = &mut self.html {
+            html.mode = next;
+            if next == Mode::Source {
+                html.hide();
+            }
+        }
         self.focus_editor = next != Mode::Read;
         ui.request_repaint();
     }
+}
+
+fn is_html_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["html", "htm", "xhtml", "shtml"]
+                .iter()
+                .any(|suffix| extension.eq_ignore_ascii_case(suffix))
+        })
 }
 
 fn read_source(path: &Path) -> Result<Vec<u8>, String> {
@@ -1035,5 +1120,20 @@ mod tests {
             .collect();
         assert_eq!(fs::read(&path).unwrap(), expected);
         assert_eq!(TextDocument::open(&path, None).unwrap().text, original);
+    }
+
+    #[test]
+    fn html_files_open_in_preview_with_source_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        for extension in ["html", "htm", "xhtml", "shtml"] {
+            let path = dir.path().join(format!("page.{extension}"));
+            fs::write(&path, "<h1>标题</h1><p>正文</p>").unwrap();
+            let document = TextDocument::open(&path, None).unwrap();
+            let preview = document.html.as_ref().unwrap();
+            assert!(preview.mode == Mode::Read);
+            assert!(document.markdown.is_none());
+            assert!(document.code.is_none());
+            assert!(!document.focus_editor);
+        }
     }
 }

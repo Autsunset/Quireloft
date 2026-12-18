@@ -221,6 +221,7 @@ def main():
             f"页间 {VERSION} 原生桌面版\n\n运行 {name}。按 Ctrl+O 打开文件，按 Ctrl+S 保存。\n"
             "可从验收样本中打开文档，保存会写回原件。\n"
             + (f"此 Linux 构建需要 glibc {version_string(glibc)} 或更新版本。\n" if glibc else "")
+            + ("HTML、HTM、XHTML 和 SHTML 默认使用 WebView2 浏览器预览，支持脚本、样式、相对资源、源码编辑和实时分栏；需要安装 WebView2 Runtime。\n" if windows else "")
             + ("" if windows else "Linux 文件对话框使用 zenity 或 kdialog，也可以拖入文件。\n"
                "在保留解压目录的情况下运行 python3 install-desktop.py 注册桌面入口。\n"
                "运行 python3 install-desktop.py --uninstall 移除桌面入口。\n")
