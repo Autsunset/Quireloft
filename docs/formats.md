@@ -17,7 +17,7 @@ Quireloft **v0.1.43 explicitly recognizes 93 file extensions**. The count includ
 | 2D CAD | `.dwg` `.dxf` | View, pan, and zoom drawings |
 | Common images | `.png` `.jpg` `.jpeg` `.jpe` `.jfif` `.gif` `.webp` `.bmp` `.ico` | Preview, zoom, and print |
 | TIFF and scientific images | `.tif` `.tiff` `.btf` `.tf2` `.tf8` | View TIFF, BigTIFF, and OME-TIFF; overlay channels, read raw intensities, measure calibrated rectangles, and export ImageJ ROIs |
-| Markdown | `.md` `.markdown` `.mdown` `.mkd` `.mkdn` | Edit source, read, or preview live in a split view |
+| Markdown | `.md` `.markdown` `.mdown` `.mkd` `.mkdn` | Edit source, read the rendered document, or preview live while writing in a split view |
 | LaTeX | `.tex` `.ltx` `.sty` `.cls` `.dtx` | Edit source and preview supported equations |
 | JSON | `.json` `.geojson` `.webmanifest` `.code-workspace` | Edit source and jump to it from the outline |
 | Vector graphics and diagrams | `.svg` `.mmd` `.mermaid` | Edit source, view rendered graphics, or preview live in a split view |

@@ -164,7 +164,7 @@ impl Pane<usize> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Left,
     Right,
@@ -327,10 +327,17 @@ impl Workspace {
     }
 
     pub fn can_dock(&self, tab: usize, target: usize, side: Side, whole_pane: bool) -> bool {
-        let Some(Pane::Tabs { tabs, .. }) = self.root.as_ref().and_then(|root| root.leaf(target))
-        else {
+        let Some(root) = self.root.as_ref() else {
             return false;
         };
+        let Some(Pane::Tabs { tabs, .. }) = root.leaf(target) else {
+            return false;
+        };
+        // A whole-pane drag cannot be dropped back into the same leaf. Doing so
+        // would detach that leaf before looking up its target and destroy it.
+        if whole_pane && tabs.contains(&tab) {
+            return false;
+        }
         !tabs.contains(&tab) || (!whole_pane && tabs.len() > 1 && side != Side::Center)
     }
 
@@ -447,6 +454,43 @@ mod tests {
         workspace.close_tab(0);
         assert_eq!(workspace.active, Some(1));
         assert_eq!(workspace.visible(), [0, 1]);
+    }
+
+    #[test]
+    fn docks_a_tab_on_each_edge() {
+        let bounds = Rect::new(0.0, 0.0, 800.0, 600.0);
+        for (side, expected) in [
+            (Side::Left, [0, 1]),
+            (Side::Right, [1, 0]),
+            (Side::Top, [0, 1]),
+            (Side::Bottom, [1, 0]),
+        ] {
+            let mut workspace = Workspace::default();
+            workspace.add(0);
+            workspace.add(1);
+            workspace.dock(0, 1, side, bounds, false);
+            assert_eq!(workspace.visible(), expected, "failed to dock on {side:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_docking_a_whole_pane_into_itself() {
+        let bounds = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut workspace = Workspace {
+            tabs: vec![0, 1],
+            root: Some(Pane::Split {
+                axis: Axis::Horizontal,
+                size: 400.0,
+                first: Box::new(Pane::single(0)),
+                second: Box::new(Pane::single(1)),
+            }),
+            active: Some(0),
+            zoomed: false,
+        };
+        assert!(!workspace.can_dock(0, 0, Side::Right, true));
+        workspace.dock(0, 0, Side::Right, bounds, true);
+        assert_eq!(workspace.visible(), [0, 1]);
+        assert!(workspace.can_dock(1, 0, Side::Left, true));
     }
 
     #[test]

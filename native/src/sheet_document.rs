@@ -24,6 +24,7 @@ pub struct SheetDocument {
     loading: Option<Receiver<Result<RestoredBook, String>>>,
     load_error: String,
     switching: bool,
+    read_only: bool,
 }
 
 impl SheetDocument {
@@ -42,6 +43,7 @@ impl SheetDocument {
             loading: None,
             load_error: String::new(),
             switching: false,
+            read_only: false,
         };
         document.load_input((1, 1))?;
         Ok(document)
@@ -52,7 +54,32 @@ impl SheetDocument {
     }
 
     pub fn can_save(&self) -> bool {
-        self.book.loaded()
+        self.book.loaded() && !self.read_only
+    }
+
+    pub fn view_controls(&mut self, ui: &mut Ui<'_>) {
+        if !self.book.loaded() {
+            return;
+        }
+        if mode_button(
+            ui,
+            if self.read_only {
+                tr("编辑模式")
+            } else {
+                tr("只读模式")
+            },
+            if self.read_only {
+                IconName::Edit
+            } else {
+                IconName::Eye
+            },
+            self.read_only,
+        ) {
+            self.apply_edit();
+            self.read_only = !self.read_only;
+            self.editor.close();
+            ui.request_repaint();
+        }
     }
 
     pub fn conversion_extension(&self) -> Option<&'static str> {
@@ -175,6 +202,10 @@ impl SheetDocument {
     }
 
     fn apply_edit(&mut self) {
+        if self.read_only {
+            self.editor.close();
+            return;
+        }
         self.editor.close();
         if !self.grouped && self.input != self.original {
             self.book.edit(self.grid.active, self.input.clone());
@@ -188,6 +219,9 @@ impl SheetDocument {
         target: SaveTarget<'_>,
         version: &mut FileVersion,
     ) -> Result<(), String> {
+        if !self.can_save() {
+            return Err(tr("当前工作簿处于只读模式，无法保存。").into());
+        }
         self.apply_edit();
         self.find.invalidate();
         self.book.save(target, version)
@@ -435,34 +469,38 @@ impl SheetDocument {
     ) -> Result<(), String> {
         self.poll_reload();
         self.grid.set_zoom(zoom);
-        if let Some(finish) = self.editor.finish(ui) {
-            match finish {
-                Finish::Cancel => self.input.clone_from(&self.original),
-                Finish::Commit => self.apply_edit(),
-                Finish::Move(row, col) => {
-                    self.apply_edit();
-                    let bounds = self.book.cell_bounds(self.grid.active)?;
-                    let origin = (
-                        if row > 0 {
-                            bounds.last.0
-                        } else {
-                            bounds.first.0
-                        },
-                        if col > 0 {
-                            bounds.last.1
-                        } else {
-                            bounds.first.1
-                        },
-                    );
-                    let target = self.grid.step(
-                        origin,
-                        (row, col),
-                        self.grid.workbook_size(self.book.dimensions),
-                    );
-                    self.load_input(target)?;
+        if self.can_save() {
+            if let Some(finish) = self.editor.finish(ui) {
+                match finish {
+                    Finish::Cancel => self.input.clone_from(&self.original),
+                    Finish::Commit => self.apply_edit(),
+                    Finish::Move(row, col) => {
+                        self.apply_edit();
+                        let bounds = self.book.cell_bounds(self.grid.active)?;
+                        let origin = (
+                            if row > 0 {
+                                bounds.last.0
+                            } else {
+                                bounds.first.0
+                            },
+                            if col > 0 {
+                                bounds.last.1
+                            } else {
+                                bounds.first.1
+                            },
+                        );
+                        let target = self.grid.step(
+                            origin,
+                            (row, col),
+                            self.grid.workbook_size(self.book.dimensions),
+                        );
+                        self.load_input(target)?;
+                    }
                 }
+                ui.request_repaint();
             }
-            ui.request_repaint();
+        } else {
+            self.editor.close();
         }
         let mut sheet = self.book.sheet;
         let options = self
@@ -538,7 +576,7 @@ impl SheetDocument {
             self.load_input(point)?;
         }
         self.editor.focus_grid(ui, &grid);
-        if !self.editor.open() {
+        if self.can_save() && !self.editor.open() {
             if let Some(replacement) = cell_editor::activation(ui, &grid, double_click) {
                 if self.grouped {
                     *status = tr("该单元格属于数组公式或数据表，不能单独编辑。").into();

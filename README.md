@@ -76,7 +76,7 @@ Drag to select a rectangular range. Use **Ctrl+C** to copy it, **Ctrl+V** to pas
 
 Text files support syntax highlighting for common source languages. **Ctrl+F** searches as you type, **Ctrl+H** (**⌘⌥F** on macOS) opens replacement, and **F3 / Shift+F3** move between matches. In the find field, **Enter / Shift+Enter** move forward or backward. **Ctrl+F3 / Ctrl+Shift+F3** search for the selected text or the word at the caret (use ⌘ in place of Ctrl on macOS). Search supports case sensitivity, whole words, and regular expressions. Quireloft can detect UTF-8, UTF-16 with a BOM, and GB18030; it offers 22 encodings and lets you choose LF, CRLF, or CR line endings. Supported UTF-8 and UTF-16 files over 2 MiB can be edited in chunks. Start a new Markdown or text document with **Ctrl+N**.
 
-Markdown and LaTeX reading views automatically open a persistent outline sidebar when the document has headings. Use **Outline** to show or hide it, drag its divider to resize it, and click a heading to jump without closing the outline. Markdown also supports source and live split views.
+Markdown provides a rendered reading view and a **write-as-you-preview** split view. The reading view automatically opens a persistent outline sidebar when the document has headings. Use **Outline** to show or hide it, drag its divider to resize it, and click a heading to jump without closing the outline. Markdown also keeps the source editor and live preview synchronized while you type.
 
 HTML, HTM, XHTML, and SHTML files offer source, browser preview, and live split views. On Windows, the preview uses the system's WebView2 browser engine, preserving HTML structure, scripts, styles, and relative resources. External links open in the system browser; a WebView2 Runtime is required.
 

@@ -1,4 +1,4 @@
-use crate::code_editor::{CodeEditor, Span};
+use crate::code_editor::{CodeEditor, EditorMode, Span};
 use crate::editor_find::EditorView;
 use cpui::Ui;
 use std::path::Path;
@@ -190,6 +190,31 @@ impl SourceCode {
         search: &mut EditorView,
         focus: &mut bool,
     ) -> bool {
+        self.show_with_mode(
+            ui,
+            text,
+            generation,
+            page,
+            first_line,
+            zoom,
+            search,
+            focus,
+            EditorMode::Editable,
+        )
+    }
+
+    pub fn show_with_mode(
+        &mut self,
+        ui: &mut Ui<'_>,
+        text: &mut String,
+        generation: u64,
+        page: usize,
+        first_line: u64,
+        zoom: f32,
+        search: &mut EditorView,
+        focus: &mut bool,
+        mode: EditorMode,
+    ) -> bool {
         if self.input != Some((generation, page)) {
             self.invalidate();
             self.editor.reset(text);
@@ -218,14 +243,21 @@ impl SourceCode {
             .as_ref()
             .filter(|(cached, _)| cached.dark == key.dark);
         let replacing = search.edit.is_some();
-        let changed = self
-            .editor
-            .show(ui, text, first_line, zoom, search, focus, |row, line| {
+        let changed = self.editor.show_with_mode(
+            ui,
+            text,
+            first_line,
+            zoom,
+            search,
+            focus,
+            mode,
+            |row, line| {
                 let Some((version, cached)) = cached else {
                     return &[];
                 };
                 cached.colors(row, (replacing || *version != key).then_some(line))
-            });
+            },
+        );
         if changed {
             self.pending = None;
             self.highlight_after = ui.elapsed() + EDIT_DELAY;

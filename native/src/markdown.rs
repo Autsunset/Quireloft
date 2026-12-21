@@ -14,6 +14,9 @@ const MAX_DIAGRAM_PIXELS: u64 = 8_000_000;
 const BODY_WIDTH: f32 = 780.0;
 const EDIT_DELAY: Duration = Duration::from_millis(75);
 const MAX_EDIT_DELAY: Duration = Duration::from_millis(300);
+const TABLE_CELL_MIN_HEIGHT: f32 = 34.0;
+const TABLE_CELL_HORIZONTAL_PADDING: f32 = 10.0;
+const TABLE_CELL_VERTICAL_PADDING: f32 = 3.0;
 
 type Diagrams = Vec<Result<SvgImage, String>>;
 type DiagramWindow = (u64, usize, usize, RasterTarget);
@@ -21,6 +24,7 @@ type DiagramWindow = (u64, usize, usize, RasterTarget);
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum Mode {
     Source,
+    Inline,
     #[default]
     Read,
     Split,
@@ -119,6 +123,110 @@ impl Markdown {
 
     pub fn reading_label(&self) -> &'static str {
         tr("阅读")
+    }
+
+    /// Inline editing for plain paragraphs and headings. Rich and structural
+    /// blocks stay read-only here and remain editable in Source mode.
+    pub fn inline_show(&mut self, ui: &mut Ui<'_>, source: &mut String, zoom: f32) -> bool {
+        self.update(source, ui);
+        let Some(document) = &self.document else {
+            ui.column().fill().center().children(|ui| {
+                ui.text(self.error.as_deref().unwrap_or(tr("正在生成预览…")))
+                    .muted();
+            });
+            return false;
+        };
+        let mut cursor = 0usize;
+        let mut edits = Vec::new();
+        let width = (ui.available_width() - 44.0).clamp(140.0, BODY_WIDTH * zoom);
+        ui.scroll()
+            .fill()
+            .items_center()
+            .px(18)
+            .py(22)
+            .children(|ui| {
+                ui.column().w(width).gap(16).children(|ui| {
+                    for (index, block) in document.blocks.iter().enumerate() {
+                        let simple = match block {
+                            Block::Text(line)
+                                if line.depth == 0
+                                    && !line.quote
+                                    && line.spans.iter().all(|span| {
+                                        !span.format.bold
+                                            && !span.format.italic
+                                            && !span.format.link
+                                            && !span.format.mono
+                                            && span.math.is_none()
+                                    }) =>
+                            {
+                                Some(
+                                    line.spans
+                                        .iter()
+                                        .map(|span| span.text.as_str())
+                                        .collect::<String>(),
+                                )
+                            }
+                            _ => None,
+                        };
+                        if let Some(value) = simple {
+                            if value.trim().is_empty() {
+                                continue;
+                            }
+                            let Some(relative) = source[cursor..].find(&value) else {
+                                ui.text(&value).w_fill();
+                                continue;
+                            };
+                            let start = cursor + relative;
+                            let end = start + value.len();
+                            cursor = end;
+                            let mut edited = value.clone();
+                            ui.key(index, |ui| {
+                                let input =
+                                    ui.textarea(&mut edited).multiline(3).w_fill().response();
+                                if input.changed() {
+                                    edits.push((start, end, edited.clone()));
+                                }
+                            });
+                        } else {
+                            ui.key(index, |ui| {
+                                ui.column().w_fill().p(8).children(|ui| match block {
+                                    Block::Code { language, source } => {
+                                        ui.text(format!("```{language}\n{source}\n```"))
+                                            .mono()
+                                            .w_fill();
+                                    }
+                                    Block::Diagram(source) => {
+                                        ui.text(source).mono().w_fill();
+                                    }
+                                    Block::Table(_) => {
+                                        ui.text(tr("表格请切换到源码视图编辑。")).muted();
+                                    }
+                                    Block::Rule => {
+                                        ui.text("────────").muted();
+                                    }
+                                    Block::Text(line) => {
+                                        ui.text(
+                                            line.spans
+                                                .iter()
+                                                .map(|span| span.text.as_str())
+                                                .collect::<String>(),
+                                        )
+                                        .w_fill();
+                                    }
+                                });
+                            });
+                        }
+                    }
+                });
+            });
+        if edits.is_empty() {
+            return false;
+        }
+        for (start, end, value) in edits.into_iter().rev() {
+            source.replace_range(start..end, &value);
+        }
+        self.invalidate();
+        true
     }
 
     pub fn release_previews(&mut self) -> bool {
@@ -578,35 +686,59 @@ fn render(
         }
         Block::Table(rows) => {
             let width = ui.available_width();
-            let columns = rows.first().map_or(1, |row| row.len().max(1));
-            let cell_width = ((width - (columns - 1) as f32) / columns as f32).max(1.0);
-            for (index, row) in rows.iter().enumerate() {
-                ui.row().gap(1).children(|ui| {
-                    for cell in row {
-                        ui.column()
-                            .w(cell_width)
-                            .px(10.min((cell_width / 4.0) as u32))
-                            .py(6)
-                            .bg(if index == 0 {
-                                theme.muted
-                            } else {
-                                theme.surface
-                            })
-                            .border(1, theme.border)
+            let columns = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+            // The border is drawn inside the container rect, so reserve its two
+            // pixels explicitly and inset the rows to keep it visible.
+            let content_width = (width - 2.0).max(0.0);
+            let cell_width = ((content_width - (columns - 1) as f32) / columns as f32).max(1.0);
+            let row_heights = rows
+                .iter()
+                .map(|row| table_row_height(row, cell_width, zoom))
+                .collect::<Vec<_>>();
+            ui.column()
+                .w_fill()
+                .p(1)
+                .gap(1)
+                .bg(theme.border)
+                .border(1, theme.border)
+                .children(|ui| {
+                    for (index, (row, row_height)) in rows.iter().zip(row_heights).enumerate() {
+                        ui.row()
+                            .w_fill()
+                            .min_h(row_height)
+                            .gap(1)
+                            .bg(theme.border)
                             .children(|ui| {
-                                rich_with_math(
-                                    ui,
-                                    cell,
-                                    14.5 * zoom,
-                                    index == 0,
-                                    false,
-                                    math,
-                                    zoom,
-                                );
+                                for column in 0..columns {
+                                    let cell = row.get(column).map(Vec::as_slice).unwrap_or(&[]);
+                                    ui.column()
+                                        .w(cell_width)
+                                        .h_fill()
+                                        .min_h(row_height)
+                                        .justify_center()
+                                        .px((TABLE_CELL_HORIZONTAL_PADDING.min(cell_width / 4.0))
+                                            as u32)
+                                        .py(TABLE_CELL_VERTICAL_PADDING as u32)
+                                        .bg(if index == 0 {
+                                            theme.muted
+                                        } else {
+                                            theme.surface
+                                        })
+                                        .children(|ui| {
+                                            rich_with_math(
+                                                ui,
+                                                cell,
+                                                14.5 * zoom,
+                                                index == 0,
+                                                false,
+                                                math,
+                                                zoom,
+                                            );
+                                        });
+                                }
                             });
                     }
                 });
-            }
         }
         Block::Code { language, source } => {
             ui.column()
@@ -654,6 +786,45 @@ fn render(
             }
         }
     }
+}
+
+fn table_row_height(row: &Row, cell_width: f32, zoom: f32) -> f32 {
+    let zoom = zoom.max(0.5);
+    let horizontal_padding = TABLE_CELL_HORIZONTAL_PADDING.min(cell_width / 4.0);
+    let inner_width = (cell_width - 2.0 * horizontal_padding).max(1.0);
+    let line_height = 14.5 * zoom * 1.65;
+    let content_lines = row
+        .iter()
+        .map(|cell| {
+            let mut lines = 1usize;
+            let mut current = 0usize;
+            for span in cell {
+                if span.math.is_some() {
+                    lines = lines.max(2);
+                }
+                for (part_index, part) in span.text.split('\n').enumerate() {
+                    if part_index > 0 {
+                        lines += 1;
+                        current = 0;
+                    }
+                    let mut occupied = current as f32;
+                    for character in part.chars() {
+                        let advance = if character.is_ascii() { 7.5 } else { 14.5 } * zoom;
+                        occupied += advance;
+                        if occupied > inner_width {
+                            lines += 1;
+                            occupied = advance;
+                        }
+                    }
+                    current = occupied.ceil() as usize;
+                }
+            }
+            lines.max(1)
+        })
+        .max()
+        .unwrap_or(1);
+    (TABLE_CELL_MIN_HEIGHT * zoom)
+        .max(2.0 * TABLE_CELL_VERTICAL_PADDING + content_lines as f32 * line_height)
 }
 
 fn rich_with_math(
@@ -1031,6 +1202,24 @@ mod tests {
             matches!(&parsed.blocks[..], [Block::Diagram(source), Block::Code { language, .. }]
             if source.contains("A --> B") && language == "text")
         );
+    }
+
+    #[test]
+    fn table_rows_share_height_and_long_cells_grow_the_whole_row() {
+        let short = vec![vec![Span {
+            text: "short".into(),
+            format: Format::default(),
+            math: None,
+        }]];
+        let long = vec![vec![Span {
+            text: "a long cell that wraps across multiple lines".into(),
+            format: Format::default(),
+            math: None,
+        }]];
+        let short_height = table_row_height(&short, 70.0, 1.0);
+        let long_height = table_row_height(&long, 70.0, 1.0);
+        assert!(short_height >= TABLE_CELL_MIN_HEIGHT);
+        assert!(long_height > short_height);
     }
 
     #[test]

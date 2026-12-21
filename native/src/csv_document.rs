@@ -23,6 +23,7 @@ pub struct CsvDocument {
     delimiter: u8,
     auto_delimiter: bool,
     source_mode: bool,
+    read_only: bool,
     find: EditorFind,
     tools: TextTools,
     focus_source: bool,
@@ -59,6 +60,7 @@ impl CsvDocument {
             delimiter,
             auto_delimiter: extension == "csv",
             source_mode: false,
+            read_only: false,
             find: Default::default(),
             tools: Default::default(),
             focus_source: false,
@@ -103,7 +105,7 @@ impl CsvDocument {
     }
 
     pub fn can_save(&self) -> bool {
-        self.file.can_save()
+        self.file.can_save() && !self.read_only
     }
 
     pub fn restore_format(&mut self, path: &Path, draft: &PagedDraft) -> Result<(), String> {
@@ -197,13 +199,39 @@ impl CsvDocument {
         } else {
             self.input != self.original
         };
-        self.file
-            .status_controls_with_pending(ui, path, version, false, pending);
+        self.file.status_controls_with_pending(
+            ui,
+            path,
+            version,
+            false,
+            pending && self.can_save(),
+        );
     }
 
     pub fn view_controls(&mut self, ui: &mut Ui<'_>) {
         if self.file.reloading() {
             return;
+        }
+        let read_only = mode_button(
+            ui,
+            if self.read_only {
+                tr("编辑模式")
+            } else {
+                tr("只读模式")
+            },
+            if self.read_only {
+                IconName::Edit
+            } else {
+                IconName::Eye
+            },
+            self.read_only,
+        );
+        if read_only {
+            self.apply();
+            self.read_only = !self.read_only;
+            self.editor.close();
+            self.focus_source = false;
+            ui.request_repaint();
         }
         let source = mode_button(ui, tr("编辑源码"), IconName::Code, self.source_mode);
         let table = mode_button(ui, tr("表格视图"), IconName::Table, !self.source_mode);
@@ -221,6 +249,9 @@ impl CsvDocument {
         target: crate::files::SaveTarget<'_>,
         version: &mut FileVersion,
     ) -> Result<(), String> {
+        if !self.can_save() {
+            return Err(tr("当前表格处于只读模式，无法保存。").into());
+        }
         self.apply();
         self.file.save(target, version)?;
         self.reset_grid();
@@ -302,6 +333,10 @@ impl CsvDocument {
     }
 
     fn apply(&mut self) {
+        if self.read_only {
+            self.editor.close();
+            return;
+        }
         self.editor.close();
         if self.source_mode {
             if self.source != self.original_source {
@@ -403,6 +438,7 @@ impl CsvDocument {
             });
             return;
         }
+        let editable = self.can_save();
         if open != Open::None && !self.source_mode {
             self.apply();
             self.source_mode = true;
@@ -448,9 +484,12 @@ impl CsvDocument {
                     ui.text(error).muted();
                 });
             }
-            let command = self
-                .tools
-                .controls(ui, focused, false, &mut self.focus_source);
+            let command = editable
+                .then(|| {
+                    self.tools
+                        .controls(ui, focused, false, &mut self.focus_source)
+                })
+                .flatten();
             let action = self.find.controls(ui, open, focused, &self.source, false);
             self.focus_source |= action == Some(Action::Close);
             let mut view = EditorView::default();
@@ -467,15 +506,22 @@ impl CsvDocument {
                     &mut view,
                 );
             }
-            let changed = ui.key(self.editor_revision, |ui| {
-                crate::text_document::edit_with_find(
-                    ui,
-                    &mut self.source,
-                    &mut self.focus_source,
-                    zoom,
-                    &mut view,
-                )
-            });
+            let changed = if editable {
+                ui.key(self.editor_revision, |ui| {
+                    crate::text_document::edit_with_find(
+                        ui,
+                        &mut self.source,
+                        &mut self.focus_source,
+                        zoom,
+                        &mut view,
+                    )
+                })
+            } else {
+                ui.column().fill().p(12).children(|ui| {
+                    ui.text(&self.source).mono().w_fill().selectable();
+                });
+                false
+            };
             self.tools.editor = view.editor;
             self.find.selection = view.selection;
             if changed && self.find.anchor.is_none() {
@@ -483,25 +529,29 @@ impl CsvDocument {
             }
             return;
         }
-        if let Some(finish) = self.editor.finish(ui) {
-            match finish {
-                Finish::Cancel => self.input.clone_from(&self.original),
-                Finish::Commit => self.apply(),
-                Finish::Move(row, col) => {
-                    self.apply();
-                    if let Ok(index) = &self.index {
-                        let target = self.grid.step(
-                            self.grid.active,
-                            (row, col),
-                            (index.row_count(), index.columns),
-                        );
-                        self.grid.active = target;
-                        self.grid.select(Range::between(target, target));
-                        self.load_input();
+        if editable {
+            if let Some(finish) = self.editor.finish(ui) {
+                match finish {
+                    Finish::Cancel => self.input.clone_from(&self.original),
+                    Finish::Commit => self.apply(),
+                    Finish::Move(row, col) => {
+                        self.apply();
+                        if let Ok(index) = &self.index {
+                            let target = self.grid.step(
+                                self.grid.active,
+                                (row, col),
+                                (index.row_count(), index.columns),
+                            );
+                            self.grid.active = target;
+                            self.grid.select(Range::between(target, target));
+                            self.load_input();
+                        }
                     }
                 }
+                ui.request_repaint();
             }
-            ui.request_repaint();
+        } else {
+            self.editor.close();
         }
         let Ok(index) = &self.index else { return };
         let dimensions = (index.row_count(), index.columns);
@@ -513,12 +563,16 @@ impl CsvDocument {
             "單元格 {} 內容",
             self.label(point)
         );
-        let editor = self.editor.open().then_some(CellInput {
-            editor: &mut self.editor,
-            bounds: Range::between(point, point),
-            value: &mut self.input,
-            label: &label,
-        });
+        let editor = editable
+            .then(|| {
+                self.editor.open().then_some(CellInput {
+                    editor: &mut self.editor,
+                    bounds: Range::between(point, point),
+                    value: &mut self.input,
+                    label: &label,
+                })
+            })
+            .flatten();
         let (grid, target, double_click) = ui.key(self.editor_revision, |ui| {
             self.grid
                 .show(ui, tag, dimensions, self.grid_revision, editor, |point| {
@@ -532,7 +586,7 @@ impl CsvDocument {
             ui.request_repaint();
         }
         self.editor.focus_grid(ui, &grid);
-        if !self.editor.open() {
+        if editable && !self.editor.open() {
             if let Some(replacement) = cell_editor::activation(ui, &grid, double_click) {
                 if let Some(value) = replacement {
                     self.input = value;

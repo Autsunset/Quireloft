@@ -1,3 +1,4 @@
+use crate::code_editor::EditorMode;
 use crate::document_controls::{encoding_menu, ending_menu, mode_button, EncodingAction};
 use crate::editor_find::{Action, Edit, EditorFind, EditorView, Open};
 use crate::encoding::{normalize_lines, Encoding};
@@ -27,6 +28,7 @@ pub struct TextDocument {
     format: TextFormat,
     original_endings: Option<Vec<Ending>>,
     read_error: Option<String>,
+    read_only: bool,
     status: String,
     reload: Option<Receiver<Result<Loaded, String>>>,
     generation: u64,
@@ -207,6 +209,7 @@ impl TextDocument {
             format,
             original_endings: None,
             read_error: None,
+            read_only: false,
             status: String::new(),
             reload: None,
             generation: 0,
@@ -242,7 +245,7 @@ impl TextDocument {
     }
 
     pub fn editable(&self) -> bool {
-        self.read_error.is_none() && self.reload.is_none()
+        self.read_error.is_none() && self.reload.is_none() && !self.read_only
     }
 
     pub fn focus_code(&mut self) {
@@ -401,12 +404,17 @@ impl TextDocument {
 
     pub fn show(&mut self, ui: &mut Ui<'_>, open: Open, focused: bool, zoom: f32) {
         self.poll_reload();
-        if !self.editable() {
+        let editable = self.editable();
+        if self.read_error.is_some() || self.reload.is_some() {
             return;
         }
         let command = if self.source_visible() {
-            self.tools
-                .controls(ui, focused, self.json.is_some(), &mut self.focus_editor)
+            editable
+                .then(|| {
+                    self.tools
+                        .controls(ui, focused, self.json.is_some(), &mut self.focus_editor)
+                })
+                .flatten()
         } else {
             None
         };
@@ -442,7 +450,7 @@ impl TextDocument {
                 }
             }
         }
-        if self.source_visible() {
+        if editable && self.source_visible() {
             self.prepare_edit();
         }
         if let Some(command) = command {
@@ -481,7 +489,21 @@ impl TextDocument {
                         if from_node.is_some() {
                             search.reveal = from_node;
                         }
-                        code.show(ui, text, generation, 0, 1, zoom, &mut search, focus)
+                        code.show_with_mode(
+                            ui,
+                            text,
+                            generation,
+                            0,
+                            1,
+                            zoom,
+                            &mut search,
+                            focus,
+                            if editable {
+                                EditorMode::Editable
+                            } else {
+                                EditorMode::ReadOnly
+                            },
+                        )
                     };
                 if let Some(json) = self.json.as_mut().filter(|view| view.visible) {
                     json.show(ui, &mut self.text, edit)
@@ -510,15 +532,21 @@ impl TextDocument {
                 }
                 let mut width = view.split_width;
                 let split = ui.resizable(&mut width).min(140).first(|ui| {
-                    changed = ui.key(self.generation, |ui| {
-                        edit_with_find(
-                            ui,
-                            &mut self.text,
-                            &mut self.focus_editor,
-                            zoom,
-                            &mut search,
-                        )
-                    });
+                    if editable {
+                        changed = ui.key(self.generation, |ui| {
+                            edit_with_find(
+                                ui,
+                                &mut self.text,
+                                &mut self.focus_editor,
+                                zoom,
+                                &mut search,
+                            )
+                        });
+                    } else {
+                        ui.column().fill().p(12).children(|ui| {
+                            ui.text(&self.text).mono().w_fill().selectable();
+                        });
+                    }
                 });
                 if changed {
                     view.invalidate();
@@ -541,20 +569,34 @@ impl TextDocument {
                     ui.available_width() / 2.0
                 };
                 let split = ui.resizable(&mut width).min(140).first(|ui| {
-                    changed = ui.key(self.generation, |ui| {
-                        edit_with_find(
-                            ui,
-                            &mut self.text,
-                            &mut self.focus_editor,
-                            zoom,
-                            &mut search,
-                        )
-                    });
+                    if editable {
+                        changed = ui.key(self.generation, |ui| {
+                            edit_with_find(
+                                ui,
+                                &mut self.text,
+                                &mut self.focus_editor,
+                                zoom,
+                                &mut search,
+                            )
+                        });
+                    } else {
+                        ui.column().fill().p(12).children(|ui| {
+                            ui.text(&self.text).mono().w_fill().selectable();
+                        });
+                    }
                 });
                 split.second(|ui| html.show(ui, &self.text, zoom));
                 html.split_width = width;
             } else {
                 html.show(ui, &self.text, zoom);
+            }
+        } else if self
+            .markdown
+            .as_ref()
+            .is_some_and(|view| view.mode == Mode::Inline)
+        {
+            if let Some(view) = self.markdown.as_mut() {
+                changed = view.inline_show(ui, &mut self.text, zoom);
             }
         } else {
             match self
@@ -570,15 +612,21 @@ impl TextDocument {
                             ui.available_width() / 2.0
                         };
                         let split = ui.resizable(&mut width).min(140).first(|ui| {
-                            changed = ui.key(self.generation, |ui| {
-                                edit_with_find(
-                                    ui,
-                                    &mut self.text,
-                                    &mut self.focus_editor,
-                                    zoom,
-                                    &mut search,
-                                )
-                            });
+                            if editable {
+                                changed = ui.key(self.generation, |ui| {
+                                    edit_with_find(
+                                        ui,
+                                        &mut self.text,
+                                        &mut self.focus_editor,
+                                        zoom,
+                                        &mut search,
+                                    )
+                                });
+                            } else {
+                                ui.column().fill().p(12).children(|ui| {
+                                    ui.text(&self.text).mono().w_fill().selectable();
+                                });
+                            }
                         });
                         if changed {
                             view.invalidate();
@@ -613,7 +661,7 @@ impl TextDocument {
                 svg.invalidate();
             }
             if let Some(view) = &mut self.markdown {
-                if view.mode == Mode::Source {
+                if matches!(view.mode, Mode::Source | Mode::Inline) {
                     view.invalidate();
                 }
             }
@@ -685,7 +733,29 @@ impl TextDocument {
     }
 
     pub fn view_controls(&mut self, ui: &mut Ui<'_>) {
-        if !self.editable() {
+        if self.read_error.is_some() || self.reload.is_some() {
+            return;
+        }
+        let read_only = mode_button(
+            ui,
+            if self.read_only {
+                tr("编辑模式")
+            } else {
+                tr("只读模式")
+            },
+            if self.read_only {
+                IconName::Edit
+            } else {
+                IconName::Eye
+            },
+            self.read_only,
+        );
+        if read_only {
+            self.read_only = !self.read_only;
+            self.focus_editor = !self.read_only;
+            ui.request_repaint();
+        }
+        if self.read_only {
             return;
         }
         if let Some(json) = &mut self.json {
@@ -712,6 +782,7 @@ impl TextDocument {
         let mut next = mode;
         for (value, label, icon) in [
             (Mode::Source, tr("编辑源码"), IconName::Code),
+            (Mode::Inline, tr("所见即所得"), IconName::Edit),
             (Mode::Split, tr("源码与预览分栏"), IconName::SplitView),
             (Mode::Read, reading, IconName::Eye),
         ] {

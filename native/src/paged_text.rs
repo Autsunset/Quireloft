@@ -1,4 +1,5 @@
-use crate::document_controls::{encoding_menu, ending_menu, EncodingAction};
+use crate::code_editor::EditorMode;
+use crate::document_controls::{encoding_menu, ending_menu, mode_button, EncodingAction};
 use crate::editor_find::{
     merge_edits, replaced, Action, Edit, EditorFind, EditorView, Hit, Open, Pattern, Position,
     Results,
@@ -8,7 +9,7 @@ use crate::files::{FileVersion, SaveTarget};
 use crate::locale::{localized, tr};
 use crate::source_code::SourceCode;
 use crate::text_document::Ending;
-use cpui::{Shortcut, Ui};
+use cpui::{IconName, Shortcut, Ui};
 use quireloft_text::LineIndex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -56,6 +57,7 @@ pub struct PagedText {
     target_encoding: Option<Encoding>,
     target_ending: Option<Ending>,
     read_error: Option<String>,
+    read_only: bool,
     reload: Option<Receiver<Result<Box<Self>, String>>>,
     generation: u64,
     code: Option<SourceCode>,
@@ -125,6 +127,7 @@ impl PagedText {
             target_encoding: None,
             target_ending: None,
             read_error: None,
+            read_only: false,
             reload: None,
             generation: 0,
             code: (!csv).then(|| SourceCode::for_path(path)).flatten(),
@@ -182,7 +185,31 @@ impl PagedText {
     }
 
     pub fn can_save(&self) -> bool {
-        self.read_error.is_none() && self.reload.is_none()
+        self.read_error.is_none() && self.reload.is_none() && !self.read_only
+    }
+
+    pub fn view_controls(&mut self, ui: &mut Ui<'_>) {
+        if self.read_error.is_some() || self.reload.is_some() {
+            return;
+        }
+        if mode_button(
+            ui,
+            if self.read_only {
+                tr("编辑模式")
+            } else {
+                tr("只读模式")
+            },
+            if self.read_only {
+                IconName::Edit
+            } else {
+                IconName::Eye
+            },
+            self.read_only,
+        ) {
+            self.read_only = !self.read_only;
+            self.focus_editor = !self.read_only;
+            ui.request_repaint();
+        }
     }
 
     pub fn source_encoding(&self) -> Encoding {
@@ -652,9 +679,14 @@ impl PagedText {
                 &mut search,
             );
         }
+        let code_mode = if self.can_save() {
+            EditorMode::Editable
+        } else {
+            EditorMode::ReadOnly
+        };
         let changed = ui.key((self.generation, self.index), |ui| {
             if let Some(code) = &mut self.code {
-                code.show(
+                code.show_with_mode(
                     ui,
                     &mut self.text,
                     self.generation,
@@ -663,6 +695,7 @@ impl PagedText {
                     zoom,
                     &mut search,
                     &mut self.focus_editor,
+                    code_mode,
                 )
             } else {
                 crate::text_document::edit_with_find(

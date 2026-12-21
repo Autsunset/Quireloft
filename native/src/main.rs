@@ -553,11 +553,10 @@ enum Close {
 
 enum Opened {
     Directory(PathBuf),
-    Existing(PathBuf),
     Document(Box<OpenDocument>),
 }
 
-fn open_entry(entry: &Entry, open_paths: &[PathBuf]) -> Result<Opened, String> {
+fn open_entry(entry: &Entry) -> Result<Opened, String> {
     if let Some(draft) = &entry.untitled {
         return OpenDocument::new_note(entry.path.clone(), Some(draft))
             .map(|doc| Opened::Document(Box::new(doc)));
@@ -572,9 +571,6 @@ fn open_entry(entry: &Entry, open_paths: &[PathBuf]) -> Result<Opened, String> {
     }
     if !metadata.is_file() {
         return Err(tr("此路径不是普通文件。").into());
-    }
-    if entry.draft.is_none() && open_paths.contains(&path) {
-        return Ok(Opened::Existing(path));
     }
     let mut document = OpenDocument::load(path, entry)?;
     if let Some(page) = entry.page {
@@ -807,6 +803,16 @@ impl Quireloft {
 
     fn session_snapshot(&self) -> Session {
         let path = |index: usize| self.documents[index].path.clone();
+        let active_occurrence = self
+            .panes
+            .active
+            .and_then(|index| self.documents.get(index).map(|doc| (&doc.path, index)))
+            .map_or(0, |(path, index)| {
+                self.documents[..index]
+                    .iter()
+                    .filter(|doc| doc.path == *path)
+                    .count()
+            });
         Session {
             tabs: self
                 .panes
@@ -817,6 +823,7 @@ impl Quireloft {
             recovery: self.recovery.clone(),
             layout: Layout {
                 active: self.panes.active.map(path),
+                active_occurrence,
                 panes: self.panes.snapshot(path),
                 ..Layout::default()
             },
@@ -938,13 +945,6 @@ impl Quireloft {
                 };
                 Entry::file(path)
             };
-            if !entry.has_draft() {
-                if let Some(index) = self.documents.iter().position(|doc| doc.path == entry.path) {
-                    self.library.open_succeeded(&entry.path);
-                    self.focus_open_document(index);
-                    continue;
-                }
-            }
             let path = &entry.path;
             let filename = path
                 .file_name()
@@ -953,9 +953,8 @@ impl Quireloft {
                 .into_owned();
             let (tx, rx) = mpsc::channel();
             let wake = ui.waker();
-            let open_paths: Vec<_> = self.documents.iter().map(|doc| doc.path.clone()).collect();
             std::thread::spawn(move || {
-                let result = open_entry(&entry, &open_paths).map_err(|e| {
+                let result = open_entry(&entry).map_err(|e| {
                     localized!(
                         "无法打开 {} · {e}",
                         "Could not open {} · {e}",
@@ -980,11 +979,35 @@ impl Quireloft {
         let Some(layout) = self.restore_layout.take() else {
             return;
         };
-        let index = |path: PathBuf| self.documents.iter().position(|doc| doc.path == path);
+        let active = layout.active.as_ref().and_then(|path| {
+            self.documents
+                .iter()
+                .enumerate()
+                .filter(|(_, doc)| &doc.path == path)
+                .nth(layout.active_occurrence)
+                .map(|(index, _)| index)
+        });
+        let right = layout
+            .right
+            .as_ref()
+            .and_then(|path| self.documents.iter().position(|doc| &doc.path == path));
+        let mut occurrences = std::collections::HashMap::<PathBuf, usize>::new();
+        let index = |path: PathBuf| {
+            let occurrence = occurrences.entry(path.clone()).or_default();
+            let result = self
+                .documents
+                .iter()
+                .enumerate()
+                .filter(|(_, doc)| doc.path == path)
+                .nth(*occurrence)
+                .map(|(index, _)| index);
+            *occurrence += 1;
+            result
+        };
         self.panes.restore(
             layout.panes,
-            layout.active.and_then(index),
-            layout.right.and_then(index),
+            active,
+            right,
             layout.width,
             layout.focus_right,
             index,
@@ -1011,28 +1034,7 @@ impl Quireloft {
                 self.library.browse_folder(ui, path);
                 self.status.clear();
             }
-            Ok(Opened::Existing(path)) => {
-                self.library.open_succeeded(&entry.path);
-                if let Some(index) = self.documents.iter().position(|doc| doc.path == path) {
-                    self.focus_open_document(index);
-                } else {
-                    self.queued.push_front(path);
-                }
-            }
             Ok(Opened::Document(mut doc)) => {
-                if entry.draft.is_none()
-                    && self.documents.iter().any(|open| {
-                        open.path == doc.path
-                            || open
-                                .saving
-                                .as_ref()
-                                .and_then(|save| save.destination.as_ref())
-                                == Some(&doc.path)
-                    })
-                {
-                    self.library.open_succeeded(&entry.path);
-                    return;
-                }
                 self.library.open_succeeded(&entry.path);
                 if let Some(draft) = &entry.draft {
                     match doc.restore(draft) {
@@ -1062,13 +1064,6 @@ impl Quireloft {
         if entry.draft.is_some() {
             self.recovery.push(entry);
         }
-    }
-
-    fn focus_open_document(&mut self, index: usize) {
-        if self.restore_layout.is_none() {
-            self.library.remember_file(&self.documents[index].path);
-        }
-        self.select_tab(index);
     }
 
     fn close_tab(&mut self, index: usize, ui: &mut Ui<'_>) {
@@ -1846,25 +1841,45 @@ impl Quireloft {
                     .clicked();
                 let mut split = None;
                 if can_split {
-                    let horizontal = theme::icon_action_with_tooltip(
+                    let left = theme::icon_action_with_tooltip(
                         ui,
                         IconName::PanelRight,
-                        tr("左右分屏"),
-                        tr("左右分屏 · 也可拖动标签到窗格边缘"),
+                        tr("向左分屏"),
+                        tr("向左分屏 · 也可拖动标签到窗格左边缘"),
                         candidate.is_some(),
                     )
                     .clicked();
-                    let vertical = theme::icon_action_with_tooltip(
+                    let right = theme::icon_action_with_tooltip(
+                        ui,
+                        IconName::PanelRight,
+                        tr("向右分屏"),
+                        tr("向右分屏 · 也可拖动标签到窗格右边缘"),
+                        candidate.is_some(),
+                    )
+                    .clicked();
+                    let top = theme::icon_action_with_tooltip(
                         ui,
                         IconName::PanelBottom,
-                        tr("上下分屏"),
-                        tr("上下分屏 · 也可拖动标签到窗格边缘"),
+                        tr("向上分屏"),
+                        tr("向上分屏 · 也可拖动标签到窗格上边缘"),
                         candidate.is_some(),
                     )
                     .clicked();
-                    if horizontal || vertical {
-                        split = Some(if horizontal {
+                    let bottom = theme::icon_action_with_tooltip(
+                        ui,
+                        IconName::PanelBottom,
+                        tr("向下分屏"),
+                        tr("向下分屏 · 也可拖动标签到窗格下边缘"),
+                        candidate.is_some(),
+                    )
+                    .clicked();
+                    if left || right || top || bottom {
+                        split = Some(if left {
+                            Side::Left
+                        } else if right {
                             Side::Right
+                        } else if top {
+                            Side::Top
                         } else {
                             Side::Bottom
                         });
@@ -1872,7 +1887,9 @@ impl Quireloft {
                 }
                 ui.key(("view-mode", active), |ui| match &mut doc.content {
                     Document::Text(text) => text.view_controls(ui),
+                    Document::PagedText(text) => text.view_controls(ui),
                     Document::Csv(csv) => csv.view_controls(ui),
+                    Document::Workbook(book) => book.view_controls(ui),
                     Document::Office(office) => office.view_controls(ui),
                     _ => {}
                 });
@@ -3079,7 +3096,7 @@ mod tests {
         assert!(entry.has_draft() && entry.draft.is_none());
         assert!(!name.exists());
 
-        let Opened::Document(doc) = open_entry(&entry, &[]).unwrap() else {
+        let Opened::Document(doc) = open_entry(&entry).unwrap() else {
             panic!("expected a restored document");
         };
         assert!(doc.untitled && doc.dirty());

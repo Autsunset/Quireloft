@@ -87,6 +87,10 @@ impl Entry {
 #[serde(default)]
 pub struct Layout {
     pub active: Option<PathBuf>,
+    /// Which occurrence of `active` is focused when the same file is open more than once.
+    /// Older sessions omit this field and therefore keep the first occurrence.
+    #[serde(default)]
+    pub active_occurrence: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub panes: Option<crate::workspace::Pane<PathBuf>>,
     pub right: Option<PathBuf>,
@@ -660,5 +664,30 @@ mod tests {
         assert!(
             matches!(&restored.tabs[0].draft.as_ref().unwrap().changes, Changes::Text(text) if text == "未保存内容")
         );
+    }
+
+    #[test]
+    fn preserves_active_duplicate_occurrence_and_defaults_legacy_layouts() {
+        let file = PathBuf::from("/tmp/repeated.md");
+        let session = Session {
+            layout: Layout {
+                active: Some(file.clone()),
+                active_occurrence: 2,
+                ..Layout::default()
+            },
+            ..Session::default()
+        };
+        let json = serde_json::to_value(&session).unwrap();
+        assert_eq!(json["layout"]["active_occurrence"], 2);
+        let restored: Session = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.layout.active, Some(file));
+        assert_eq!(restored.layout.active_occurrence, 2);
+
+        let legacy: Session = serde_json::from_value(serde_json::json!({
+            "tabs": [],
+            "layout": {"active": "/tmp/repeated.md"}
+        }))
+        .unwrap();
+        assert_eq!(legacy.layout.active_occurrence, 0);
     }
 }

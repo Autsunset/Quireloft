@@ -24,6 +24,21 @@ pub struct CodeEditor {
     scroll_at: Duration,
 }
 
+/// Controls whether a source view accepts edits while retaining navigation
+/// and selection behavior.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditorMode {
+    #[default]
+    Editable,
+    ReadOnly,
+}
+
+impl EditorMode {
+    fn is_editable(self) -> bool {
+        matches!(self, Self::Editable)
+    }
+}
+
 #[derive(Default)]
 struct Lines {
     starts: Vec<usize>,
@@ -99,13 +114,39 @@ impl CodeEditor {
         focus: &mut bool,
         colors: impl Fn(usize, &str) -> &'a [Span],
     ) -> bool {
+        self.show_with_mode(
+            ui,
+            text,
+            first_line,
+            zoom,
+            search,
+            focus,
+            EditorMode::Editable,
+            colors,
+        )
+    }
+
+    pub fn show_with_mode<'a>(
+        &mut self,
+        ui: &mut Ui<'_>,
+        text: &mut String,
+        first_line: u64,
+        zoom: f32,
+        search: &mut EditorView,
+        focus: &mut bool,
+        mode: EditorMode,
+        colors: impl Fn(usize, &str) -> &'a [Span],
+    ) -> bool {
+        let editable = mode.is_editable();
         if self.lines.starts.is_empty() {
             self.lines.rebuild(text);
         }
         let revision = self.revision;
         let mut redraw = false;
         if let Some(edit) = search.edit.take() {
-            redraw = self.replace_range(text, edit.range, &edit.value);
+            if editable {
+                redraw = self.replace_range(text, edit.range, &edit.value);
+            }
             search.highlights = Highlights::default();
         }
         let theme = ui.theme();
@@ -252,7 +293,7 @@ impl CodeEditor {
         }
         self.dragging &= ui.input().down && !ui.input().cancel;
         if area.focused() {
-            redraw |= self.keys(ui, &area, text, layout, size.1);
+            redraw |= self.keys(ui, &area, text, layout, size.1, editable);
         }
         if redraw || drag_scroll.is_some() {
             let (x, y) = self.point(ui.font_system(), text, layout, self.selection.caret);
@@ -470,25 +511,29 @@ impl CodeEditor {
         text: &mut String,
         layout: Layout,
         viewport: f32,
+        editable: bool,
     ) -> bool {
         let mut redraw = false;
-        if ui.input().keys.contains(&Key::Redo)
-            || ui.shortcut_pressed(Shortcut::command('z').shift())
-            || ui.shortcut_pressed(Shortcut::command('y'))
+        if editable
+            && (ui.input().keys.contains(&Key::Redo)
+                || ui.shortcut_pressed(Shortcut::command('z').shift())
+                || ui.shortcut_pressed(Shortcut::command('y')))
         {
             redraw |= self.undo(text, true);
-        } else if ui.input().keys.contains(&Key::Undo)
-            || ui.shortcut_pressed(Shortcut::command('z'))
+        } else if editable
+            && (ui.input().keys.contains(&Key::Undo) || ui.shortcut_pressed(Shortcut::command('z')))
         {
             redraw |= self.undo(text, false);
         }
-        if let Some(ime) = ui.ime_on(area) {
-            if !ime.text().is_empty() {
-                let value = normalize_lines(ime.text());
-                redraw |= self.replace(text, &value);
-            }
-            if !ime.preedit().is_empty() {
-                return redraw;
+        if editable {
+            if let Some(ime) = ui.ime_on(area) {
+                if !ime.text().is_empty() {
+                    let value = normalize_lines(ime.text());
+                    redraw |= self.replace(text, &value);
+                }
+                if !ime.preedit().is_empty() {
+                    return redraw;
+                }
             }
         }
         let shift = ui.input().shift;
@@ -508,13 +553,16 @@ impl CodeEditor {
                     let selected = self.selection.range();
                     if !selected.is_empty() {
                         ui.copy_text(&text[selected]);
-                        if key == Key::Cut {
+                        if key == Key::Cut && editable {
                             redraw |= self.replace(text, "");
                         }
                     }
                 }
-                Key::Enter => redraw |= self.replace(text, "\n"),
+                Key::Enter if editable => redraw |= self.replace(text, "\n"),
                 Key::Backspace | Key::Delete => {
+                    if !editable {
+                        continue;
+                    }
                     let selected = self.selection.range();
                     let range = if selected.is_empty() {
                         let caret = self.selection.caret;

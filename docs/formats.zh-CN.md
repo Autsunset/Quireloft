@@ -17,7 +17,7 @@
 | 二维 CAD | `.dwg` `.dxf` | 查看图纸，平移和缩放 |
 | 常见图片 | `.png` `.jpg` `.jpeg` `.jpe` `.jfif` `.gif` `.webp` `.bmp` `.ico` | 预览、缩放、打印 |
 | TIFF 与科研影像 | `.tif` `.tiff` `.btf` `.tf2` `.tf8` | 预览 TIFF、BigTIFF、OME-TIFF；支持通道叠加、灰度查看、带标定的矩形测量和 ImageJ ROI 导出 |
-| Markdown | `.md` `.markdown` `.mdown` `.mkd` `.mkdn` | 编辑源码、阅读或实时分栏预览 |
+| Markdown | `.md` `.markdown` `.mdown` `.mkd` `.mkdn` | 编辑源码、阅读渲染后的文档，或边写边实时分栏预览 |
 | LaTeX | `.tex` `.ltx` `.sty` `.cls` `.dtx` | 编辑源码、阅读支持的公式或实时分栏预览 |
 | JSON | `.json` `.geojson` `.webmanifest` `.code-workspace` | 编辑源码，并从结构树定位到对应位置 |
 | 矢量图与图表 | `.svg` `.mmd` `.mermaid` | 编辑源码、查看图形或实时分栏预览 |
