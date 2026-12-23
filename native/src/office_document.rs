@@ -269,6 +269,9 @@ pub struct OfficeDocument {
     runs: Vec<EditableRun>,
     editor: Option<Editor>,
     pagination_pending: bool,
+    wheel_edges: (bool, bool),
+    wheel_landing: Option<usize>,
+    next_wheel_turn: std::time::Duration,
     undo: VecDeque<Command>,
     redo: Vec<Command>,
     error: String,
@@ -324,6 +327,9 @@ impl OfficeDocument {
             runs: Vec::new(),
             editor,
             pagination_pending: false,
+            wheel_edges: (false, false),
+            wheel_landing: None,
+            next_wheel_turn: std::time::Duration::ZERO,
             undo: VecDeque::new(),
             redo: Vec::new(),
             error: String::new(),
@@ -1193,6 +1199,12 @@ impl OfficeDocument {
         if let Some(target) = target {
             self.edit_page(ui, &scroll, viewport.rect(), &target, &geometry);
         }
+        if word_page && self.pages > 1 && !editing {
+            self.scroll_word_page(ui, &scroll, viewport.rect(), reveal);
+        } else {
+            self.wheel_edges = (false, false);
+            self.wheel_landing = None;
+        }
         if epub && focused {
             let up = ui.key_pressed(Key::Up) || ui.shortcut_pressed(Shortcut::new('w'));
             let down = ui.key_pressed(Key::Down) || ui.shortcut_pressed(Shortcut::new('s'));
@@ -1206,6 +1218,65 @@ impl OfficeDocument {
                 );
             }
         }
+    }
+
+    fn scroll_word_page(
+        &mut self,
+        ui: &mut Ui<'_>,
+        scroll: &Response,
+        viewport: cpui::Rect,
+        reveal: bool,
+    ) {
+        // cpui may have applied this event already. Let the reader see the
+        // edge before a subsequent wheel event turns the page.
+        let (was_top, was_bottom) = self.wheel_edges;
+        self.wheel_edges = ui.scroll_metrics(scroll).map_or((false, false), |metrics| {
+            (
+                metrics.offset <= 0.5,
+                metrics.offset >= metrics.max_offset() - 0.5,
+            )
+        });
+        if let Some(from) = self.wheel_landing.take() {
+            if !reveal {
+                if from > self.page {
+                    ui.scroll_to_end(scroll);
+                } else {
+                    ui.set_scroll_offset(scroll, 0.0);
+                }
+            }
+            return;
+        }
+        let input = ui.input();
+        let delta = input.scroll;
+        if delta == 0.0
+            || input.command
+            || input.shift
+            || input.down
+            || reveal
+            || ui.elapsed() < self.next_wheel_turn
+            || !ui.pointer().is_some_and(|(x, y)| viewport.contains(x, y))
+        {
+            return;
+        }
+        let from = self.page;
+        let destination =
+            if delta > 0.0 && was_bottom && self.wheel_edges.1 && from + 1 < self.pages {
+                from + 1
+            } else if delta < 0.0 && was_top && self.wheel_edges.0 && from > 0 {
+                from - 1
+            } else {
+                return;
+            };
+        // A single trackpad gesture can deliver many events on a page that fits.
+        self.next_wheel_turn = ui.elapsed() + std::time::Duration::from_millis(250);
+        match self.navigate(destination) {
+            Ok(()) => {
+                self.reset_selection();
+                self.wheel_landing = Some(from);
+            }
+            Err(error) => self.error = error,
+        }
+        ui.request_repaint();
     }
 
     pub fn view_controls(&mut self, ui: &mut Ui<'_>) {
@@ -2849,6 +2920,50 @@ fn replace_formats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_turns_word_pages_only_at_the_edge() {
+        struct Reader(OfficeDocument, PathBuf, FileVersion);
+        impl cpui::App for Reader {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0.show(ui, &self.1, &self.2, false, 1.0, true);
+            }
+        }
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../验收样本/图文笔记.docx");
+        let version = FileVersion::read(&path).unwrap();
+        let mut doc = OfficeDocument::open(&path, "docx").unwrap();
+        doc.layout.resize(3, doc.layout[0].clone());
+        doc.pages = doc.layout.len();
+        let mut app = Reader(doc, path, version);
+        let mut surface = cpui::Offscreen::new(480., 300., 1.).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme {
+            motion: 0.,
+            ..cpui::Theme::light()
+        });
+        ctx.input.pointer = Some((200., 170.));
+        for _ in 0..3 {
+            ctx.frame(&mut surface, &mut app);
+        }
+        ctx.input.scroll = 50.;
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.0.page, 0);
+        ctx.input.scroll = 5000.;
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.0.page, 0);
+        for _ in 0..2 {
+            ctx.input.scroll = 5000.;
+            ctx.frame(&mut surface, &mut app);
+        }
+        assert_eq!(app.0.page, 1);
+        ctx.frame(&mut surface, &mut app);
+        app.0.next_wheel_turn = std::time::Duration::ZERO;
+        ctx.input.scroll = -5000.;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.scroll = -50.;
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.0.page, 0);
+        assert!(!app.0.dirty());
+    }
 
     #[test]
     fn epub_displays_the_body_heading_once_and_uses_the_title_for_unheaded_chapters() {

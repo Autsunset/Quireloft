@@ -152,6 +152,8 @@ impl TextDocument {
         });
         if latex {
             document.markdown = Some(Box::new(Markdown::latex()));
+        } else if crate::launch::opens_in_browser(path) {
+            document.markdown = Some(Box::new(Markdown::html()));
         } else if path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -246,7 +248,7 @@ impl TextDocument {
         let math = self
             .markdown
             .as_mut()
-            .is_some_and(|view| view.release_previews());
+            .is_some_and(|view| view.release_hidden());
         let code = self.code.as_mut().is_some_and(SourceCode::release_hidden);
         snapshot || svg || math || code
     }
@@ -287,6 +289,9 @@ impl TextDocument {
         }
         self.prepare_edit();
         text.clone_into(&mut self.text);
+        if let Some(view) = &mut self.markdown {
+            view.invalidate();
+        }
         self.update_dirty();
         self.find.invalidate();
         if let Some(code) = &mut self.code {
@@ -439,37 +444,6 @@ impl TextDocument {
                 );
             }
         }
-        if let Some(code) = &mut self.code {
-            search.highlights = self.find.highlights(0, self.text.len());
-            let generation = self.generation;
-            let focus = &mut self.focus_editor;
-            let changed = ui.key(generation, |ui| {
-                let mut edit =
-                    |ui: &mut Ui<'_>, text: &mut String, from_node: Option<Range<usize>>| {
-                        if from_node.is_some() {
-                            search.reveal = from_node;
-                        }
-                        code.show(ui, text, generation, 0, 1, zoom, &mut search, focus)
-                    };
-                if let Some(json) = self.json.as_mut().filter(|view| view.visible) {
-                    json.show(ui, &mut self.text, edit)
-                } else {
-                    edit(ui, &mut self.text, None)
-                }
-            });
-            self.tools.editor = search.editor;
-            self.find.selection = search.selection;
-            if changed {
-                self.update_dirty();
-                if self.find.anchor.is_none() {
-                    self.find.invalidate();
-                }
-                if let Some(json) = &mut self.json {
-                    json.invalidate();
-                }
-            }
-            return;
-        }
         let mut changed = false;
         if let Some(view) = self.svg.as_mut().filter(|view| view.mode != Mode::Source) {
             if view.mode == Mode::Split {
@@ -497,46 +471,68 @@ impl TextDocument {
                 view.show(ui, &self.text, zoom);
             }
         } else {
+            if self.source_visible() {
+                if self.code.is_none() && self.markdown.as_ref().is_some_and(|view| view.is_html())
+                {
+                    self.code = SourceCode::html();
+                }
+                if self.code.is_some() {
+                    search.highlights = self.find.highlights(0, self.text.len());
+                }
+            }
+            let mut editor = |ui: &mut Ui<'_>, text: &mut String| {
+                ui.key(self.generation, |ui| {
+                    let Some(code) = &mut self.code else {
+                        return edit_with_find(ui, text, &mut self.focus_editor, zoom, &mut search);
+                    };
+                    let mut edit =
+                        |ui: &mut Ui<'_>, text: &mut String, from_node: Option<Range<usize>>| {
+                            if from_node.is_some() {
+                                search.reveal = from_node;
+                            }
+                            code.show(
+                                ui,
+                                text,
+                                self.generation,
+                                0,
+                                1,
+                                zoom,
+                                &mut search,
+                                &mut self.focus_editor,
+                            )
+                        };
+                    if let Some(json) = self.json.as_mut().filter(|view| view.visible) {
+                        json.show(ui, text, edit)
+                    } else {
+                        edit(ui, text, None)
+                    }
+                })
+            };
             match self
                 .markdown
                 .as_mut()
                 .filter(|view| view.mode != Mode::Source)
             {
-                Some(view) if view.mode == Mode::Split => {
-                    let mut width = if view.split_width > 0.0 {
-                        view.split_width
-                    } else {
-                        ui.available_width() / 2.0
-                    };
-                    let split = ui.resizable(&mut width).min(140).first(|ui| {
-                        changed = ui.key(self.generation, |ui| {
-                            edit_with_find(
-                                ui,
-                                &mut self.text,
-                                &mut self.focus_editor,
-                                zoom,
-                                &mut search,
-                            )
+                Some(view) => view.with_outline(ui, |ui, view| {
+                    if view.mode == Mode::Split {
+                        let mut width = if view.split_width > 0.0 {
+                            view.split_width
+                        } else {
+                            ui.available_width() / 2.0
+                        };
+                        let split = ui.resizable(&mut width).min(140).first(|ui| {
+                            changed = editor(ui, &mut self.text);
                         });
-                    });
-                    if changed {
-                        view.invalidate();
+                        if changed {
+                            view.invalidate();
+                        }
+                        split.second(|ui| view.show(ui, &self.text, zoom));
+                        view.split_width = width;
+                    } else {
+                        view.show(ui, &self.text, zoom);
                     }
-                    split.second(|ui| view.show(ui, &self.text, zoom));
-                    view.split_width = width;
-                }
-                Some(view) => view.show(ui, &self.text, zoom),
-                None => {
-                    changed = ui.key(self.generation, |ui| {
-                        edit_with_find(
-                            ui,
-                            &mut self.text,
-                            &mut self.focus_editor,
-                            zoom,
-                            &mut search,
-                        )
-                    })
-                }
+                }),
+                None => changed = editor(ui, &mut self.text),
             }
         }
         self.tools.editor = search.editor;
@@ -545,6 +541,9 @@ impl TextDocument {
             self.update_dirty();
             if self.find.anchor.is_none() {
                 self.find.invalidate();
+            }
+            if let Some(json) = &mut self.json {
+                json.invalidate();
             }
             if let Some(svg) = self.svg.as_mut().filter(|view| view.mode == Mode::Source) {
                 svg.invalidate();
@@ -656,7 +655,7 @@ impl TextDocument {
         if let Some(markdown) = &mut self.markdown {
             markdown.mode = next;
             if next == Mode::Source {
-                markdown.release_previews();
+                markdown.release_hidden();
             }
         }
         if let Some(svg) = &mut self.svg {
@@ -769,6 +768,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn html_opens_in_read_mode_without_starting_the_code_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        for ext in ["HTML", "htm", "xhtml", "shtml"] {
+            let path = dir.path().join(format!("sample.{ext}"));
+            fs::write(&path, "<h1>标题</h1>").unwrap();
+            let doc = TextDocument::open(&path, None).unwrap();
+            assert!(!doc.source_visible());
+            assert!(doc.markdown.as_ref().unwrap().is_html());
+            assert!(doc.code.is_none());
+            assert!(!doc.dirty());
+        }
+    }
+
+    #[test]
     fn wheel_scrolls_markdown_source_and_plain_text_without_editing() {
         struct EditorApp(TextDocument);
         impl cpui::App for EditorApp {
@@ -781,7 +794,7 @@ mod tests {
         let text: String = (1..=100)
             .map(|row| format!("Document line {row}\n"))
             .collect();
-        for filename in ["note.md", "note.txt"] {
+        for filename in ["note.md", "note.txt", "note.html"] {
             let path = dir.path().join(filename);
             fs::write(&path, &text).unwrap();
             let mut doc = TextDocument::open(&path, None).unwrap();

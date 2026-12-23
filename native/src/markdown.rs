@@ -1,7 +1,7 @@
 use crate::locale::tr;
 use crate::math_view::{Formula, MathView};
 use crate::svg_view::{RasterTarget, SvgImage};
-use cpui::{Align, IconName, Ui};
+use cpui::{IconName, Ui};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -25,10 +25,34 @@ pub enum Mode {
     Split,
 }
 
+#[derive(Clone, Copy, Default)]
+enum PreviewFormat {
+    #[default]
+    Markdown,
+    Latex,
+    Html,
+}
+
+impl PreviewFormat {
+    fn parse(self, source: &str) -> Result<Parsed, String> {
+        match self {
+            Self::Markdown => parse(source),
+            Self::Latex => parse(&quireloft_office::latex_preview_markdown(source)),
+            Self::Html => {
+                // Drop the temporary DOM before building the paged reading view.
+                let markdown = dom_query::Document::from(source).md(None);
+                parse(&markdown)
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Markdown {
     pub mode: Mode,
     pub split_width: f32,
+    outline_visible: bool,
+    outline_width: f32,
     revision: u64,
     rendered: Option<u64>,
     editing: Option<EditBurst>,
@@ -38,7 +62,7 @@ pub struct Markdown {
     page: usize,
     scroll_to: Option<usize>,
     outline: Option<usize>,
-    latex: bool,
+    format: PreviewFormat,
     math: MathView,
     diagrams: Diagrams,
     diagram_page: Option<DiagramPage>,
@@ -77,10 +101,7 @@ fn diagrams(blocks: &[Block]) -> impl Iterator<Item = &str> {
 }
 
 fn formulas(blocks: &[Block]) -> impl Iterator<Item = &Formula> {
-    blocks
-        .iter()
-        .flat_map(spans)
-        .filter_map(|span| span.math.as_ref())
+    blocks.iter().flat_map(spans).filter_map(Span::formula)
 }
 
 enum Block {
@@ -110,21 +131,68 @@ struct Format {
 }
 
 #[derive(Clone)]
-struct Span {
-    text: String,
-    format: Format,
-    math: Option<Formula>,
+enum Span {
+    Text(String, Format),
+    Math(Formula),
+}
+
+impl Span {
+    fn text(&self) -> &str {
+        match self {
+            Self::Text(text, _) | Self::Math((text, _)) => text,
+        }
+    }
+
+    fn formula(&self) -> Option<&Formula> {
+        match self {
+            Self::Math(formula) => Some(formula),
+            Self::Text(..) => None,
+        }
+    }
 }
 
 impl Markdown {
     pub fn latex() -> Self {
         Self {
-            latex: true,
+            format: PreviewFormat::Latex,
             ..Self::default()
         }
     }
 
-    pub fn release_previews(&mut self) -> bool {
+    pub fn html() -> Self {
+        Self {
+            format: PreviewFormat::Html,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_html(&self) -> bool {
+        matches!(self.format, PreviewFormat::Html)
+    }
+
+    pub fn release_hidden(&mut self) -> bool {
+        let mut released = self.release_previews();
+        if self
+            .task
+            .as_ref()
+            .is_some_and(|task| !matches!(task.try_recv(), Err(TryRecvError::Empty)))
+        {
+            self.task = None;
+            released = true;
+        }
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|doc| self.is_html() || doc.blocks.len() > BLOCKS_PER_PAGE)
+        {
+            self.document = None;
+            self.rendered = None;
+            released = true;
+        }
+        released
+    }
+
+    fn release_previews(&mut self) -> bool {
         let released = !self.diagrams.is_empty();
         self.diagrams.clear();
         self.diagram_page = None;
@@ -274,16 +342,11 @@ impl Markdown {
             self.editing = None;
             let (tx, rx) = mpsc::channel();
             let text = source.to_owned();
-            let latex = self.latex;
+            let format = self.format;
             let revision = self.revision;
             let wake = ui.waker();
             std::thread::spawn(move || {
-                let text = if latex {
-                    quireloft_office::latex_preview_markdown(&text)
-                } else {
-                    text
-                };
-                if tx.send((revision, parse(&text))).is_ok() {
+                if tx.send((revision, format.parse(&text))).is_ok() {
                     wake.wake();
                 }
             });
@@ -295,45 +358,111 @@ impl Markdown {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    fn has_outline(&self) -> bool {
+        self.document
+            .as_ref()
+            .is_some_and(|document| document.headings.len() > 1)
+    }
+
     pub fn outline_control(&mut self, ui: &mut Ui<'_>) {
-        let Some(document) = self.document.as_ref().filter(|doc| doc.headings.len() > 1) else {
+        if !self.has_outline() {
             return;
-        };
-        let button = ui
-            .button(tr("标题目录"))
-            .small()
-            .ghost()
-            .icon(IconName::ListTree)
-            .icon_only()
-            .tooltip(tr("标题目录"))
-            .response();
-        let selected = ui
-            .dropdown_menu(&button)
-            .align(Align::End)
-            .children(|ui| {
-                let mut selected = None;
-                for (index, label) in document
-                    .headings
-                    .iter()
-                    .filter(|(index, _)| index.is_some())
-                {
-                    if ui
-                        .menu_item(label)
-                        .checked(self.outline == *index)
-                        .clicked()
-                    {
-                        selected = *index;
-                    }
-                }
-                selected
-            })
-            .flatten();
-        if let Some(index) = selected {
-            self.outline = Some(index);
-            self.page = index / BLOCKS_PER_PAGE;
-            self.scroll_to = Some(index);
+        }
+        if crate::document_controls::mode_button(
+            ui,
+            tr("标题目录"),
+            IconName::ListTree,
+            self.outline_visible,
+        ) {
+            self.outline_visible = !self.outline_visible;
             ui.request_repaint();
         }
+    }
+
+    fn select_heading(&mut self, index: usize) {
+        self.outline = Some(index);
+        self.page = index / BLOCKS_PER_PAGE;
+        self.scroll_to = Some(index);
+    }
+
+    fn outline_panel(&mut self, ui: &mut Ui<'_>) {
+        let Some(document) = self.document.as_ref().filter(|_| self.has_outline()) else {
+            return;
+        };
+        let mut clicked = None;
+        let mut close = false;
+        ui.column().fill().p(10).gap(6).children(|ui| {
+            ui.row().w_fill().h(28).gap(6).children(|ui| {
+                ui.icon(IconName::ListTree).size(15);
+                ui.text(tr("标题目录")).font_semibold();
+                ui.spacer();
+                close = crate::theme::icon_action(ui, IconName::Close, tr("关闭"), true).clicked();
+            });
+            ui.list(document.headings.len() - 1)
+                .row_height(30)
+                .fill()
+                .show(|ui, row| {
+                    let (index, label) = &document.headings[row + 1];
+                    let current = self.outline == *index;
+                    let theme = ui.theme();
+                    let entry = ui.stack().w_fill().h(27).rounded(5);
+                    let entry = if current {
+                        entry.bg(theme.selection)
+                    } else {
+                        entry
+                    };
+                    entry.children(|ui| {
+                        let hit = ui
+                            .button("")
+                            .small()
+                            .ghost()
+                            .w_fill()
+                            .aria_label(label)
+                            .response();
+                        ui.row().w_fill().h(27).px(7).children(|ui| {
+                            let text = ui.text(label).text_sm().w_fill().truncate();
+                            if current {
+                                text.font_semibold();
+                            }
+                        });
+                        if hit.hovered() {
+                            ui.tooltip(&hit, label);
+                        }
+                        if hit.clicked() {
+                            clicked = *index;
+                        }
+                    });
+                });
+        });
+        if close {
+            self.outline_visible = false;
+            ui.request_repaint();
+        }
+        if let Some(index) = clicked {
+            self.select_heading(index);
+            ui.request_repaint();
+        }
+    }
+
+    pub fn with_outline(&mut self, ui: &mut Ui<'_>, show: impl FnOnce(&mut Ui<'_>, &mut Self)) {
+        if !self.outline_visible || !self.has_outline() {
+            show(ui, self);
+            return;
+        }
+        let available = ui.available_width();
+        let min = (available / 2.0 - 4.0).clamp(0.0, 150.0);
+        let max = (available - 180.0).max(min);
+        if self.outline_width <= 0.0 {
+            self.outline_width = (available * 0.24).clamp(180.0, 280.0);
+        }
+        let mut width = self.outline_width;
+        let split = ui
+            .resizable(&mut width)
+            .min(min)
+            .max(max)
+            .first(|ui| self.outline_panel(ui));
+        split.second(|ui| show(ui, self));
+        self.outline_width = width;
     }
 
     pub fn show(&mut self, ui: &mut Ui<'_>, source: &str, zoom: f32) {
@@ -591,16 +720,12 @@ fn rich_with_math(
     math: &MathView,
     zoom: f32,
 ) {
-    if spans.iter().all(|span| span.math.is_none()) {
+    if spans.iter().all(|span| matches!(span, Span::Text(..))) {
         rich(ui, spans, size, bold, muted, true);
         return;
     }
     let width = ui.available_width().max(20.0);
-    if let [Span {
-        math: Some(formula @ (_, true)),
-        ..
-    }] = spans
-    {
+    if let [Span::Math(formula @ (_, true))] = spans {
         ui.column()
             .w_fill()
             .items_center()
@@ -611,7 +736,7 @@ fn rich_with_math(
     ui.flow().w_fill().items_center().gap(3).children(|ui| {
         let mut start = 0;
         for (index, span) in spans.iter().enumerate() {
-            if let Some(formula) = &span.math {
+            if let Span::Math(formula) = span {
                 if index > start {
                     rich(ui, &spans[start..index], size, bold, muted, false);
                 }
@@ -630,21 +755,25 @@ fn rich(ui: &mut Ui<'_>, spans: &[Span], size: f32, bold: bool, muted: bool, fil
     let text = ui
         .rich_text::<()>(|text| {
             for span in spans {
-                let mut run = text.text(&span.text);
-                if bold || span.format.bold {
-                    run = run.font_weight(if span.format.bold {
+                let format = match span {
+                    Span::Text(_, format) => *format,
+                    Span::Math(_) => Format::default(),
+                };
+                let mut run = text.text(span.text());
+                if bold || format.bold {
+                    run = run.font_weight(if format.bold {
                         cpui::FontWeight::BOLD
                     } else {
                         cpui::FontWeight::SEMIBOLD
                     });
                 }
-                if span.format.italic {
+                if format.italic {
                     run = run.italic();
                 }
-                if span.format.mono {
+                if format.mono {
                     run = run.mono();
                 }
-                if span.format.link {
+                if format.link {
                     run = run.underline().text_color(accent);
                 }
                 if muted {
@@ -706,11 +835,7 @@ fn parse(source: &str) -> Result<Parsed, String> {
     for (index, block) in build.blocks.iter().enumerate() {
         if let Block::Text(line) = block {
             if line.heading > 0 {
-                let name = line
-                    .spans
-                    .iter()
-                    .map(|span| span.text.as_str())
-                    .collect::<String>();
+                let name = line.spans.iter().map(Span::text).collect::<String>();
                 let name = &name[..name.floor_char_boundary(180)];
                 headings.push((
                     Some(index),
@@ -855,20 +980,12 @@ impl Builder {
         while text.len() > 4096 && !self.in_cell {
             let boundary = text.floor_char_boundary(4096);
             let (part, remaining) = text.split_at(boundary);
-            self.line.spans.push(Span {
-                text: part.to_owned(),
-                format,
-                math: None,
-            });
+            self.line.spans.push(Span::Text(part.to_owned(), format));
             self.flush();
             text = remaining;
         }
         if !text.is_empty() {
-            self.line.spans.push(Span {
-                text: text.to_owned(),
-                format,
-                math: None,
-            });
+            self.line.spans.push(Span::Text(text.to_owned(), format));
         }
     }
 
@@ -877,11 +994,9 @@ impl Builder {
         if separate {
             self.flush();
         }
-        self.line.spans.push(Span {
-            text: source.to_owned(),
-            format: Format::default(),
-            math: Some((source.to_owned(), display)),
-        });
+        self.line
+            .spans
+            .push(Span::Math((source.to_owned(), display)));
         if separate {
             self.flush();
         }
@@ -900,6 +1015,40 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_preview_extracts_headings_and_body_without_scripts_or_styles() {
+        let doc = PreviewFormat::Html
+            .parse(
+                "<head><title>hidden</title><style>body {color:red}</style></head>
+             <body><h1>目录</h1><script>hidden()</script><p>A &amp; B</p></body>",
+            )
+            .unwrap();
+        assert_eq!(doc.headings[1], (Some(0), "目录".into()));
+        assert_eq!(doc.blocks.len(), 2);
+        let Block::Text(line) = &doc.blocks[1] else {
+            panic!()
+        };
+        assert_eq!(
+            line.spans.iter().map(Span::text).collect::<String>(),
+            "A & B"
+        );
+    }
+
+    #[test]
+    fn hiding_a_long_preview_drops_blocks_and_preserves_outline_position() {
+        let mut view = Markdown::default();
+        let source = "# Heading\n\nBody\n\n".repeat(BLOCKS_PER_PAGE);
+        view.install(parse(&source).unwrap());
+        view.rendered = Some(0);
+        view.select_heading(BLOCKS_PER_PAGE);
+        assert!(view.release_hidden());
+        assert!(view.document.is_none());
+        assert!(view.rendered.is_none());
+        view.install(parse(&source).unwrap());
+        assert_eq!(view.page, 1);
+        assert_eq!(view.outline, Some(BLOCKS_PER_PAGE));
+    }
 
     #[test]
     fn preview_coalesces_typing_without_delaying_the_first_render() {
@@ -955,6 +1104,32 @@ mod tests {
     }
 
     #[test]
+    fn outline_navigation_keeps_the_sidebar_open_across_pages() {
+        let source = (0..=BLOCKS_PER_PAGE)
+            .map(|index| format!("## 标题 {index}\n\n正文\n\n"))
+            .collect::<String>();
+        let document = parse(&source).unwrap();
+        let target = document
+            .headings
+            .last()
+            .and_then(|(index, _)| *index)
+            .unwrap();
+        let mut view = Markdown {
+            outline_visible: true,
+            ..Markdown::default()
+        };
+        view.install(document);
+
+        view.select_heading(target);
+
+        assert!(view.outline_visible);
+        assert_eq!(view.outline, Some(target));
+        assert_eq!(view.page, target / BLOCKS_PER_PAGE);
+        assert_eq!(view.scroll_to, Some(target));
+        assert!(view.page > 0);
+    }
+
+    #[test]
     fn parses_latex_outline_and_both_formula_styles() {
         let markdown = quireloft_office::latex_preview_markdown(
             r"\section{推导}
@@ -977,7 +1152,7 @@ a^2+b^2=c^2
             .blocks
             .iter()
             .flat_map(spans)
-            .filter_map(|span| span.math.as_ref())
+            .filter_map(Span::formula)
             .collect();
         assert_eq!(formulas.len(), 3, "{markdown}");
         assert_eq!(formulas[0], &("x^2".into(), false));
@@ -1008,19 +1183,18 @@ a^2+b^2=c^2
         assert!(lines[1]
             .spans
             .iter()
-            .any(|span| span.text == "粗体" && span.format.bold));
-        assert!(lines[1]
-            .spans
-            .iter()
-            .any(|span| span.text == "斜体" && span.format.italic));
+            .any(|span| matches!(span, Span::Text(text, format) if text == "粗体" && format.bold)));
+        assert!(lines[1].spans.iter().any(
+            |span| matches!(span, Span::Text(text, format) if text == "斜体" && format.italic)
+        ));
         assert!(lines[2].quote);
-        assert_eq!(lines[3].spans[0].text, "3. ");
-        assert_eq!(lines[4].spans[0].text, "4. ");
+        assert_eq!(lines[3].spans[0].text(), "3. ");
+        assert_eq!(lines[4].spans[0].text(), "4. ");
         assert!(document.blocks.iter().any(|block| matches!(block, Block::Code { language, source } if language == "rust" && source == "fn main() {}")));
-        assert!(document.blocks.iter().any(|block| matches!(block, Block::Table(rows) if rows.len() == 2 && rows[1][0][0].text == "雪花")));
+        assert!(document.blocks.iter().any(|block| matches!(block, Block::Table(rows) if rows.len() == 2 && rows[1][0][0].text() == "雪花")));
         let plain = lines
             .iter()
-            .flat_map(|line| line.spans.iter().map(|span| span.text.as_str()))
+            .flat_map(|line| line.spans.iter().map(Span::text))
             .collect::<String>();
         assert!(plain.contains("［图片 插图］"));
         assert!(plain.contains("<script>alert(1)</script>"));

@@ -94,9 +94,9 @@ fn position(label: &str) -> Option<Position> {
 }
 
 #[derive(Deserialize)]
-pub struct Sheet {
-    pub name: String,
-    pub hidden: bool,
+struct Sheet {
+    name: String,
+    hidden: bool,
 }
 
 #[derive(Deserialize)]
@@ -178,7 +178,7 @@ struct Tile {
 pub struct Workbook {
     path: PathBuf,
     extension: String,
-    pub sheets: Vec<Sheet>,
+    pub visible_sheets: Vec<(usize, String)>,
     pub sheet: usize,
     pub dimensions: Position,
     legacy: bool,
@@ -235,10 +235,17 @@ impl Workbook {
             return Err("工作簿中没有工作表。".into());
         }
         let sheet = sheets.iter().position(|sheet| !sheet.hidden).unwrap_or(0);
+        // Keep the original indices for tile reads, edits, search and printing.
+        let visible_sheets = sheets
+            .into_iter()
+            .enumerate()
+            .filter(|(index, entry)| !entry.hidden || *index == sheet)
+            .map(|(index, entry)| (index, entry.name))
+            .collect();
         let mut book = Self {
             path: path.to_path_buf(),
             extension: extension.to_owned(),
-            sheets,
+            visible_sheets,
             sheet,
             dimensions: (1, 1),
             legacy,
@@ -677,7 +684,11 @@ impl Workbook {
         edits: WorkbookEdits,
     ) -> print::Prepare {
         let (sheet, path) = (self.sheet, self.path.clone());
-        let name = self.sheets[sheet].name.clone();
+        let name = self
+            .visible_sheets
+            .iter()
+            .find(|(index, _)| *index == sheet)
+            .map(|(_, name)| name.clone());
         let snapshot = self
             .file
             .as_deref()
@@ -720,7 +731,7 @@ impl Workbook {
                         )
                     })
                 });
-            source.sheet = Some(name);
+            source.sheet = name;
             Ok(source)
         })
     }
@@ -1125,6 +1136,8 @@ mod tests {
         assert!(!book.loaded());
         book.install(load().unwrap());
         assert_eq!(book.sheet, 1);
+        assert_eq!(book.visible_sheets[1], (1, "汇总".into()));
+        assert_eq!(book.edit_target((1, 1)).unwrap().1, "合计");
         assert!(book.can_undo());
         assert_eq!(book.draft().cells[&0]["B3"], "73");
         assert_eq!(book.undo(), Some(0));
