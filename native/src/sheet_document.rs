@@ -465,19 +465,44 @@ impl SheetDocument {
             ui.request_repaint();
         }
         let mut sheet = self.book.sheet;
-        let options = self
-            .book
-            .sheets
-            .iter()
-            .enumerate()
-            .filter(|(i, entry)| !entry.hidden || *i == sheet)
-            .map(|(i, entry)| (i, entry.name.as_str()))
-            .collect::<Vec<_>>();
-        ui.row().w_fill().px(16).py(8).gap(10).children(|ui| {
+        let options = &self.book.visible_sheets;
+        let available = (ui.available_width() - 170.0).max(0.0);
+        let loading = self.loading.is_some();
+        ui.row().w_fill().px(12).py(6).gap(6).children(|ui| {
             ui.text(tr("工作表")).muted();
-            ui.select(&mut sheet, &options)
-                .w(200)
-                .disabled(self.loading.is_some());
+            let mut slots = options.len();
+            if options.len() as f32 * 112.0 > available {
+                ui.select(&mut sheet, options)
+                    .w(available.clamp(96.0, 180.0))
+                    .disabled(loading);
+                slots = ((available - 186.0) / 112.0) as usize;
+            }
+            let current = options.partition_point(|(index, _)| *index < sheet);
+            let start = current.saturating_sub(slots / 2).min(options.len() - slots);
+            for (index, name) in &options[start..start + slots] {
+                let active = *index == sheet;
+                let theme = ui.theme();
+                let tab = ui.stack().w(106).h(28).rounded(5);
+                let tab = if active { tab.bg(theme.selection) } else { tab };
+                let clicked = tab.children(|ui| {
+                    let hit = ui
+                        .button("")
+                        .small()
+                        .ghost()
+                        .w_fill()
+                        .aria_label(name)
+                        .tooltip(name)
+                        .disabled(loading)
+                        .response();
+                    ui.row().w_fill().h(28).px(8).children(|ui| {
+                        ui.text(name).text_sm().w_fill().truncate();
+                    });
+                    hit.clicked()
+                });
+                if clicked {
+                    sheet = *index;
+                }
+            }
             ui.text(range_label(self.grid.selection)).muted();
         });
         if sheet != self.book.sheet {
@@ -665,5 +690,46 @@ pub fn range_label(range: Range) -> String {
         first
     } else {
         format!("{first}:{}", cell_label(range.last))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clicking_the_second_sheet_tab_loads_its_cells() {
+        struct Sheets(SheetDocument, FileVersion);
+        impl cpui::App for Sheets {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0
+                    .ui(ui, 1, &self.1, &mut String::new(), false, 1.)
+                    .unwrap();
+            }
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../验收样本/物资清单.xlsx");
+        let mut app = Sheets(
+            SheetDocument::open(&path, "xlsx").unwrap(),
+            FileVersion::read(&path).unwrap(),
+        );
+        let mut surface = cpui::Offscreen::new(900., 480., 1.).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        for _ in 0..3 {
+            ctx.frame(&mut surface, &mut app);
+        }
+        ctx.input.pointer = Some((210., 17.));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut surface, &mut app);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.frame(&mut surface, &mut app);
+        assert_eq!(app.0.book.sheet, 1);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.0.loaded() && std::time::Instant::now() < deadline {
+            ctx.frame(&mut surface, &mut app);
+        }
+        assert_eq!(app.0.input, "合计");
+        assert!(!app.0.dirty());
     }
 }
