@@ -25,11 +25,33 @@ pub enum Mode {
     Split,
 }
 
+#[derive(Clone, Copy, Default)]
+enum PreviewFormat {
+    #[default]
+    Markdown,
+    Latex,
+    Html,
+}
+
+impl PreviewFormat {
+    fn parse(self, source: &str) -> Result<Parsed, String> {
+        match self {
+            Self::Markdown => parse(source),
+            Self::Latex => parse(&quireloft_office::latex_preview_markdown(source)),
+            Self::Html => {
+                // Drop the temporary DOM before building the paged reading view.
+                let markdown = dom_query::Document::from(source).md(None);
+                parse(&markdown)
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Markdown {
     pub mode: Mode,
     pub split_width: f32,
-    pub outline_visible: bool,
+    outline_visible: bool,
     outline_width: f32,
     revision: u64,
     rendered: Option<u64>,
@@ -40,7 +62,7 @@ pub struct Markdown {
     page: usize,
     scroll_to: Option<usize>,
     outline: Option<usize>,
-    latex: bool,
+    format: PreviewFormat,
     math: MathView,
     diagrams: Diagrams,
     diagram_page: Option<DiagramPage>,
@@ -121,12 +143,45 @@ struct Span {
 impl Markdown {
     pub fn latex() -> Self {
         Self {
-            latex: true,
+            format: PreviewFormat::Latex,
             ..Self::default()
         }
     }
 
-    pub fn release_previews(&mut self) -> bool {
+    pub fn html() -> Self {
+        Self {
+            format: PreviewFormat::Html,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_html(&self) -> bool {
+        matches!(self.format, PreviewFormat::Html)
+    }
+
+    pub fn release_hidden(&mut self) -> bool {
+        let mut released = self.release_previews();
+        if self
+            .task
+            .as_ref()
+            .is_some_and(|task| !matches!(task.try_recv(), Err(TryRecvError::Empty)))
+        {
+            self.task = None;
+            released = true;
+        }
+        if self
+            .document
+            .as_ref()
+            .is_some_and(|doc| self.is_html() || doc.blocks.len() > BLOCKS_PER_PAGE)
+        {
+            self.document = None;
+            self.rendered = None;
+            released = true;
+        }
+        released
+    }
+
+    fn release_previews(&mut self) -> bool {
         let released = !self.diagrams.is_empty();
         self.diagrams.clear();
         self.diagram_page = None;
@@ -276,16 +331,11 @@ impl Markdown {
             self.editing = None;
             let (tx, rx) = mpsc::channel();
             let text = source.to_owned();
-            let latex = self.latex;
+            let format = self.format;
             let revision = self.revision;
             let wake = ui.waker();
             std::thread::spawn(move || {
-                let text = if latex {
-                    quireloft_office::latex_preview_markdown(&text)
-                } else {
-                    text
-                };
-                if tx.send((revision, parse(&text))).is_ok() {
+                if tx.send((revision, format.parse(&text))).is_ok() {
                     wake.wake();
                 }
             });
@@ -968,6 +1018,43 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn html_preview_extracts_headings_and_body_without_scripts_or_styles() {
+        let doc = PreviewFormat::Html
+            .parse(
+                "<head><title>hidden</title><style>body {color:red}</style></head>
+             <body><h1>目录</h1><script>hidden()</script><p>A &amp; B</p></body>",
+            )
+            .unwrap();
+        assert_eq!(doc.headings[1], (Some(0), "目录".into()));
+        assert_eq!(doc.blocks.len(), 2);
+        let Block::Text(line) = &doc.blocks[1] else {
+            panic!()
+        };
+        assert_eq!(
+            line.spans
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect::<String>(),
+            "A & B"
+        );
+    }
+
+    #[test]
+    fn hiding_a_long_preview_drops_blocks_and_preserves_outline_position() {
+        let mut view = Markdown::default();
+        let source = "# Heading\n\nBody\n\n".repeat(BLOCKS_PER_PAGE);
+        view.install(parse(&source).unwrap());
+        view.rendered = Some(0);
+        view.select_heading(BLOCKS_PER_PAGE);
+        assert!(view.release_hidden());
+        assert!(view.document.is_none());
+        assert!(view.rendered.is_none());
+        view.install(parse(&source).unwrap());
+        assert_eq!(view.page, 1);
+        assert_eq!(view.outline, Some(BLOCKS_PER_PAGE));
+    }
 
     #[test]
     fn preview_coalesces_typing_without_delaying_the_first_render() {

@@ -144,6 +144,14 @@ impl SourceCode {
                 };
                 set.find_syntax_by_extension(fallback)
             })?;
+        Self::new(syntax)
+    }
+
+    pub fn html() -> Option<Self> {
+        Self::new(syntaxes().find_syntax_by_extension("html")?)
+    }
+
+    fn new(syntax: &'static SyntaxReference) -> Option<Self> {
         if syntax.name == "Plain Text" {
             return None;
         }

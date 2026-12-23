@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 cpui = { git = "https://github.com/DEEIX-AI/cpui", rev = "4ea6b9f500aca0d21bd0ae814363fe6ee94479d2" }
+dom_query = "0.30"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 latex-rust = "=2.1.1"
