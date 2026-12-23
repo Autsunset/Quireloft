@@ -101,10 +101,7 @@ fn diagrams(blocks: &[Block]) -> impl Iterator<Item = &str> {
 }
 
 fn formulas(blocks: &[Block]) -> impl Iterator<Item = &Formula> {
-    blocks
-        .iter()
-        .flat_map(spans)
-        .filter_map(|span| span.math.as_ref())
+    blocks.iter().flat_map(spans).filter_map(Span::formula)
 }
 
 enum Block {
@@ -134,10 +131,24 @@ struct Format {
 }
 
 #[derive(Clone)]
-struct Span {
-    text: String,
-    format: Format,
-    math: Option<Formula>,
+enum Span {
+    Text(String, Format),
+    Math(Formula),
+}
+
+impl Span {
+    fn text(&self) -> &str {
+        match self {
+            Self::Text(text, _) | Self::Math((text, _)) => text,
+        }
+    }
+
+    fn formula(&self) -> Option<&Formula> {
+        match self {
+            Self::Math(formula) => Some(formula),
+            Self::Text(..) => None,
+        }
+    }
 }
 
 impl Markdown {
@@ -709,16 +720,12 @@ fn rich_with_math(
     math: &MathView,
     zoom: f32,
 ) {
-    if spans.iter().all(|span| span.math.is_none()) {
+    if spans.iter().all(|span| matches!(span, Span::Text(..))) {
         rich(ui, spans, size, bold, muted, true);
         return;
     }
     let width = ui.available_width().max(20.0);
-    if let [Span {
-        math: Some(formula @ (_, true)),
-        ..
-    }] = spans
-    {
+    if let [Span::Math(formula @ (_, true))] = spans {
         ui.column()
             .w_fill()
             .items_center()
@@ -729,7 +736,7 @@ fn rich_with_math(
     ui.flow().w_fill().items_center().gap(3).children(|ui| {
         let mut start = 0;
         for (index, span) in spans.iter().enumerate() {
-            if let Some(formula) = &span.math {
+            if let Span::Math(formula) = span {
                 if index > start {
                     rich(ui, &spans[start..index], size, bold, muted, false);
                 }
@@ -748,21 +755,25 @@ fn rich(ui: &mut Ui<'_>, spans: &[Span], size: f32, bold: bool, muted: bool, fil
     let text = ui
         .rich_text::<()>(|text| {
             for span in spans {
-                let mut run = text.text(&span.text);
-                if bold || span.format.bold {
-                    run = run.font_weight(if span.format.bold {
+                let format = match span {
+                    Span::Text(_, format) => *format,
+                    Span::Math(_) => Format::default(),
+                };
+                let mut run = text.text(span.text());
+                if bold || format.bold {
+                    run = run.font_weight(if format.bold {
                         cpui::FontWeight::BOLD
                     } else {
                         cpui::FontWeight::SEMIBOLD
                     });
                 }
-                if span.format.italic {
+                if format.italic {
                     run = run.italic();
                 }
-                if span.format.mono {
+                if format.mono {
                     run = run.mono();
                 }
-                if span.format.link {
+                if format.link {
                     run = run.underline().text_color(accent);
                 }
                 if muted {
@@ -824,11 +835,7 @@ fn parse(source: &str) -> Result<Parsed, String> {
     for (index, block) in build.blocks.iter().enumerate() {
         if let Block::Text(line) = block {
             if line.heading > 0 {
-                let name = line
-                    .spans
-                    .iter()
-                    .map(|span| span.text.as_str())
-                    .collect::<String>();
+                let name = line.spans.iter().map(Span::text).collect::<String>();
                 let name = &name[..name.floor_char_boundary(180)];
                 headings.push((
                     Some(index),
@@ -973,20 +980,12 @@ impl Builder {
         while text.len() > 4096 && !self.in_cell {
             let boundary = text.floor_char_boundary(4096);
             let (part, remaining) = text.split_at(boundary);
-            self.line.spans.push(Span {
-                text: part.to_owned(),
-                format,
-                math: None,
-            });
+            self.line.spans.push(Span::Text(part.to_owned(), format));
             self.flush();
             text = remaining;
         }
         if !text.is_empty() {
-            self.line.spans.push(Span {
-                text: text.to_owned(),
-                format,
-                math: None,
-            });
+            self.line.spans.push(Span::Text(text.to_owned(), format));
         }
     }
 
@@ -995,11 +994,9 @@ impl Builder {
         if separate {
             self.flush();
         }
-        self.line.spans.push(Span {
-            text: source.to_owned(),
-            format: Format::default(),
-            math: Some((source.to_owned(), display)),
-        });
+        self.line
+            .spans
+            .push(Span::Math((source.to_owned(), display)));
         if separate {
             self.flush();
         }
@@ -1033,10 +1030,7 @@ mod tests {
             panic!()
         };
         assert_eq!(
-            line.spans
-                .iter()
-                .map(|span| span.text.as_str())
-                .collect::<String>(),
+            line.spans.iter().map(Span::text).collect::<String>(),
             "A & B"
         );
     }
@@ -1158,7 +1152,7 @@ a^2+b^2=c^2
             .blocks
             .iter()
             .flat_map(spans)
-            .filter_map(|span| span.math.as_ref())
+            .filter_map(Span::formula)
             .collect();
         assert_eq!(formulas.len(), 3, "{markdown}");
         assert_eq!(formulas[0], &("x^2".into(), false));
@@ -1189,19 +1183,18 @@ a^2+b^2=c^2
         assert!(lines[1]
             .spans
             .iter()
-            .any(|span| span.text == "粗体" && span.format.bold));
-        assert!(lines[1]
-            .spans
-            .iter()
-            .any(|span| span.text == "斜体" && span.format.italic));
+            .any(|span| matches!(span, Span::Text(text, format) if text == "粗体" && format.bold)));
+        assert!(lines[1].spans.iter().any(
+            |span| matches!(span, Span::Text(text, format) if text == "斜体" && format.italic)
+        ));
         assert!(lines[2].quote);
-        assert_eq!(lines[3].spans[0].text, "3. ");
-        assert_eq!(lines[4].spans[0].text, "4. ");
+        assert_eq!(lines[3].spans[0].text(), "3. ");
+        assert_eq!(lines[4].spans[0].text(), "4. ");
         assert!(document.blocks.iter().any(|block| matches!(block, Block::Code { language, source } if language == "rust" && source == "fn main() {}")));
-        assert!(document.blocks.iter().any(|block| matches!(block, Block::Table(rows) if rows.len() == 2 && rows[1][0][0].text == "雪花")));
+        assert!(document.blocks.iter().any(|block| matches!(block, Block::Table(rows) if rows.len() == 2 && rows[1][0][0].text() == "雪花")));
         let plain = lines
             .iter()
-            .flat_map(|line| line.spans.iter().map(|span| span.text.as_str()))
+            .flat_map(|line| line.spans.iter().map(Span::text))
             .collect::<String>();
         assert!(plain.contains("［图片 插图］"));
         assert!(plain.contains("<script>alert(1)</script>"));
