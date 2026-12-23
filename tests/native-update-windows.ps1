@@ -1,6 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $windowsPowerShell = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
 $worker = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot '../native/src/update-windows.ps1')
+# Only the child process lacks the cmdlet. Keep the parent's independent digest checks.
+$worker = "function Get-FileHash { throw 'Get-FileHash unavailable' }`n" + $worker
 $work = Join-Path ([IO.Path]::GetTempPath()) ("quireloft-update-" + [guid]::NewGuid())
 $previous = @{}
 try {
@@ -40,7 +42,7 @@ try {
         throw 'A corrupted update changed the original executable.'
     }
     Copy-Item $new $stage
-    $env:QUIRELOFT_UPDATE_DIGEST = $digest
+    $env:QUIRELOFT_UPDATE_DIGEST = $digest.ToLowerInvariant()
     & $windowsPowerShell -NoProfile -NonInteractive -Command $script
     if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $target).Hash -ne $digest) {
         throw 'A verified update did not replace the original executable.'
@@ -51,9 +53,18 @@ try {
     $env:QUIRELOFT_UPDATE_RELAUNCH = '0'
     $env:QUIRELOFT_UPDATE_DIGEST = $oldDigest
     Copy-Item (Join-Path $env:SystemRoot 'System32/cmd.exe') $stage
-    $env:QUIRELOFT_UPDATE_SIZE = (Get-Item -LiteralPath $stage).Length
+    $size = (Get-Item -LiteralPath $stage).Length
     # In automatic mode the helper must apply the update without starting the app.
     $script = $worker.Replace('Start-Process -FilePath $target', 'throw "Automatic update relaunched the app"')
+    $env:QUIRELOFT_UPDATE_SIZE = $size + 1
+    & $windowsPowerShell -NoProfile -NonInteractive -Command $script
+    if ($LASTEXITCODE -ne 1 -or (Get-FileHash -LiteralPath $target).Hash -ne $digest -or
+        (Test-Path -LiteralPath $stage)) {
+        throw 'An update with the wrong length was not rejected and cleaned up.'
+    }
+    Remove-Item -LiteralPath $env:QUIRELOFT_UPDATE_ERROR_FILE
+    Copy-Item (Join-Path $env:SystemRoot 'System32/cmd.exe') $stage
+    $env:QUIRELOFT_UPDATE_SIZE = $size
     & $windowsPowerShell -NoProfile -NonInteractive -Command $script
     $exitCode = $LASTEXITCODE
     $actualDigest = (Get-FileHash -LiteralPath $target).Hash

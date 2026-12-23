@@ -2,7 +2,7 @@
 
 **English** · **[简体中文 →](formats.zh-CN.md)**
 
-Quireloft **v0.1.44 explicitly recognizes 97 file extensions**. The count includes aliases and template variants, with each extension counted once. Files of different types can share side-by-side, stacked, or nested panes.
+Quireloft **v0.1.45 explicitly recognizes 97 file extensions**. The count includes aliases and template variants, with each extension counted once. Files of different types can share side-by-side, stacked, or nested panes.
 
 | Family | Extensions | What you can do |
 | --- | --- | --- |

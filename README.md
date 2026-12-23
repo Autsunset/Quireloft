@@ -17,7 +17,7 @@ Quireloft is a native desktop workspace for reading, comparing, and lightly edit
 - **Preview as you write.** Markdown, LaTeX, SVG, and Mermaid have source, preview, and live split views. Jump from the JSON outline to the matching location in the source.
 - **Inspect drawings and scientific images.** Pan and zoom through 2D DWG and DXF drawings. In TIFF and OME-TIFF, switch channels, Z slices, and time points, overlay channels, read raw intensities, measure calibrated rectangles, and export ImageJ ROIs.
 
-**Version 0.1.44 explicitly recognizes 97 file extensions**, including aliases such as `.jpg` and `.jpeg`. It also opens plain text and many source files. Preview, editing, and save options vary by format; see the [full list](docs/formats.md).
+**Version 0.1.45 explicitly recognizes 97 file extensions**, including aliases such as `.jpg` and `.jpeg`. It also opens plain text and many source files. Preview, editing, and save options vary by format; see the [full list](docs/formats.md).
 
 ## Technology stack
 

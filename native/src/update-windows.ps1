@@ -8,9 +8,23 @@ try {
         $parent = Get-Process -Id ([int]$env:QUIRELOFT_OLD_PROCESS) -ErrorAction SilentlyContinue
         if ($parent -and !$parent.WaitForExit(60000)) { throw 'The old process did not exit.' }
     }
-    if ((Get-Item -LiteralPath $stage).Length -ne [long]$env:QUIRELOFT_UPDATE_SIZE -or
-        (Get-FileHash -LiteralPath $stage -Algorithm SHA256).Hash -ne $env:QUIRELOFT_UPDATE_DIGEST) {
-        throw 'Update verification failed.'
+    # Windows PowerShell may lack Get-FileHash. Verify using a single file handle.
+    $stream = [IO.File]::OpenRead($stage)
+    try {
+        if ($stream.Length -ne [long]$env:QUIRELOFT_UPDATE_SIZE) {
+            throw 'Update size verification failed.'
+        }
+        $sha256 = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $digest = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+            if ($digest -ne $env:QUIRELOFT_UPDATE_DIGEST) {
+                throw 'Update verification failed.'
+            }
+        } finally {
+            $sha256.Dispose()
+        }
+    } finally {
+        $stream.Dispose()
     }
     if ($env:QUIRELOFT_UPDATE_INSTALLER -eq '1') {
         $folder = [IO.Path]::GetDirectoryName($target)
