@@ -717,7 +717,19 @@ mod tests {
         for _ in 0..3 {
             ctx.frame(&mut surface, &mut app);
         }
-        ctx.input.pointer = Some((210., 17.));
+        let bounds = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == cpui::accesskit::Role::Button && node.label() == Some("汇总")
+            })
+            .and_then(|(_, node)| node.bounds())
+            .expect("second worksheet tab");
+        ctx.input.pointer = Some((
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        ));
         ctx.input.pressed = true;
         ctx.input.down = true;
         ctx.frame(&mut surface, &mut app);
